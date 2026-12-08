@@ -12,6 +12,7 @@ import (
 	"io"
 	"net/url"
 	"os"
+	"path"
 	"path/filepath"
 	"runtime"
 	"sort"
@@ -30,11 +31,11 @@ var (
 const (
 	updateCacheKey = "update_check_cache"
 	updateCacheTTL = 1200 // 20 minutes
-	githubRepo     = "Wei-Shaw/sub2api"
+	githubRepo     = "mizaawa/XHX-Proxy-Center"
 
-	// Security: allowed download domains for updates
+	// Initial release asset URLs must belong to this repository.
+	// The HTTP client follows GitHub redirects to its signed asset storage.
 	allowedDownloadHost = "github.com"
-	allowedAssetHost    = "objects.githubusercontent.com"
 
 	// Security: max download size (500MB)
 	maxDownloadSize = 500 * 1024 * 1024
@@ -442,29 +443,28 @@ func (s *UpdateService) getArchiveName() string {
 	return fmt.Sprintf("%s_%s", osName, arch)
 }
 
-// validateDownloadURL checks if the URL is from an allowed domain
-// SECURITY: This prevents SSRF and ensures downloads only come from trusted GitHub domains
+// validateDownloadURL restricts initial asset and checksum URLs to this fork.
+// GitHub's signed asset redirects are handled by the download HTTP client.
 func validateDownloadURL(rawURL string) error {
 	parsedURL, err := url.Parse(rawURL)
 	if err != nil {
 		return fmt.Errorf("invalid URL: %w", err)
 	}
-
-	// Must be HTTPS
-	if parsedURL.Scheme != "https" {
-		return fmt.Errorf("only HTTPS URLs are allowed")
+	if parsedURL.Scheme != "https" || parsedURL.User != nil {
+		return fmt.Errorf("only HTTPS URLs without credentials are allowed")
 	}
-
-	// Check against allowed hosts
-	host := parsedURL.Host
-	// GitHub release URLs can be from github.com or objects.githubusercontent.com
-	if host != allowedDownloadHost &&
-		!strings.HasSuffix(host, "."+allowedDownloadHost) &&
-		host != allowedAssetHost &&
-		!strings.HasSuffix(host, "."+allowedAssetHost) {
-		return fmt.Errorf("download from untrusted host: %s", host)
+	if !strings.EqualFold(parsedURL.Host, allowedDownloadHost) {
+		return fmt.Errorf("download from untrusted host: %s", parsedURL.Host)
 	}
-
+	prefix := "/" + githubRepo + "/releases/download/"
+	cleanPath := path.Clean(parsedURL.Path)
+	if !strings.HasPrefix(strings.ToLower(cleanPath), strings.ToLower(prefix)) {
+		return fmt.Errorf("download must belong to %s releases", githubRepo)
+	}
+	assetPath := cleanPath[len(prefix):]
+	if parts := strings.Split(assetPath, "/"); len(parts) != 2 || parts[0] == "" || parts[1] == "" {
+		return fmt.Errorf("download URL must include a release tag and asset")
+	}
 	return nil
 }
 
@@ -600,12 +600,18 @@ func (s *UpdateService) getFromCache(ctx context.Context) (*UpdateInfo, error) {
 	}
 
 	var cached struct {
+		Repository  string       `json:"repository"`
 		Latest      string       `json:"latest"`
 		ReleaseInfo *ReleaseInfo `json:"release_info"`
 		Timestamp   int64        `json:"timestamp"`
 	}
 	if err := json.Unmarshal([]byte(data), &cached); err != nil {
 		return nil, err
+	}
+
+	// Never reuse an upstream/other-fork cache after changing update source.
+	if cached.Repository != githubRepo {
+		return nil, fmt.Errorf("update cache repository mismatch")
 	}
 
 	if time.Now().Unix()-cached.Timestamp > updateCacheTTL {
@@ -624,10 +630,12 @@ func (s *UpdateService) getFromCache(ctx context.Context) (*UpdateInfo, error) {
 
 func (s *UpdateService) saveToCache(ctx context.Context, info *UpdateInfo) {
 	cacheData := struct {
+		Repository  string       `json:"repository"`
 		Latest      string       `json:"latest"`
 		ReleaseInfo *ReleaseInfo `json:"release_info"`
 		Timestamp   int64        `json:"timestamp"`
 	}{
+		Repository:  githubRepo,
 		Latest:      info.LatestVersion,
 		ReleaseInfo: info.ReleaseInfo,
 		Timestamp:   time.Now().Unix(),

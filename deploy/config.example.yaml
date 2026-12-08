@@ -4,7 +4,7 @@
 # Copy this file to /etc/sub2api/config.yaml and modify as needed
 # 复制此文件到 /etc/sub2api/config.yaml 并根据需要修改
 #
-# Documentation / 文档: https://github.com/Wei-Shaw/sub2api
+# Documentation / 文档: https://github.com/mizaawa/XHX-Proxy-Center
 
 # =============================================================================
 # Server Configuration
@@ -1275,16 +1275,12 @@ turnstile:
 #    - Uses: generativelanguage.googleapis.com (AI Studio API)
 #    - 使用：generativelanguage.googleapis.com（AI Studio API）
 #
-# Default: Uses Gemini CLI's public OAuth credentials (same as Google's official CLI tool)
-# 默认：使用 Gemini CLI 的公开 OAuth 凭证（与 Google 官方 CLI 工具相同）
+# Gemini CLI credentials are supplied at runtime; no client secret ships with the server.
+# Code Assist / Google One：配置 GEMINI_CLI_OAUTH_CLIENT_ID 和 GEMINI_CLI_OAUTH_CLIENT_SECRET。
+# 自有 CLI 客户端可用 GEMINI_CLI_OAUTH_REDIRECT_URI 指定已注册的回调地址。
 gemini:
   oauth:
-    # OAuth 客户端配置说明：
-    # 1) 留空 client_id/client_secret：使用 Gemini CLI 内置 OAuth Client（其 client_secret 需通过环境变量注入）
-    #    - GEMINI_CLI_OAUTH_CLIENT_SECRET
-    # 2) 同时设置 client_id/client_secret：使用你自建的 OAuth Client（推荐，权限更完整）
-    #
-    # 注意：client_id 与 client_secret 必须同时为空或同时非空。
+    # AI Studio only: provide both client_id and client_secret, or leave both blank.
     client_id: ""
     client_secret: ""
     # Optional scopes (space-separated). Leave empty to auto-select based on oauth_type.

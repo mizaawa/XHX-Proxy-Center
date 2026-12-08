@@ -56,10 +56,10 @@ Use the automated preparation script for the easiest setup:
 
 ```bash
 # Download and run the preparation script
-curl -sSL https://raw.githubusercontent.com/Wei-Shaw/sub2api/main/deploy/docker-deploy.sh | bash
+curl -sSL https://raw.githubusercontent.com/mizaawa/XHX-Proxy-Center/main/deploy/docker-deploy.sh | bash
 
 # Or download first, then run
-curl -sSL https://raw.githubusercontent.com/Wei-Shaw/sub2api/main/deploy/docker-deploy.sh -o docker-deploy.sh
+curl -sSL https://raw.githubusercontent.com/mizaawa/XHX-Proxy-Center/main/deploy/docker-deploy.sh -o docker-deploy.sh
 chmod +x docker-deploy.sh
 ./docker-deploy.sh
 ```
@@ -92,7 +92,7 @@ If you prefer manual control:
 
 ```bash
 # Clone repository
-git clone https://github.com/Wei-Shaw/sub2api.git
+git clone https://github.com/mizaawa/XHX-Proxy-Center.git
 cd sub2api/deploy
 
 # Configure environment
@@ -261,8 +261,10 @@ docker compose down -v
 | `ADMIN_PASSWORD` | No | *(auto-generated)* | Admin password (8-72 bytes) |
 | `TZ` | No | `Asia/Shanghai` | Timezone |
 | `UPDATE_GITHUB_TOKEN` | No | *(empty)* | Token for `api.github.com` release checks only; asset downloads remain anonymous. |
-| `GEMINI_OAUTH_CLIENT_ID` | No | *(builtin)* | Google OAuth client ID (Gemini OAuth). Leave empty to use the built-in Gemini CLI client. |
-| `GEMINI_OAUTH_CLIENT_SECRET` | No | *(builtin)* | Google OAuth client secret (Gemini OAuth). Leave empty to use the built-in Gemini CLI client. |
+| `GEMINI_OAUTH_CLIENT_ID` / `GEMINI_OAUTH_CLIENT_SECRET` | AI Studio OAuth only | *(empty)* | Credentials for your AI Studio client. |
+| `GEMINI_CLI_OAUTH_CLIENT_ID` / `GEMINI_CLI_OAUTH_CLIENT_SECRET` | Code Assist / Google One OAuth only | *(empty)* | Set both to credentials you are authorized to use. |
+| `GEMINI_CLI_OAUTH_REDIRECT_URI` | No | `https://codeassist.google.com/authcode` | Override with the exact callback registered for your CLI client. |
+| `ANTIGRAVITY_OAUTH_CLIENT_ID` / `ANTIGRAVITY_OAUTH_CLIENT_SECRET` | Antigravity OAuth only | *(empty)* | Set both; register `http://localhost:8085/callback`. |
 | `GEMINI_OAUTH_SCOPES` | No | *(default)* | OAuth scopes (Gemini OAuth) |
 | `GEMINI_QUOTA_POLICY` | No | *(empty)* | JSON overrides for Gemini local quota simulation (Code Assist only). |
 
@@ -300,14 +302,14 @@ Sub2API supports three methods to connect to Gemini:
 
 ### Method 1: Code Assist OAuth (Recommended for GCP Users)
 
-**No configuration needed** - always uses the built-in Gemini CLI OAuth client (public).
+**Configure an OAuth client you control or are authorized to use.** No Google client credentials are included in this repository.
 
-1. Leave `GEMINI_OAUTH_CLIENT_ID` and `GEMINI_OAUTH_CLIENT_SECRET` empty
+1. Set `GEMINI_CLI_OAUTH_CLIENT_ID` and `GEMINI_CLI_OAUTH_CLIENT_SECRET`. Set `GEMINI_CLI_OAUTH_REDIRECT_URI` to the callback registered for that client (e.g. `http://localhost:1455/auth/callback` for a local manual flow).
 2. In the Admin UI, create a Gemini OAuth account and select **"Code Assist"** type
 3. Complete the OAuth flow in your browser
 
 > Note: Even if you configure `GEMINI_OAUTH_CLIENT_ID` / `GEMINI_OAUTH_CLIENT_SECRET` for AI Studio OAuth,
-> Code Assist OAuth will still use the built-in Gemini CLI client.
+> Code Assist OAuth uses the separate `GEMINI_CLI_OAUTH_*` settings.
 
 **Requirements:**
 - Google account with access to Google Cloud Platform
@@ -358,11 +360,12 @@ Requires your own OAuth client credentials.
 
 ```bash
 GEMINI_OAUTH_CLIENT_ID=your-client-id.apps.googleusercontent.com
-GEMINI_OAUTH_CLIENT_SECRET=GOCSPX-your-client-secret
+GEMINI_OAUTH_CLIENT_SECRET=your-client-secret
 
-# 可选：如需使用 Gemini CLI 内置 OAuth Client（Code Assist / Google One）
-# 安全说明：本仓库不会内置该 client_secret，请在运行环境通过环境变量注入。
-# GEMINI_CLI_OAUTH_CLIENT_SECRET=GOCSPX-your-built-in-secret
+# Code Assist / Google One use their own runtime settings:
+# GEMINI_CLI_OAUTH_CLIENT_ID=your-cli-client-id
+# GEMINI_CLI_OAUTH_REDIRECT_URI=http://localhost:1455/auth/callback
+# GEMINI_CLI_OAUTH_CLIENT_SECRET=your-cli-client-secret
 ```
 
 **Step 3: Create Account in Admin UI**
@@ -383,9 +386,9 @@ GEMINI_OAUTH_CLIENT_SECRET=GOCSPX-your-client-secret
 
 | Feature | Code Assist OAuth | AI Studio OAuth | API Key |
 |---------|-------------------|-----------------|---------|
-| Setup Complexity | Easy (no config) | Medium (OAuth client) | Easy |
+| Setup Complexity | Medium (OAuth client) | Medium (OAuth client) | Easy |
 | GCP Project Required | Yes | No | No |
-| Custom OAuth Client | No (built-in) | Yes (required) | N/A |
+| Custom OAuth Client | Yes (required) | Yes (required) | N/A |
 | Rate Limits | GCP quota | Standard | Standard |
 | Best For | GCP developers | Regular users needing OAuth | Quick testing |
 
@@ -398,12 +401,12 @@ For production servers using systemd.
 ### One-Line Installation
 
 ```bash
-curl -sSL https://raw.githubusercontent.com/Wei-Shaw/sub2api/main/deploy/install.sh | sudo bash
+curl -sSL https://raw.githubusercontent.com/mizaawa/XHX-Proxy-Center/main/deploy/install.sh | sudo bash
 ```
 
 ### Manual Installation
 
-1. Download the latest release from [GitHub Releases](https://github.com/Wei-Shaw/sub2api/releases)
+1. Download the latest release from [GitHub Releases](https://github.com/mizaawa/XHX-Proxy-Center/releases)
 2. Extract and copy the binary to `/opt/sub2api/`
 3. Copy `sub2api.service` to `/etc/systemd/system/`
 4. Run:
@@ -487,12 +490,14 @@ If you need to use AI Studio OAuth for Gemini accounts, add the OAuth client cre
 2. Add your OAuth credentials in the `[Service]` section (after the existing `Environment=` lines):
    ```ini
    Environment=GEMINI_OAUTH_CLIENT_ID=your-client-id.apps.googleusercontent.com
-   Environment=GEMINI_OAUTH_CLIENT_SECRET=GOCSPX-your-client-secret
+   Environment=GEMINI_OAUTH_CLIENT_SECRET=your-client-secret
    ```
 
-   如需使用“内置 Gemini CLI OAuth Client”（Code Assist / Google One），还需要注入：
+   For Code Assist / Google One, configure the CLI pair separately:
    ```ini
-   Environment=GEMINI_CLI_OAUTH_CLIENT_SECRET=GOCSPX-your-built-in-secret
+   Environment=GEMINI_CLI_OAUTH_CLIENT_ID=your-cli-client-id
+   Environment=GEMINI_CLI_OAUTH_REDIRECT_URI=http://localhost:1455/auth/callback
+   Environment=GEMINI_CLI_OAUTH_CLIENT_SECRET=your-cli-client-secret
    ```
 
 3. Reload and restart:
@@ -501,7 +506,7 @@ If you need to use AI Studio OAuth for Gemini accounts, add the OAuth client cre
    sudo systemctl restart sub2api
    ```
 
-> **Note:** Code Assist OAuth does not require any configuration - it uses the built-in Gemini CLI client.
+> **Note:** Credentials are never embedded. Leave these settings empty if you do not use the corresponding OAuth flow.
 > See the [Gemini OAuth Configuration](#gemini-oauth-configuration) section above for detailed setup instructions.
 
 #### Application Configuration
