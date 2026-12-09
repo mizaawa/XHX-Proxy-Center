@@ -424,7 +424,7 @@ func normalizeOpenAILongContextBillingUpdateExtra(account *Account, input *Updat
 func buildAccountForCreate(input *CreateAccountInput, accountExtra map[string]any) (*Account, error) {
 	if input.Platform == PlatformRaccoon {
 		if input.Type != AccountTypeOAuth {
-			return nil, errors.New("Raccoon requires native OAuth/session credentials, not an API key")
+			return nil, errors.New("account requires native Raccoon OAuth/session credentials, not an API key")
 		}
 		credentials, err := normalizeRaccoonCredentials(input.Credentials, time.Now())
 		if err != nil {
@@ -711,7 +711,7 @@ func (s *adminServiceImpl) UpdateAccount(ctx context.Context, id int64, input *U
 	}
 	if account.IsRaccoon() {
 		if account.Type != AccountTypeOAuth {
-			return nil, errors.New("Raccoon requires OAuth credentials")
+			return nil, errors.New("account requires Raccoon OAuth credentials")
 		}
 		// Only a changed credential document needs expiry validation on edit.
 		if len(input.Credentials) > 0 {

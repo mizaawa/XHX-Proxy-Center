@@ -245,7 +245,7 @@ func (s *OpenAIGatewayService) sendCCUpstreamRequest(
 ) (*http.Response, error) {
 	if account.IsRaccoon() {
 		if targetURL != RaccoonChatURL {
-			return nil, fmt.Errorf("Raccoon credentials cannot be sent to another origin")
+			return nil, errors.New("refusing to send Raccoon credentials to another origin")
 		}
 		prepared, err := raccoonoauth.PrepareRequest("chat", body)
 		if err != nil {
