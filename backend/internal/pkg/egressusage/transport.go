@@ -252,8 +252,8 @@ func (b *Body) sseLine(line []byte) error {
 			_, err := b.dst.Write(line)
 			return err
 		}
-		b.pending.Write(line)
-		return nil
+		_, err := b.pending.Write(line)
+		return err
 	}
 	payload = bytes.TrimPrefix(payload, []byte(" "))
 	if b.pending.Len() == 0 && (json.Valid(payload) || bytes.Equal(payload, []byte("[DONE]"))) {
@@ -268,8 +268,8 @@ func (b *Body) sseLine(line []byte) error {
 	if len(line) > b.limit-b.pending.Len() {
 		return errFrameTooLarge
 	}
-	b.pending.Write(line)
-	return nil
+	_, err := b.pending.Write(line)
+	return err
 }
 func (b *Body) writeParts(parts ...[]byte) error {
 	for _, part := range parts {
@@ -291,10 +291,10 @@ func (b *Body) flushEvent() error {
 	for l := range bytes.SplitSeq(original, []byte("\n")) {
 		if v, ok := bytes.CutPrefix(bytes.TrimSuffix(l, []byte("\r")), []byte("data:")); ok {
 			if !firstData {
-				joined.WriteByte('\n')
+				_ = joined.WriteByte('\n')
 			}
 			firstData = false
-			joined.Write(bytes.TrimPrefix(v, []byte(" ")))
+			_, _ = joined.Write(bytes.TrimPrefix(v, []byte(" ")))
 		}
 	}
 	payload := joined.Bytes()

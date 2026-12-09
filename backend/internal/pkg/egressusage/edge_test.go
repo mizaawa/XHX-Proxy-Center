@@ -65,3 +65,21 @@ func TestLargeFragmentedAndOversize(t *testing.T) {
 		}
 	}
 }
+
+func TestDuplicateCompatibilityEnvelopes(t *testing.T) {
+	for _, tc := range []struct {
+		proto     Protocol
+		raw, a, b string
+	}{
+		{Gemini, `{"usage_metadata":{"prompt_token_count":10000},"usageMetadata":{"promptTokenCount":10000}}`, "usage_metadata.prompt_token_count", "usageMetadata.promptTokenCount"},
+		{Responses, `{"type":"response.completed","usage":{"input_tokens":10000},"response":{"usage":{"input_tokens":10000}}}`, "usage.input_tokens", "response.usage.input_tokens"},
+	} {
+		p := Projector{Policy: fixed().Sample(true)}
+		got := p.Rewrite(tc.proto, []byte(tc.raw))
+		for _, k := range []string{tc.a, tc.b} {
+			if v := gjson.GetBytes(got, k).Int(); v != 12300 {
+				t.Errorf("%s got %d", k, v)
+			}
+		}
+	}
+}

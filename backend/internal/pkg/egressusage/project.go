@@ -80,6 +80,7 @@ func (p *Projector) Rewrite(proto Protocol, frame []byte) []byte {
 		return frame
 	}
 	var u gjson.Result
+	var alias string
 	switch proto {
 	case Chat:
 		u = root.Get("usage")
@@ -88,25 +89,38 @@ func (p *Projector) Rewrite(proto Protocol, frame []byte) []byte {
 			u = root.Get("response.usage")
 			if !u.IsObject() {
 				u = root.Get("usage")
+			} else if root.Get("usage").IsObject() {
+				alias = "usage"
 			}
 		} else {
 			u = root.Get("usage")
 		}
 	case Messages:
-		if event == "message_start" {
+		switch event {
+		case "message_start":
 			p.previous = inputState{}
 			u = root.Get("message.usage")
-		} else if event == "" || event == "message" || event == "message_delta" {
+		case "", "message", "message_delta":
 			u = root.Get("usage")
 		}
 	case Gemini:
 		u = root.Get("usageMetadata")
 		if !u.IsObject() {
 			u = root.Get("usage_metadata")
+		} else if root.Get("usage_metadata").IsObject() {
+			alias = "usage_metadata"
 		}
 	default:
 		return frame
 	}
+	frame = p.rewriteUsage(proto, frame, u)
+	if alias != "" {
+		frame = p.rewriteUsage(proto, frame, gjson.GetBytes(frame, alias))
+	}
+	return frame
+}
+
+func (p *Projector) rewriteUsage(proto Protocol, frame []byte, u gjson.Result) []byte {
 	if !u.IsObject() || u.Index <= 0 {
 		return frame
 	}
