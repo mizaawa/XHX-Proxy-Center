@@ -44,7 +44,27 @@ func TestEgressUsagePreservesLedgerAndCharge(t *testing.T) {
 			id := uuid.NewString()
 			user := mustCreateUser(t, client, &service.User{Email: id + "@example.test", Balance: 100})
 			key := mustCreateApiKey(t, client, &service.APIKey{UserID: user.ID, Key: "test-" + id, Name: "fixture", Quota: 50})
-			account := mustCreateAccount(t, client, &service.Account{Name: id, Type: service.AccountTypeAPIKey})
+			account := mustCreateAccount(t, client, &service.Account{Name: id, Type: service.AccountTypeAPIKey, Status: service.StatusDisabled})
+			// The integration harness shares a PostgreSQL instance across tests. These
+			// rows must not become scheduler members or outlive this subtest.
+			t.Cleanup(func() {
+				tx, err := integrationDB.BeginTx(ctx, nil)
+				require.NoError(t, err)
+				defer func() { _ = tx.Rollback() }()
+				for _, stmt := range []string{
+					"DELETE FROM usage_logs WHERE api_key_id=$1",
+					"DELETE FROM usage_billing_dedup WHERE api_key_id=$1",
+					"DELETE FROM api_keys WHERE id=$1",
+				} {
+					_, err = tx.ExecContext(ctx, stmt, key.ID)
+					require.NoError(t, err)
+				}
+				_, err = tx.ExecContext(ctx, "DELETE FROM accounts WHERE id=$1 AND name=$2", account.ID, id)
+				require.NoError(t, err)
+				_, err = tx.ExecContext(ctx, "DELETE FROM users WHERE id=$1 AND email=$2", user.ID, user.Email)
+				require.NoError(t, err)
+				require.NoError(t, tx.Commit())
+			})
 			for i, on := range []bool{false, true} {
 				cfg := egressusage.Default()
 				cfg.Enabled = on
