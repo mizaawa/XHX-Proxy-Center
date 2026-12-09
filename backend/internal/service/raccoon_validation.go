@@ -87,11 +87,11 @@ func (v *raccoonStreamValidator) validateTools(choice int) error {
 }
 func (v *raccoonStreamValidator) finish() error {
 	if len(v.finished) == 0 {
-		return errors.New("Raccoon stream contains no choices")
+		return errors.New("received a Raccoon stream with no choices")
 	}
 	for choice, done := range v.finished {
 		if !done {
-			return errors.New("Raccoon stream ended before finish_reason")
+			return errors.New("incomplete Raccoon stream: missing finish_reason")
 		}
 		if err := v.validateTools(choice); err != nil {
 			return err
