@@ -422,6 +422,16 @@ func normalizeOpenAILongContextBillingUpdateExtra(account *Account, input *Updat
 // Grok media eligibility helpers live in account_grok_media_eligibility.go.
 
 func buildAccountForCreate(input *CreateAccountInput, accountExtra map[string]any) (*Account, error) {
+	if input.Platform == PlatformRaccoon {
+		if input.Type != AccountTypeOAuth {
+			return nil, errors.New("Raccoon requires native OAuth/session credentials, not an API key")
+		}
+		credentials, err := normalizeRaccoonCredentials(input.Credentials, time.Now())
+		if err != nil {
+			return nil, err
+		}
+		input.Credentials = credentials
+	}
 	if input.Platform == PlatformTypeSafe && input.Type != AccountTypeAPIKey {
 		return nil, errors.New("typesafe accounts only support apikey credentials")
 	}
@@ -698,6 +708,19 @@ func (s *adminServiceImpl) UpdateAccount(ctx context.Context, id int64, input *U
 		}
 		// Strip SSO/password residue that must never sit next to OAuth tokens.
 		account.Credentials = SanitizeStoredCredentials(account.Platform, account.Credentials)
+	}
+	if account.IsRaccoon() {
+		if account.Type != AccountTypeOAuth {
+			return nil, errors.New("Raccoon requires OAuth credentials")
+		}
+		// Only a changed credential document needs expiry validation on edit.
+		if len(input.Credentials) > 0 {
+			credentials, err := normalizeRaccoonCredentials(account.Credentials, time.Now())
+			if err != nil {
+				return nil, err
+			}
+			account.Credentials = credentials
+		}
 	}
 	// 放在 credentials 分支之外：只改账号类型（不带 credentials）的更新同样要拦，
 	// 否则 api_key 账号改成 OAuth 后会把带变量的覆写值留在 OAuth 账号上。

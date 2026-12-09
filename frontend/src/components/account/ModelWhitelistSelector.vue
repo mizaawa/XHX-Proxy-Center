@@ -107,6 +107,7 @@
         data-testid="sync-upstream-models"
         @click="syncUpstreamModels"
         :disabled="isSyncingUpstream"
+        :aria-busy="isSyncingUpstream"
         class="rounded-lg border border-emerald-200 px-3 py-1.5 text-sm text-emerald-600 hover:bg-emerald-50 disabled:cursor-not-allowed disabled:opacity-60 dark:border-emerald-800 dark:text-emerald-400 dark:hover:bg-emerald-900/30"
       >
         {{ isSyncingUpstream ? t('admin.accounts.syncUpstreamModelsLoading') : t('admin.accounts.syncUpstreamModels') }}
@@ -119,6 +120,10 @@
         {{ t('admin.accounts.clearAllModels') }}
       </button>
     </div>
+
+    <p v-if="normalizedPlatforms.includes('raccoon')" class="mb-3 text-xs text-gray-500 dark:text-gray-400" data-testid="raccoon-model-catalog-hint">
+      {{ t('admin.accounts.raccoonModelCatalogHint') }}
+    </p>
 
     <!-- Custom Model Input -->
     <div class="mb-3">
@@ -192,11 +197,12 @@ const isSyncingUpstream = ref(false)
 let upstreamSyncVersion = 0
 
 watch(
-  () => props.accountId,
+  () => [props.accountId, props.platform, props.platforms, props.syncCredentials],
   () => {
     upstreamSyncVersion += 1
     isSyncingUpstream.value = false
-  }
+  },
+  { deep: true }
 )
 
 onUnmounted(() => {
@@ -226,6 +232,9 @@ const canSyncUpstream = computed(() => {
     return normalizedPlatforms.value.some(supportsUpstreamModelSync)
   }
   if (props.syncCredentials) {
+    // Native Raccoon OAuth is pulled only after validation and account save;
+    // the API-key preview shape must never be used as a native credential.
+    if (props.syncCredentials.platform.trim().toLowerCase() === 'raccoon') return false
     return supportsUpstreamModelSync(props.syncCredentials.platform)
   }
   return false
@@ -335,7 +344,7 @@ const syncUpstreamModels = async () => {
       return
     }
 
-    const upstreamModels = result.models.map(model => model.trim()).filter(Boolean)
+    const upstreamModels = [...new Set(result.models.map(model => model.trim()).filter(Boolean))]
     if (upstreamModels.length === 0) {
       appStore.showInfo(t('admin.accounts.syncUpstreamModelsEmpty'))
       return

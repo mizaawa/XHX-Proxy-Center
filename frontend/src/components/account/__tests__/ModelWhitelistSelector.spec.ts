@@ -114,6 +114,80 @@ describe('ModelWhitelistSelector', () => {
     resetPlatformCatalog()
   })
 
+  it('offers a separate live pull beside local catalog fill for saved Raccoon accounts', async () => {
+    syncUpstreamModels.mockResolvedValue({ models: [' sn-fixture-alpha ', 'sn-fixture-beta', 'sn-fixture-alpha', '', '  '], discovery_source: 'upstream' })
+    const wrapper = mountSelector({ platform: 'raccoon', accountId: 772, modelValue: ['sn-fixture-alpha', 'custom-kept'] })
+    const buttons = wrapper.findAll('button')
+    const fill = buttons.findIndex(b => b.text() === 'admin.accounts.fillRelatedModels')
+    expect(buttons[fill + 1].attributes('data-testid')).toBe('sync-upstream-models')
+    expect(wrapper.find('[data-testid="raccoon-model-catalog-hint"]').exists()).toBe(true)
+    await syncButton(wrapper).trigger('click')
+    await flushPromises()
+    expect(syncUpstreamModels).toHaveBeenCalledTimes(1)
+    expect(syncUpstreamModels).toHaveBeenCalledWith(772)
+    expect(syncUpstreamModelsPreview).not.toHaveBeenCalled()
+    expect(wrapper.emitted('update:modelValue')?.at(-1)).toEqual([['sn-fixture-alpha', 'custom-kept', 'sn-fixture-beta']])
+    wrapper.unmount()
+  })
+
+  it('does not advertise an API-key preview as native Raccoon OAuth', () => {
+    const wrapper = mountSelector({ platform: 'raccoon', syncCredentials: {platform: 'raccoon', type: 'oauth', api_key: 'not-a-native-token'} })
+    expect(wrapper.find('[data-testid="sync-upstream-models"]').exists()).toBe(false)
+    wrapper.unmount()
+  })
+
+  it('keeps local actions independent and prevents duplicate Raccoon pulls while loading', async () => {
+    const pending = deferred<{models: string[]}>()
+    syncUpstreamModels.mockReturnValue(pending.promise)
+    const wrapper = mountSelector({platform:'raccoon',accountId:772})
+    await syncButton(wrapper).trigger('click')
+    expect(syncButton(wrapper).attributes('disabled')).toBeDefined()
+    expect(syncButton(wrapper).attributes('aria-busy')).toBe('true')
+    const fill = wrapper.findAll('button').find(b => b.text() === 'admin.accounts.fillRelatedModels')!
+    expect(fill.attributes('disabled')).toBeUndefined()
+    await fill.trigger('click')
+    await wrapper.vm.syncUpstreamModels()
+    expect(syncUpstreamModels).toHaveBeenCalledTimes(1)
+    pending.resolve({models:[]})
+    await flushPromises()
+    expect(syncButton(wrapper).attributes('disabled')).toBeUndefined()
+    expect(showInfo).toHaveBeenCalledWith('admin.accounts.syncUpstreamModelsEmpty')
+    wrapper.unmount()
+  })
+
+  it('does not change the whitelist or fake success on a Raccoon pull error', async () => {
+    syncUpstreamModels.mockRejectedValue({response:{data:{message:'Catalog unavailable'}}})
+    const wrapper=mountSelector({platform:'raccoon',accountId:772,modelValue:['keep']})
+    await syncButton(wrapper).trigger('click');await flushPromises()
+    expect(wrapper.emitted('update:modelValue')).toBeUndefined()
+    expect(showSuccess).not.toHaveBeenCalled()
+    expect(showError).toHaveBeenCalled()
+    expect(syncButton(wrapper).attributes('disabled')).toBeUndefined()
+    wrapper.unmount()
+  })
+
+  it('drops a catalog response if the platform changes under the same account ID', async () => {
+    const pending=deferred<{models:string[]}>();syncUpstreamModels.mockReturnValue(pending.promise)
+    const wrapper=mountSelector({platform:'raccoon',accountId:772})
+    await syncButton(wrapper).trigger('click')
+    await wrapper.setProps({platform:'openai'})
+    pending.resolve({models:['stale-raccoon']});await flushPromises()
+    expect(wrapper.emitted('update:modelValue')).toBeUndefined()
+    expect(showSuccess).not.toHaveBeenCalled()
+    wrapper.unmount()
+  })
+
+  it('drops an API-key preview response when its credentials change', async () => {
+    const pending=deferred<{models:string[]}>();syncUpstreamModelsPreview.mockReturnValue(pending.promise)
+    const wrapper=mountSelector({syncCredentials:{platform:'openai',type:'apikey',api_key:'old-fixture'}})
+    await syncButton(wrapper).trigger('click')
+    await wrapper.setProps({syncCredentials:{platform:'openai',type:'apikey',api_key:'new-fixture'}})
+    pending.resolve({models:['stale-model']});await flushPromises()
+    expect(wrapper.emitted('update:modelValue')).toBeUndefined()
+    expect(wrapper.emitted('upstream-synced')).toBeUndefined()
+    wrapper.unmount()
+  })
+
   it.each(['anthropic', 'openai', 'gemini', 'antigravity', 'grok', 'kimi', 'zhipu', 'deepseek', 'minimax', 'opencode_go', 'command_code', 'cline'])(
     'supports upstream sync for %s saved accounts and creation previews',
     (platform) => {

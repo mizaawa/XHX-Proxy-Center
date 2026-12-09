@@ -14,6 +14,14 @@ Inherited features include upstream account management, API keys, request routin
 
 The Go module, executable, internal paths, and Compose service retain the `sub2api` name for compatibility. Update sources are independent of those identifiers.
 
+## Native Raccoon OAuth (unreleased)
+
+The account manager includes **Raccoon / 商汤小浣熊**. Import the desktop `auth.json` or explicitly submit a first-party callback/code, not an API key. The adapter reuses account groups, proxies, concurrency controls, model mapping and scheduling.
+
+Chat Completions, Responses and Anthropic Messages bridge to the native Chat endpoint, including supported inline attachments and tools. Legacy refresh uses the existing locks and compare-and-swap persistence. IAM access-only sessions require sign-in after expiry. Rate limits are not bypassed.
+
+See [integration and validation notes](docs/raccoon-integration.md). This describes source capabilities, not a published release or a claim that all live tests passed.
+
 ## In-app updates
 
 - Latest-version checks and rollback history use GitHub Releases from `mizaawa/XHX-Proxy-Center`.

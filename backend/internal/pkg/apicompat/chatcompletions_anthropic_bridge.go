@@ -61,6 +61,13 @@ func AnthropicToChatCompletionsRequestWithMinOutputTokens(req *AnthropicRequest,
 		Stream:   req.Stream,
 	}
 
+	if len(req.StopSeqs) > 0 {
+		out.Stop, err = json.Marshal(req.StopSeqs)
+		if err != nil {
+			return nil, fmt.Errorf("convert stop_sequences: %w", err)
+		}
+	}
+
 	// Sampling params: reasoning models (gpt-5.x) reject temperature/top_p.
 	if !isReasoningModel(req.Model) {
 		out.Temperature = req.Temperature
@@ -179,7 +186,7 @@ func anthropicUserToChatMessages(raw json.RawMessage) ([]ChatMessage, error) {
 	}
 
 	var out []ChatMessage
-	var toolResultImageParts []ChatContentPart
+	var toolResultMediaParts []ChatContentPart
 
 	// tool_result → "tool" role messages, text extracted; images deferred.
 	for _, b := range blocks {
@@ -187,6 +194,20 @@ func anthropicUserToChatMessages(raw json.RawMessage) ([]ChatMessage, error) {
 			continue
 		}
 		text, imageParts := convertToolResultOutput(b)
+		// Chat tool messages cannot contain files. Preserve documents alongside
+		// images in the following user message instead of silently losing them.
+		var nested []AnthropicContentBlock
+		if json.Unmarshal(b.Content, &nested) == nil {
+			for _, item := range nested {
+				if item.Type == "document" {
+					part, err := anthropicDocumentToChatPart(item.Source)
+					if err != nil {
+						return nil, err
+					}
+					toolResultMediaParts = append(toolResultMediaParts, part)
+				}
+			}
+		}
 		content, _ := json.Marshal(text)
 		out = append(out, ChatMessage{
 			Role:       "tool",
@@ -194,21 +215,21 @@ func anthropicUserToChatMessages(raw json.RawMessage) ([]ChatMessage, error) {
 			ToolCallID: b.ToolUseID,
 		})
 		for _, ip := range imageParts {
-			toolResultImageParts = append(toolResultImageParts, ChatContentPart{
+			toolResultMediaParts = append(toolResultMediaParts, ChatContentPart{
 				Type:     "image_url",
 				ImageURL: &ChatImageURL{URL: ip.ImageURL},
 			})
 		}
 	}
 
-	// Remaining text + image blocks → user message. The double-conversion path
+	// Remaining text, image and document blocks → user message. The double-conversion path
 	// (responsesContentPartsToChatContent) folds text-only content into a single
 	// string joined with "\n\n" and only uses the parts-array form when an image
 	// is present — strict chat upstreams reject array content — so the direct
 	// bridge preserves that folding.
 	var textParts []string
 	var parts []ChatContentPart
-	hasImage := false
+	hasNonText := false
 	for _, b := range blocks {
 		switch b.Type {
 		case "text":
@@ -216,9 +237,16 @@ func anthropicUserToChatMessages(raw json.RawMessage) ([]ChatMessage, error) {
 				textParts = append(textParts, b.Text)
 				parts = append(parts, ChatContentPart{Type: "text", Text: b.Text})
 			}
+		case "document":
+			part, err := anthropicDocumentToChatPart(b.Source)
+			if err != nil {
+				return nil, err
+			}
+			hasNonText = true // Preserve the multimodal parts array.
+			parts = append(parts, part)
 		case "image":
 			if uri := anthropicImageToDataURI(b.Source); uri != "" {
-				hasImage = true
+				hasNonText = true
 				parts = append(parts, ChatContentPart{
 					Type:     "image_url",
 					ImageURL: &ChatImageURL{URL: uri},
@@ -226,12 +254,12 @@ func anthropicUserToChatMessages(raw json.RawMessage) ([]ChatMessage, error) {
 			}
 		}
 	}
-	if len(toolResultImageParts) > 0 {
-		hasImage = true
-		parts = append(parts, toolResultImageParts...)
+	if len(toolResultMediaParts) > 0 {
+		hasNonText = true
+		parts = append(parts, toolResultMediaParts...)
 	}
 
-	if !hasImage {
+	if !hasNonText {
 		if len(textParts) > 0 {
 			content, _ := json.Marshal(strings.Join(textParts, "\n\n"))
 			out = append(out, ChatMessage{Role: "user", Content: content})

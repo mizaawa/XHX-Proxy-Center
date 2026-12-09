@@ -968,6 +968,11 @@ func (s *TokenRefreshService) refreshWithRetryWithRateGate(
 			}
 			return ctxErr
 		}
+		if account.IsRaccoon() {
+			// The shared API owns cooldown and exact-state persistence. Never let
+			// generic retry/error handling overwrite a concurrent native login.
+			return &providerCycleContainmentRefreshError{err: err}
+		}
 		if errors.Is(err, errRefreshSkipped) {
 			return errRefreshSkipped
 		}

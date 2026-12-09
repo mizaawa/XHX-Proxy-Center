@@ -1,0 +1,98 @@
+# 商汤小浣熊原生 OAuth 接入
+
+状态：未发布。协议依据：本机桌面客户端 1.2.9 / box-agent 1.0.6，不通过产品名猜测参数。
+
+## 账号管理
+
+1. 在官方桌面客户端正常登录，取得本人当前有效的 `auth.json`。
+2. Sub2API → 账号管理 → 添加账号 → 商汤小浣熊。
+3. 选择凭证 JSON（支持文件选择），或显式粘贴 `office-raccoon://auth/callback?code=…` / 新授权码。
+4. 选择账号代理、分组、并发及模型映射后保存。服务端用所选代理调用官方 `user_info` 校验；浏览器不持久保存小浣熊凭证。
+5. API Key 绑定该分组，验证三个入口。默认模型 `sn-deepseek-v4-1-flash-1017` 是否可用仍取决于账号权限及上游状态。
+
+标准计费模式继续使用 Sub2API 的分组/渠道定价配置；原生模型 ID 没有内置官方按量价格时，应由部署者配置价格，不把其他供应商的价格自动冒充为本平台价格。
+
+原生小浣熊分组的 `/v1/messages` 与其他非 OpenAI 供应商一致，不依赖会被清空的 OpenAI 专用 `allow_messages_dispatch` 开关。Composite 的单目标或全部原生供应商候选同样放行；只要候选混有 OpenAI，仍保留分组显式授权，不降低已有权限约束。
+
+小浣熊使用独立的原生模型目录，不继承 Anthropic 或直连 DeepSeek 的默认白名单。创建和编辑页复用现有模型白名单/映射控件；可为已授权的原生模型配置调用别名。模型名称配置正确不代表账号拥有该模型权限，仍须真实请求验证。
+
+管理端点：`POST /api/v1/admin/accounts/raccoon/prepare`（管理员会话、no-store、1 MiB 请求上限）。`credentials` 和 `callback` 二选一，`proxy_id` 可选。
+
+回调归安装客户端所有，本项目不改操作系统协议注册。若授权码已被客户端兑换，请导入新的客户端凭证，不反复使用旧码。
+
+## 原生接口与生命周期
+
+- 登录：`https://xiaohuanxiong.com/authorize`，原生 `login_source=desktop` 和 `appname=商汤小浣熊客户端`。
+- 兑换：`POST /api/web/auth/v1/login_with_authorization_code`，字段 `authorization_code`。
+- 校验：`GET /api/web/auth/v1/user_info`；IAM 业务码 `200901` 触发一次 `/api/web/auth/v1/iam/confirm` 后重试校验。
+- legacy：`POST /api/web/auth/v1/refresh`，Bearer 原 access token，JSON 原 refresh token，提前 300 秒。
+- IAM：解析 issuer/sub/exp 只用于格式和过期判断，不代表已验证签名；实际会话由官方服务校验。没有 refresh token 不能调用 legacy 刷新。
+- 轮换结果比较原凭证和代理后条件更新，并写 scheduler outbox。若 legacy 已迁移 IAM 而后续校验失败，保留新凭证为待校验，不能再使用已消费的旧 grant。
+- 请求内、后台和管理员刷新复用 OAuthRefreshAPI；429 尊重 Retry-After，并按凭证版本冷却。账号、组织或代理改变时防止旧请求使用新的身份。
+- HTTP 429 且结构化业务码 `200109` 表示上游对异常/非官方客户端的账号限制，不是普通瞬时限流。请求停止同账号重试和换账号重试；原凭证/代理仍匹配时将账号设为错误、暂停调度并原子写出 outbox。等待官方恢复后由管理员明确处理，不使用指纹轮换规避限制。
+- 原客户端文件只读，不写入仓库、构建产物或公开日志。不制造验证码、服务端 token、设备证明，也不换指纹规避额度。
+
+## 协议和附件边界
+
+| 输入 | 行为 |
+|---|---|
+| Chat Completions | 保留未知请求字段、明确的 0/false、大整数；支持工具调用和结果续写 |
+| Responses | 复用原有桥；input_image 保留 detail，input_file 保留附件；conversation 状态引用显式拒绝 |
+| Anthropic Messages | 复用原有桥；保留 stop_sequences；转换 image/document、tool_use/tool_result |
+| 图片/文件 | 支持已有 inline/data URL 路径；文本文件转文本；不解析任意本机路径，不下载 URL，不猜测未解析 file_id |
+| SSE | 严格检查结束与工具参数，不用伪造成功事件掩盖截断或坏 JSON |
+
+工具参数累计上限 4 MiB、128 个调用，超出显式失败。Responses 持久化/previous_response_id/conversation、原生文件托管、图片生成、独立搜索、实时音视频不等价于 Chat。Stateless fallback 不能宣传成上述功能全部实现。
+
+## 验证
+
+```sh
+cd backend
+go test -count=1 ./internal/pkg/apicompat ./internal/pkg/raccoonoauth
+go test -tags unit -count=1 ./internal/service -run 'TestRaccoon|TestFrontendBuiltinPlatformCatalogInSync'
+```
+
+前端运行 vue-tsc、账号组件 Vitest、Vite production build。真实验收还需 PostgreSQL、Redis、本次后端构建，以及浏览器导入、分组/API Key 绑定、真实调度转发；mock 不能代替。
+
+## 发布
+
+完整真实链路未通过前不打发布标签。保存每次请求、退出码、代码哈希和回滚证据。429/过期是未通过或受阻，不是成功。全部通过后更新 VERSION，推送同版本标签，再核对 Release、二进制和 GHCR 镜像；站内更新源始终为本仓库。
+
+
+## CSV 交付文件与单账号验证
+
+账号创建和编辑页面支持客户端 JSON 以及 `.csv` / `.csv.bak` 交付文件。CSV 使用标准引号转义，凭证列名为 `登录态JSON`、`credentials` 或 `credential_json`。文件上限为 1 MiB、1000 条记录。
+
+多行文件只在浏览器内存中解析，必须明确选中一条后才能保存；不会自动轮询、批量创建或上传整份文件。导入只保留原生认证字段，不把密码和交付元数据发送给服务端。关闭表单、切换导入方式或读取新文件时清除旧输入，文件读取失败不会继续使用旧凭证。
+
+账号服务返回结构化 `200109` 限制时与普通 `429` 区分：导入校验明确拒绝，管理员连接测试和实际代理均暂停对应凭证版本的账号调度，不自动重试或切换账号。普通限流继续保留 `Retry-After` 语义。需要换凭证时，由管理员确认原凭证已不能继续测试，再显式导入下一条。
+
+真实验收必须分别记录 Chat Completions、Responses、Anthropic Messages 的流式与非流式结果，以及工具调用和附件能力。一个模型或账号通过不代表所有模型都有图片、PDF 或工具权限；服务器返回 200 也不能代替内容和终止事件校验。
+
+### 本次验收中已知的 PDF 能力边界
+
+同一个有效账号、同一个模型的 inline PDF 请求出现过成功响应，也出现过上游 `400 invalid_request_error` / `The current model does not support PDF file input.`。因此不能声明该模型的 PDF 路径稳定可用，更不能把普通文本、图片与工具的通过结果外推为 PDF 全通过。
+
+适配层保留 PDF 原始附件字段并原样传递能力错误；不静默丢弃附件、不改成仅文本输入、不自动换模型、账号或重试。需要使用 PDF 时，必须先确认所选上游模型和当前授权支持这一输入类型。对应回归同时覆盖流式和非流式的成功 / 400 响应、单次调用和账号仍可调度。
+
+## 编辑账号拉取模型
+
+“同步最新支持模型”只填充本地目录；旁边的“拉取模型”使用当前已保存账号和代理，通过现有 `POST /api/v1/admin/accounts/:id/models/sync-upstream` 读取原生 `GET /api/web/llm/v2/model_catalog`。
+解析 `data.categories[].models[]`（也支持根级 categories），按 name / model_name 取原生 ID，过滤空 ID 和 visible=false，去重合并到当前白名单，不清空已有选择。点击“更新”后才保存白名单。
+目录失败、账号过期、限流或限制时不返回默认模型冒充成功，不换号、不试探聊天、不向公共注册表补造小浣熊权限。限制沿用现有暂停调度处理。未保存账号需先完成凭证校验和保存；模型目录可见不等于已确认该账号对每个模型的推理权限。
+
+
+## 2026-12-09 真实链路验收范围
+
+使用同一份用户提供的真实凭证、固定模型 `sn-deepseek-v4-1-flash-1017`，通过运行中的完整后端、PostgreSQL/Redis 调度及标准代理管理进行验证。测试代理只转发 TLS CONNECT，不拦截或模拟上游响应；专用分组只有一个账号，测试后删除临时对象，不覆盖既有账号配置或并发管理操作；凭证文件保持不变。
+
+| 能力 | Chat Completions | Responses | Anthropic Messages |
+|---|---|---|---|
+| 文本，非流式 / 流式 | 通过 / 通过 | 通过 / 通过 | 通过 / 通过 |
+| 图片输入识别，非流式 / 流式 | 通过 / 通过 | 通过 / 通过 | 通过 / 通过 |
+| 工具调用及 JSON 参数，非流式 / 流式 | 通过 / 通过 | 通过 / 通过 | 通过 / 通过 |
+| 工具结果回传后续写，非流式 / 流式 | 通过 / 通过 | 通过 / 通过 | 通过 / 通过 |
+
+合计 24 个真实推理请求全部通过内容与终止事件断言，用量记录全部归属同一账号；凭证准备校验及账号创建返回成功。本轮没有出现 403/429，不能据此保证后续不受账号、额度或上游策略限制。
+
+这里的图片能力指消息中的图片输入和识别，不包含图片生成；工具能力指客户端函数工具，不等于服务端执行任意工具。既有的 PDF、Responses 持久状态引用、托管文件等边界仍然适用。单账号单模型验收不能外推为全部模型、所有协议扩展或永久可用性。

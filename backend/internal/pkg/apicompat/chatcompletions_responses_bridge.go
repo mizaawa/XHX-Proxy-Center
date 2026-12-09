@@ -601,7 +601,7 @@ func buildChatMessagesFromItems(messages []ChatMessage, rawItems []json.RawMessa
 			pendingReasoning = ""
 			lastTurnReasoning = ""
 			continue
-		case "input_image":
+		case "input_image", "input_file":
 			content, err := chatContentFromSingleResponsesPart(itemType, item)
 			if err != nil {
 				return nil, nil, err
@@ -1054,6 +1054,9 @@ func responsesContentToChatContent(raw json.RawMessage, role string) (json.RawMe
 
 	var obj map[string]json.RawMessage
 	if err := json.Unmarshal(raw, &obj); err == nil {
+		if rawString(obj["type"]) == "input_file" && role != "user" {
+			return nil, fmt.Errorf("input_file is only supported in user messages")
+		}
 		return chatContentFromSingleResponsesPart(rawString(obj["type"]), obj)
 	}
 
@@ -1079,6 +1082,16 @@ func responsesContentPartsToChatContent(rawParts []json.RawMessage, role string)
 			}
 			textParts = append(textParts, text)
 			chatParts = append(chatParts, ChatContentPart{Type: "text", Text: text})
+		case "input_file":
+			if role != "user" {
+				return nil, fmt.Errorf("input_file is only supported in user messages")
+			}
+			filePart, err := responsesFileToChatPart(part)
+			if err != nil {
+				return nil, err
+			}
+			hasNonText = true
+			chatParts = append(chatParts, filePart)
 		case "input_image", "image_url":
 			imageURL := rawString(part["image_url"])
 			if imageURL == "" {
@@ -1090,7 +1103,7 @@ func responsesContentPartsToChatContent(rawParts []json.RawMessage, role string)
 			hasNonText = true
 			chatParts = append(chatParts, ChatContentPart{
 				Type:     "image_url",
-				ImageURL: &ChatImageURL{URL: imageURL},
+				ImageURL: &ChatImageURL{URL: imageURL, Detail: responsesImageDetail(part)},
 			})
 		}
 	}
@@ -1112,6 +1125,12 @@ func responsesContentPartsToChatContent(rawParts []json.RawMessage, role string)
 
 func chatContentFromSingleResponsesPart(partType string, part map[string]json.RawMessage) (json.RawMessage, error) {
 	switch partType {
+	case "input_file":
+		filePart, err := responsesFileToChatPart(part)
+		if err != nil {
+			return nil, err
+		}
+		return json.Marshal([]ChatContentPart{filePart})
 	case "input_image", "image_url":
 		imageURL := rawString(part["image_url"])
 		if imageURL == "" {
@@ -1119,7 +1138,7 @@ func chatContentFromSingleResponsesPart(partType string, part map[string]json.Ra
 		}
 		return json.Marshal([]ChatContentPart{{
 			Type:     "image_url",
-			ImageURL: &ChatImageURL{URL: imageURL},
+			ImageURL: &ChatImageURL{URL: imageURL, Detail: responsesImageDetail(part)},
 		}})
 	default:
 		return json.Marshal(rawString(part["text"]))
@@ -2339,4 +2358,12 @@ func nonEmpty(value, fallback string) string {
 		return value
 	}
 	return fallback
+}
+
+// Responses puts detail beside image_url; tolerate Chat-shaped nested URLs too.
+func responsesImageDetail(part map[string]json.RawMessage) string {
+	if detail := rawString(part["detail"]); detail != "" {
+		return detail
+	}
+	return rawNestedString(part["image_url"], "detail")
 }

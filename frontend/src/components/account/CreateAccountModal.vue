@@ -174,6 +174,7 @@
             <PlatformIcon platform="grok" size="sm" />
             Grok
           </button>
+          <button type="button" data-testid="platform-raccoon" @click="form.platform = 'raccoon'" :class="['flex flex-1 items-center justify-center rounded-md px-4 py-2.5 text-sm font-medium', form.platform === 'raccoon' ? 'bg-white text-primary-600 dark:bg-dark-600' : 'text-gray-600 dark:text-gray-400']">{{ t('admin.accounts.platforms.raccoon') }}</button>
           <button
             type="button"
             @click="selectTypeSafePlatform()"
@@ -292,6 +293,8 @@
           </button>
         </div>
       </div>
+
+      <RaccoonCredentialsInput v-if="form.platform === 'raccoon'" ref="raccoonInput" :proxy-id="form.proxy_id" />
 
       <!-- Account Type Selection (Anthropic) -->
       <div v-if="form.platform === 'anthropic'">
@@ -2636,7 +2639,7 @@
 
       <!-- OpenAI OAuth Model Mapping (OAuth 类型没有 apikey 容器，需要独立的模型映射区域) -->
       <div
-        v-if="(form.platform === 'openai' || form.platform === 'grok') && isOAuthFlow"
+        v-if="((form.platform === 'openai' || form.platform === 'grok') && isOAuthFlow) || form.platform === 'raccoon'"
         class="border-t border-gray-200 pt-4 dark:border-dark-600"
       >
         <label class="input-label">{{ t('admin.accounts.modelRestriction') }}</label>
@@ -4305,6 +4308,7 @@
 
 <script setup lang="ts">
 import { ref, reactive, computed, watch } from 'vue'
+import RaccoonCredentialsInput from './RaccoonCredentialsInput.vue'
 import { useI18n } from 'vue-i18n'
 import { useAppStore } from '@/stores/app'
 
@@ -4435,6 +4439,7 @@ interface OAuthFlowExposed {
   reset: () => void
 }
 
+const raccoonInput = ref<InstanceType<typeof RaccoonCredentialsInput> | null>(null)
 const { t } = useI18n()
 const browserTimeZone = getBrowserTimeZone()
 
@@ -5311,6 +5316,7 @@ const form = reactive({
 
 // Helper to check if current type needs OAuth flow
 const isOAuthFlow = computed(() => {
+  if (form.platform === 'raccoon') return false
   // Antigravity upstream 类型不需要 OAuth 流程
   if (form.platform === 'antigravity' && antigravityAccountType.value === 'upstream') {
     return false
@@ -5385,6 +5391,7 @@ watch(
 watch(
   [accountCategory, addMethod, antigravityAccountType, () => form.platform],
   ([category, method, agType]) => {
+    if (form.platform === 'raccoon') { form.type = 'oauth'; return }
     // Antigravity upstream 类型（实际创建为 apikey）
     if (form.platform === 'antigravity' && agType === 'upstream') {
       form.type = 'apikey'
@@ -5456,6 +5463,13 @@ watch(
       antigravityWhitelistModels.value = []
       antigravityModelMappings.value = []
       antigravityModelRestrictionMode.value = 'mapping'
+    }
+    if (newPlatform === 'raccoon') {
+      accountCategory.value = 'oauth-based'
+      form.type = 'oauth'
+      form.concurrency = 1
+      modelRestrictionMode.value = 'whitelist'
+      allowedModels.value = [...getModelsByPlatform('raccoon')]
     }
     if (newPlatform === 'grok') {
       accountCategory.value = 'oauth-based'
@@ -6242,6 +6256,21 @@ const handleVertexServiceAccountDrop = async (event: DragEvent) => {
 }
 
 const handleSubmit = async () => {
+  if (form.platform === 'raccoon') {
+    if (!form.name.trim()) { appStore.showError(t('admin.accounts.pleaseEnterAccountName')); return }
+    submitting.value = true
+    try {
+      const credentials = await raccoonInput.value?.prepare()
+      if (!credentials) throw new Error('请先导入小浣熊凭证')
+      const mapping = buildModelMappingObject(modelRestrictionMode.value, allowedModels.value, modelMappings.value)
+      if (mapping) credentials.model_mapping = mapping
+      await createAccountAndFinish('raccoon', 'oauth', credentials)
+      raccoonInput.value?.clear()
+    } catch (error) { appStore.showError(error instanceof Error ? error.message : '小浣熊凭证校验失败') }
+    finally { submitting.value = false }
+    return
+  }
+
   // For OAuth-based type, handle OAuth flow (goes to step 2)
   if (isOAuthFlow.value) {
     if (!isGrokSSOInputMethod.value && !form.name.trim()) {

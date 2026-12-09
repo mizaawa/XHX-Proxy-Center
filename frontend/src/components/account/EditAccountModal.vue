@@ -40,6 +40,8 @@
         <p class="input-hint">{{ t('admin.accounts.notesHint') }}</p>
       </div>
 
+      <RaccoonCredentialsInput v-if="account.platform === 'raccoon'" ref="raccoonInput" :proxy-id="form.proxy_id" optional />
+
       <!-- API Key fields (only for apikey type) -->
       <div v-if="account.type === 'apikey'" class="space-y-4">
         <div v-if="!isCNApiKeyAccount || editApiProtocol !== 'adaptive'">
@@ -904,7 +906,7 @@
 
       <!-- OpenAI/Grok OAuth Model Mapping (OAuth 类型没有 apikey 容器，需要独立的模型映射区域) -->
       <div
-        v-if="(account.platform === 'openai' || account.platform === 'grok') && account.type === 'oauth'"
+        v-if="['openai', 'grok', 'raccoon'].includes(account.platform) && account.type === 'oauth'"
         class="border-t border-gray-200 pt-4 dark:border-dark-600"
         :data-testid="account.platform === 'grok' ? 'grok-model-settings' : undefined"
       >
@@ -3449,6 +3451,7 @@
 </template>
 
 <script setup lang="ts">
+import RaccoonCredentialsInput from './RaccoonCredentialsInput.vue'
 import { ref, reactive, computed, watch, nextTick, onBeforeUnmount, onMounted } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { useAppStore } from '@/stores/app'
@@ -4589,6 +4592,8 @@ const mixedChannelWarningMessageText = computed(() => {
   return mixedChannelWarningRawMessage.value
 })
 
+const raccoonInput = ref<InstanceType<typeof RaccoonCredentialsInput> | null>(null)
+
 const form = reactive({
   name: '',
   notes: '',
@@ -5154,7 +5159,7 @@ const syncFormFromAccount = (newAccount: Account | null) => {
     editBaseUrl.value = platformDefaultUrl
 
     // Load model mappings for OpenAI/Grok OAuth accounts
-    if ((newAccount.platform === 'openai' || newAccount.platform === 'grok') && newAccount.credentials) {
+    if (['openai', 'grok', 'raccoon'].includes(newAccount.platform) && newAccount.credentials) {
       const oauthCredentials = newAccount.credentials as Record<string, unknown>
       loadModelRestrictionFromMapping(oauthCredentials.model_mapping as Record<string, unknown> | undefined)
     } else {
@@ -6139,7 +6144,7 @@ const handleSubmit = async () => {
     }
 
     // OpenAI/Grok OAuth: persist model mapping to credentials
-    if ((props.account.platform === 'openai' || props.account.platform === 'grok') && props.account.type === 'oauth') {
+    if (['openai', 'grok', 'raccoon'].includes(props.account.platform) && props.account.type === 'oauth') {
       const currentCredentials = isSparkShadow.value
         ? {}
         : (updatePayload.credentials as Record<string, unknown>) ||
@@ -6591,6 +6596,11 @@ const handleSubmit = async () => {
       updatePayload.extra = newExtra
     }
 
+    if (props.account.platform === 'raccoon') {
+      const credentials = await raccoonInput.value?.prepare()
+      if (credentials) updatePayload.credentials = { ...((updatePayload.credentials as Record<string, unknown>) || {}), ...credentials }
+    }
+
     const canContinue = await ensureAntigravityMixedChannelConfirmed(async () => {
       await submitUpdateAccount(accountID, updatePayload)
     })
@@ -6599,6 +6609,7 @@ const handleSubmit = async () => {
     }
 
     await submitUpdateAccount(accountID, updatePayload)
+    raccoonInput.value?.clear()
   } catch (error: any) {
     appStore.showError(error.message || t('admin.accounts.failedToUpdate'))
   }

@@ -449,6 +449,7 @@ type ResponsesContentPart struct {
 	Text                  string                `json:"text,omitempty"`
 	Refusal               string                `json:"refusal,omitempty"`   // type=refusal
 	ImageURL              string                `json:"image_url,omitempty"` // data URI for input_image
+	Detail                string                `json:"detail,omitempty"`
 	Annotations           []ResponsesAnnotation `json:"annotations,omitempty"`
 
 	// input_file fields.
@@ -809,6 +810,14 @@ type ResponsesStreamEvent struct {
 
 // ChatCompletionsRequest is the request body for POST /v1/chat/completions.
 type ChatCompletionsRequest struct {
+	// Pointer fields preserve explicitly supplied zero/false values on typed paths.
+	N                   *int               `json:"n,omitempty"`
+	Seed                *int64             `json:"seed,omitempty"`
+	FrequencyPenalty    *float64           `json:"frequency_penalty,omitempty"`
+	PresencePenalty     *float64           `json:"presence_penalty,omitempty"`
+	Logprobs            *bool              `json:"logprobs,omitempty"`
+	TopLogprobs         *int               `json:"top_logprobs,omitempty"`
+	User                string             `json:"user,omitempty"`
 	PromptCacheOptions  json.RawMessage    `json:"prompt_cache_options,omitempty"`
 	Model               string             `json:"model"`
 	Messages            []ChatMessage      `json:"messages"`

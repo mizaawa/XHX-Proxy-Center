@@ -319,33 +319,32 @@ func openAIResponsesRequiredCapabilityForRequest(imageIntent bool, needsResponse
 	return openAIResponsesRequiredCapability(imageIntent, platform)
 }
 
+func isImplicitMessagesDispatchPlatform(platform string) bool {
+	return platform == service.PlatformGrok || platform == service.PlatformRaccoon || service.IsMultiProtocolAPIKeyProvider(platform)
+}
+
 func allowOpenAICompatibleMessagesDispatch(c *gin.Context, apiKey *service.APIKey) bool {
 	if apiKey == nil || apiKey.Group == nil {
 		return true
 	}
-	if apiKey.Group.Platform == service.PlatformGrok {
+	// Native Raccoon OAuth and existing non-OpenAI providers expose Messages
+	// without the OpenAI-specific dispatch flag, which group sanitization clears.
+	if isImplicitMessagesDispatchPlatform(apiKey.Group.Platform) {
 		return true
 	}
-	// 国产供应商分组与 grok 同语义:/v1/messages 就是其主要服务形态(anthropic
-	// 协议账号原生直通 Claude Code),无需 allow_messages_dispatch 开关授权——
-	// 该开关对非 openai/composite 平台恒被 sanitizeGroupMessagesDispatchFields 置 false,
-	// 若不豁免,CN 分组将永远 403。
-	if service.IsMultiProtocolAPIKeyProvider(apiKey.Group.Platform) {
-		return true
-	}
-	// composite 分组解析到 grok/CN/OpenCode Go 目标时与对应独立分组同语义豁免；
+	// composite 分组解析到 grok/Raccoon/CN/OpenCode Go 目标时与对应独立分组同语义豁免；
 	// 解析到 openai 目标则受 composite 分组自身的可配置开关控制。
 	if apiKey.Group.Platform == service.PlatformComposite && c != nil && c.Request != nil {
 		if platform, ok := service.ResolvedTargetPlatformFromContext(c.Request.Context()); ok &&
-			(platform == service.PlatformGrok || service.IsMultiProtocolAPIKeyProvider(platform)) {
+			isImplicitMessagesDispatchPlatform(platform) {
 			return true
 		}
-		// 账号池候选与单目标同语义：候选全部为 grok/CN/OpenCode Go 时豁免；
+		// 账号池候选与单目标同语义：候选全部为 grok/Raccoon/CN/OpenCode Go 时豁免；
 		// 混有 openai 候选时仍受分组开关控制，不折叠候选。
 		if candidates := service.CompositeCandidatePlatformsFromContext(c.Request.Context()); len(candidates) > 0 {
 			allExempt := true
 			for _, platform := range candidates {
-				if platform != service.PlatformGrok && !service.IsMultiProtocolAPIKeyProvider(platform) {
+				if !isImplicitMessagesDispatchPlatform(platform) {
 					allExempt = false
 					break
 				}

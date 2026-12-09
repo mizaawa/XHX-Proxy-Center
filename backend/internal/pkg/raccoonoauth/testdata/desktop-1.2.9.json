@@ -1,0 +1,348 @@
+{
+  "version": "1.2.9",
+  "source_hashes": {
+    "build/electron/main/remote/connectors/mobile/device/desktopDeviceIdentity.js": "dc45ca812894ac91a102eb6cfe2d78c34712ae6f0f9ace0adbcfcda71af76194",
+    "build/electron/main/agent/boxAgentConfig.js": "bb4e294f0ff59bdd893290e6538c1f2fefd55d23ba999a3c09b14945c58962b6"
+  },
+  "lifecycle": {
+    "uuid_v4": true,
+    "same_instance": true,
+    "restart_reuses": true,
+    "schema": 1,
+    "created_at_iso": true
+  },
+  "metadata": [
+    {
+      "input": {
+        "clientDeviceId": "00000000-0000-4000-8000-000000000001",
+        "platform": "win32",
+        "appVersion": "1.2.9",
+        "hostname": "  Sample\t\nDesktop  ",
+        "osRelease": "synthetic-release"
+      },
+      "expected": {
+        "clientDeviceId": "00000000-0000-4000-8000-000000000001",
+        "clientPlatform": "desktop-windows",
+        "clientVersion": "1.2.9",
+        "deviceName": "Sample Desktop",
+        "os": "windows",
+        "osVersion": "synthetic-release"
+      }
+    },
+    {
+      "input": {
+        "clientDeviceId": "00000000-0000-4000-8000-000000000001",
+        "platform": "win32",
+        "appVersion": "1.2.9",
+        "hostname": "﻿  测试设备　",
+        "osRelease": "synthetic-release"
+      },
+      "expected": {
+        "clientDeviceId": "00000000-0000-4000-8000-000000000001",
+        "clientPlatform": "desktop-windows",
+        "clientVersion": "1.2.9",
+        "deviceName": "测试设备",
+        "os": "windows",
+        "osVersion": "synthetic-release"
+      }
+    },
+    {
+      "input": {
+        "clientDeviceId": "00000000-0000-4000-8000-000000000001",
+        "platform": "win32",
+        "appVersion": "1.2.9",
+        "hostname": "machine",
+        "osRelease": "synthetic-release"
+      },
+      "expected": {
+        "clientDeviceId": "00000000-0000-4000-8000-000000000001",
+        "clientPlatform": "desktop-windows",
+        "clientVersion": "1.2.9",
+        "deviceName": "machine",
+        "os": "windows",
+        "osVersion": "synthetic-release"
+      }
+    },
+    {
+      "input": {
+        "clientDeviceId": "00000000-0000-4000-8000-000000000001",
+        "platform": "win32",
+        "appVersion": "1.2.9",
+        "hostname": "\r\n\u0000",
+        "osRelease": "synthetic-release"
+      },
+      "expected": {
+        "clientDeviceId": "00000000-0000-4000-8000-000000000001",
+        "clientPlatform": "desktop-windows",
+        "clientVersion": "1.2.9",
+        "deviceName": "Desktop",
+        "os": "windows",
+        "osVersion": "synthetic-release"
+      }
+    },
+    {
+      "input": {
+        "clientDeviceId": "00000000-0000-4000-8000-000000000001",
+        "platform": "win32",
+        "appVersion": "1.2.9",
+        "hostname": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx😀",
+        "osRelease": "synthetic-release"
+      },
+      "expected": {
+        "clientDeviceId": "00000000-0000-4000-8000-000000000001",
+        "clientPlatform": "desktop-windows",
+        "clientVersion": "1.2.9",
+        "deviceName": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\ud83d",
+        "os": "windows",
+        "osVersion": "synthetic-release"
+      }
+    },
+    {
+      "input": {
+        "clientDeviceId": "00000000-0000-4000-8000-000000000001",
+        "platform": "win32",
+        "appVersion": "1.2.9",
+        "hostname": "😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀",
+        "osRelease": "synthetic-release"
+      },
+      "expected": {
+        "clientDeviceId": "00000000-0000-4000-8000-000000000001",
+        "clientPlatform": "desktop-windows",
+        "clientVersion": "1.2.9",
+        "deviceName": "😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀",
+        "os": "windows",
+        "osVersion": "synthetic-release"
+      }
+    },
+    {
+      "input": {
+        "clientDeviceId": "00000000-0000-4000-8000-000000000001",
+        "platform": "darwin",
+        "appVersion": "1.2.9",
+        "hostname": "  Sample\t\nDesktop  ",
+        "osRelease": "synthetic-release"
+      },
+      "expected": {
+        "clientDeviceId": "00000000-0000-4000-8000-000000000001",
+        "clientPlatform": "desktop-macos",
+        "clientVersion": "1.2.9",
+        "deviceName": "Sample Desktop",
+        "os": "macos",
+        "osVersion": "synthetic-release"
+      }
+    },
+    {
+      "input": {
+        "clientDeviceId": "00000000-0000-4000-8000-000000000001",
+        "platform": "darwin",
+        "appVersion": "1.2.9",
+        "hostname": "﻿  测试设备　",
+        "osRelease": "synthetic-release"
+      },
+      "expected": {
+        "clientDeviceId": "00000000-0000-4000-8000-000000000001",
+        "clientPlatform": "desktop-macos",
+        "clientVersion": "1.2.9",
+        "deviceName": "测试设备",
+        "os": "macos",
+        "osVersion": "synthetic-release"
+      }
+    },
+    {
+      "input": {
+        "clientDeviceId": "00000000-0000-4000-8000-000000000001",
+        "platform": "darwin",
+        "appVersion": "1.2.9",
+        "hostname": "machine",
+        "osRelease": "synthetic-release"
+      },
+      "expected": {
+        "clientDeviceId": "00000000-0000-4000-8000-000000000001",
+        "clientPlatform": "desktop-macos",
+        "clientVersion": "1.2.9",
+        "deviceName": "machine",
+        "os": "macos",
+        "osVersion": "synthetic-release"
+      }
+    },
+    {
+      "input": {
+        "clientDeviceId": "00000000-0000-4000-8000-000000000001",
+        "platform": "darwin",
+        "appVersion": "1.2.9",
+        "hostname": "\r\n\u0000",
+        "osRelease": "synthetic-release"
+      },
+      "expected": {
+        "clientDeviceId": "00000000-0000-4000-8000-000000000001",
+        "clientPlatform": "desktop-macos",
+        "clientVersion": "1.2.9",
+        "deviceName": "Desktop",
+        "os": "macos",
+        "osVersion": "synthetic-release"
+      }
+    },
+    {
+      "input": {
+        "clientDeviceId": "00000000-0000-4000-8000-000000000001",
+        "platform": "darwin",
+        "appVersion": "1.2.9",
+        "hostname": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx😀",
+        "osRelease": "synthetic-release"
+      },
+      "expected": {
+        "clientDeviceId": "00000000-0000-4000-8000-000000000001",
+        "clientPlatform": "desktop-macos",
+        "clientVersion": "1.2.9",
+        "deviceName": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\ud83d",
+        "os": "macos",
+        "osVersion": "synthetic-release"
+      }
+    },
+    {
+      "input": {
+        "clientDeviceId": "00000000-0000-4000-8000-000000000001",
+        "platform": "darwin",
+        "appVersion": "1.2.9",
+        "hostname": "😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀",
+        "osRelease": "synthetic-release"
+      },
+      "expected": {
+        "clientDeviceId": "00000000-0000-4000-8000-000000000001",
+        "clientPlatform": "desktop-macos",
+        "clientVersion": "1.2.9",
+        "deviceName": "😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀",
+        "os": "macos",
+        "osVersion": "synthetic-release"
+      }
+    },
+    {
+      "input": {
+        "clientDeviceId": "00000000-0000-4000-8000-000000000001",
+        "platform": "linux",
+        "appVersion": "1.2.9",
+        "hostname": "  Sample\t\nDesktop  ",
+        "osRelease": "synthetic-release"
+      },
+      "expected": {
+        "clientDeviceId": "00000000-0000-4000-8000-000000000001",
+        "clientPlatform": "desktop-linux",
+        "clientVersion": "1.2.9",
+        "deviceName": "Sample Desktop",
+        "os": "linux",
+        "osVersion": "synthetic-release"
+      }
+    },
+    {
+      "input": {
+        "clientDeviceId": "00000000-0000-4000-8000-000000000001",
+        "platform": "linux",
+        "appVersion": "1.2.9",
+        "hostname": "﻿  测试设备　",
+        "osRelease": "synthetic-release"
+      },
+      "expected": {
+        "clientDeviceId": "00000000-0000-4000-8000-000000000001",
+        "clientPlatform": "desktop-linux",
+        "clientVersion": "1.2.9",
+        "deviceName": "测试设备",
+        "os": "linux",
+        "osVersion": "synthetic-release"
+      }
+    },
+    {
+      "input": {
+        "clientDeviceId": "00000000-0000-4000-8000-000000000001",
+        "platform": "linux",
+        "appVersion": "1.2.9",
+        "hostname": "machine",
+        "osRelease": "synthetic-release"
+      },
+      "expected": {
+        "clientDeviceId": "00000000-0000-4000-8000-000000000001",
+        "clientPlatform": "desktop-linux",
+        "clientVersion": "1.2.9",
+        "deviceName": "machine",
+        "os": "linux",
+        "osVersion": "synthetic-release"
+      }
+    },
+    {
+      "input": {
+        "clientDeviceId": "00000000-0000-4000-8000-000000000001",
+        "platform": "linux",
+        "appVersion": "1.2.9",
+        "hostname": "\r\n\u0000",
+        "osRelease": "synthetic-release"
+      },
+      "expected": {
+        "clientDeviceId": "00000000-0000-4000-8000-000000000001",
+        "clientPlatform": "desktop-linux",
+        "clientVersion": "1.2.9",
+        "deviceName": "Desktop",
+        "os": "linux",
+        "osVersion": "synthetic-release"
+      }
+    },
+    {
+      "input": {
+        "clientDeviceId": "00000000-0000-4000-8000-000000000001",
+        "platform": "linux",
+        "appVersion": "1.2.9",
+        "hostname": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx😀",
+        "osRelease": "synthetic-release"
+      },
+      "expected": {
+        "clientDeviceId": "00000000-0000-4000-8000-000000000001",
+        "clientPlatform": "desktop-linux",
+        "clientVersion": "1.2.9",
+        "deviceName": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\ud83d",
+        "os": "linux",
+        "osVersion": "synthetic-release"
+      }
+    },
+    {
+      "input": {
+        "clientDeviceId": "00000000-0000-4000-8000-000000000001",
+        "platform": "linux",
+        "appVersion": "1.2.9",
+        "hostname": "😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀",
+        "osRelease": "synthetic-release"
+      },
+      "expected": {
+        "clientDeviceId": "00000000-0000-4000-8000-000000000001",
+        "clientPlatform": "desktop-linux",
+        "clientVersion": "1.2.9",
+        "deviceName": "😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀",
+        "os": "linux",
+        "osVersion": "synthetic-release"
+      }
+    }
+  ],
+  "revisions": [
+    {
+      "content": "",
+      "expected": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "content": "abc",
+      "expected": "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    },
+    {
+      "content": "# Box Agent Configuration\n",
+      "expected": "79aca86e813234a10f5d4b9c72e01848a1b41dfb799cec1c0425ab07e112f9e8"
+    },
+    {
+      "content": "配置: 中文\r\n",
+      "expected": "68325149554838b82adf03161fed05f076c6f64cff294e9f0ff0d8cb7b241199"
+    },
+    {
+      "content": "x\ny",
+      "expected": "9ab9de25768ac172235e119b76362ecddad33878fe9a7792cdddbe47236f9a87"
+    },
+    {
+      "content": "x\r\ny",
+      "expected": "b81d54de3d39c210c9579f8b7f4c0cf68d4394a068c150ae6d2556371675b32d"
+    }
+  ]
+}

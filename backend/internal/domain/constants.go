@@ -37,7 +37,8 @@ const (
 	PlatformCommandCode = "command_code"
 	// PlatformCline 是 Cline API（多模型聚合，OpenAI 兼容 Chat Completions；按量积分计费，
 	// 另有 ClinePass 订阅）。
-	PlatformCline = "cline"
+	PlatformCline   = "cline"
+	PlatformRaccoon = "raccoon"
 	// PlatformOllamaCloud 是 Ollama Cloud 订阅制聚合上游（多协议 API Key 网关）。
 	PlatformOllamaCloud = "ollama_cloud"
 	PlatformComposite   = "composite"

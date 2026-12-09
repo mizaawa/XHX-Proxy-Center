@@ -162,6 +162,9 @@ const qwenModels = [
 ]
 
 // DeepSeek
+// Native desktop model IDs are not the direct DeepSeek API catalog.
+const raccoonModels = ['sn-deepseek-v4-1-flash-1017']
+
 const deepseekModels = [
   'deepseek-v4-pro', 'deepseek-v4-flash', 'deepseek-v4-flash-vision-exp', 'deepseek-flash',
   'deepseek-coder',
@@ -307,6 +310,7 @@ const allModelsList: string[] = Array.from(new Set([
   ...zhipuModels,
   ...qwenModels,
   ...deepseekModels,
+  ...raccoonModels,
   ...mistralModels,
   ...metaModels,
   ...xaiModels,
@@ -529,6 +533,7 @@ export function getModelsByPlatform(platform: string): string[] {
     case 'zhipu': return zhipuModels
     case 'qwen': return qwenModels
     case 'deepseek': return deepseekModels
+    case 'raccoon': return raccoonModels
     case 'mistral': return mistralModels
     case 'meta': return metaModels
     case 'xai':
@@ -590,6 +595,7 @@ export function getModelsByPlatform(platform: string): string[] {
 
 // 按平台获取预设映射
 export function getPresetMappingsByPlatform(platform: string) {
+  if (platform === 'raccoon') return []
   if (platform === 'openai') return openaiPresetMappings
   if (platform === 'gemini') return geminiPresetMappings
   if (platform === 'grok' || platform === 'xai') return grokPresetMappings

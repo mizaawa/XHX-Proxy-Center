@@ -8,6 +8,11 @@ import { buildModelMappingObject, claudeModels, getModelsByPlatform, getPresetMa
 import { BUILTIN_PLATFORM_CATALOG, resetPlatformCatalog, setPlatformCatalog } from '@/constants/platformCatalog'
 
 describe('useModelWhitelist', () => {
+  it('uses the native Raccoon catalog rather than Anthropic defaults', () => {
+    expect(getModelsByPlatform('raccoon')).toEqual(['sn-deepseek-v4-1-flash-1017'])
+    expect(getPresetMappingsByPlatform('raccoon')).toEqual([])
+  })
+
   it('Kimi Coding Plan model options include exact K3.1 IDs', () => {
     for (const platform of ['kimi', 'moonshot']) {
       const models = getModelsByPlatform(platform)

@@ -338,6 +338,25 @@ describe('EditAccountModal', () => {
 
   afterEach(() => vi.useRealTimers())
 
+  it('loads and preserves native Raccoon model routing without replacing a redacted credential', async () => {
+    const model = 'sn-deepseek-v4-1-flash-1017'
+    const account = { ...buildAccount(), platform: 'raccoon', type: 'oauth',
+      credentials: { auth_mode: 'native_desktop', model_mapping: { [model]: model } },
+      credentials_status: { has_access_token: true }, extra: {} }
+    updateAccountMock.mockReset().mockResolvedValue(account)
+    checkMixedChannelRiskMock.mockReset().mockResolvedValue({ has_risk: false })
+    const wrapper = mountModal(account)
+    await flushPromises()
+    expect(wrapper.get('[data-testid="model-whitelist-value"]').text()).toBe(model)
+    expect(wrapper.get<HTMLTextAreaElement>('#raccoon-credential-json').element.value).toBe('')
+    await wrapper.get('form#edit-account-form').trigger('submit.prevent')
+    await flushPromises()
+    expect(updateAccountMock).toHaveBeenCalledOnce()
+    expect(updateAccountMock.mock.calls[0][1].credentials.model_mapping).toEqual({ [model]: model })
+    expect(updateAccountMock.mock.calls[0][1].credentials.access_token).toBeUndefined()
+    wrapper.unmount()
+  })
+
   it('uses the saved connection until the administrator changes the upstream', async () => {
     const account = buildAccount()
     account.notes = 'local notes'

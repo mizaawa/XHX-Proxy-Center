@@ -212,6 +212,11 @@ func (a *Account) EffectiveLoadFactor() int {
 }
 
 func (a *Account) IsSchedulable() bool {
+	if a.IsRaccoon() && a.GetCredential("refresh_token") == "" {
+		if expires := a.GetCredentialAsTime("expires_at"); expires != nil && !time.Now().Before(*expires) {
+			return false
+		}
+	}
 	if !a.IsActive() || !a.Schedulable {
 		return false
 	}
@@ -1627,6 +1632,9 @@ func (a *Account) IsOpenAIApiKey() bool {
 // 适用 openai、国产 OpenAI 兼容供应商（kimi/zhipu/deepseek）、OpenCode Go 与
 // Ollama Cloud；grok 走 GetGrokBaseURL，此处对 grok 返回 "" 以保持原有行为。
 func (a *Account) GetOpenAIBaseURL() string {
+	if a.IsRaccoon() {
+		return RaccoonBaseURL
+	}
 	if !a.IsOpenAI() && !a.IsMultiProtocolAPIKey() {
 		return ""
 	}
@@ -2044,6 +2052,10 @@ func (a *Account) GetOpenAISessionID() string {
 }
 
 func (a *Account) SupportsOpenAIEndpointCapability(capability OpenAIEndpointCapability) bool {
+	// Native Raccoon is chat inference only, not image-generation/search/live.
+	if a.IsRaccoon() {
+		return capability == "" || capability == OpenAIEndpointCapabilityChatCompletions
+	}
 	if a == nil {
 		return false
 	}

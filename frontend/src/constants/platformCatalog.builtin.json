@@ -307,6 +307,12 @@
           }
         ]
       }
+    },
+    {
+      "id": "raccoon",
+      "display_name": "商汤小浣熊",
+      "gateway": "openai",
+      "cn_provider": false
     }
   ],
   "composite_precedence": [
@@ -323,6 +329,7 @@
     "typesafe",
     "command_code",
     "cline",
-    "ollama_cloud"
+    "ollama_cloud",
+    "raccoon"
   ]
 }

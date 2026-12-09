@@ -331,6 +331,9 @@ func (s *OpenAIGatewayService) streamRawChatCompletions(
 	pendingLines := make([]string, 0, 8)
 	refusalDetector := newOpenAIChatSilentRefusalDetector(requestBodyLen)
 	var terminal openAIRawStreamTerminalState
+	var raccoonValidation raccoonStreamValidator
+	var raccoonValidationErr error
+	raccoonDone := false
 
 	writeLine := func(line string) {
 		if clientDisconnected {
@@ -369,6 +372,14 @@ func (s *OpenAIGatewayService) streamRawChatCompletions(
 		refusalDetector.ObserveSSELine(line)
 		if payload, ok := extractOpenAISSEDataLine(line); ok {
 			trimmedPayload := strings.TrimSpace(payload)
+			if account.IsRaccoon() {
+				if raccoonValidationErr = raccoonValidation.observe(trimmedPayload); raccoonValidationErr != nil {
+					break
+				}
+				if trimmedPayload == "[DONE]" {
+					raccoonDone = true
+				}
+			}
 			terminal.ObserveDataLine(trimmedPayload)
 			if trimmedPayload != "[DONE]" {
 				observer.ObserveOpenAI([]byte(payload), strings.TrimSpace(gjson.Get(payload, "type").String()))
@@ -412,6 +423,14 @@ func (s *OpenAIGatewayService) streamRawChatCompletions(
 	}
 
 	scanErr := scanner.Err()
+	if account.IsRaccoon() && scanErr == nil && !clientDisconnected {
+		if raccoonValidationErr != nil {
+			return resultWithUsage(), newOpenAIUpstreamStreamReadError(raccoonValidationErr)
+		}
+		if !raccoonDone {
+			return resultWithUsage(), newOpenAIUpstreamStreamReadError(ErrOpenAIUpstreamStreamTruncated)
+		}
+	}
 	if scanErr != nil && !errors.Is(scanErr, context.Canceled) && !errors.Is(scanErr, context.DeadlineExceeded) {
 		logger.L().Warn("openai chat_completions raw: stream read error",
 			zap.Error(scanErr),
@@ -537,6 +556,12 @@ func (s *OpenAIGatewayService) bufferRawChatCompletions(
 	observer := upstreamResponseModelObserverFromContext(c)
 	if observer == nil {
 		observer = beginUpstreamResponseModelObservation(c)
+	}
+	if account.IsRaccoon() {
+		if err := validateRaccoonJSONResponse(respBody); err != nil {
+			writeChatCompletionsError(c, http.StatusBadGateway, "api_error", err.Error())
+			return nil, err
+		}
 	}
 	observer.ObserveOpenAI(respBody, strings.TrimSpace(gjson.GetBytes(respBody, "type").String()))
 

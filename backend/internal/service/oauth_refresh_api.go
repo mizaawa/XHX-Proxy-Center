@@ -10,6 +10,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/Wei-Shaw/sub2api/internal/pkg/raccoonoauth"
 )
 
 // OAuthRefreshExecutor 各平台实现的 OAuth 刷新执行器
@@ -133,10 +135,11 @@ func snapshotOAuthRefreshAccount(account *Account) *Account {
 // OAuthRefreshAPI 统一的 OAuth Token 刷新入口
 // 封装分布式锁、进程内互斥锁、DB 重读、已刷新检查、竞争恢复等通用逻辑
 type OAuthRefreshAPI struct {
-	accountRepo AccountRepository
-	tokenCache  GeminiTokenCache // 可选，nil = 无分布式锁
-	lockTTL     time.Duration
-	localLocks  sync.Map // key: cacheKey string -> value: *contextMutex
+	raccoonFailures sync.Map
+	accountRepo     AccountRepository
+	tokenCache      GeminiTokenCache // 可选，nil = 无分布式锁
+	lockTTL         time.Duration
+	localLocks      sync.Map // key: cacheKey string -> value: *contextMutex
 }
 
 // NewOAuthRefreshAPI 创建统一刷新 API
@@ -272,9 +275,42 @@ func (api *OAuthRefreshAPI) RefreshIfNeeded(
 		}, nil
 	}
 
+	if freshAccount.IsRaccoon() {
+		if value, ok := api.raccoonFailures.Load(freshAccount.ID); ok {
+			failure, valid := value.(raccoonRefreshFailure)
+			if valid && reflect.DeepEqual(freshAccount.Credentials, failure.credentials) && time.Now().Before(failure.until) {
+				return nil, failure.err
+			}
+			api.raccoonFailures.Delete(freshAccount.ID)
+		}
+	}
 	// 4. 执行平台特定刷新逻辑
 	attemptedAccount := snapshotOAuthRefreshAccount(freshAccount)
 	newCredentials, refreshErr := executor.Refresh(ctx, freshAccount)
+	if attemptedAccount.IsRaccoon() && refreshErr != nil {
+		delay := time.Minute
+		var status *raccoonoauth.StatusError
+		if errors.As(refreshErr, &status) && status.RetryAfter > delay {
+			delay = status.RetryAfter
+		}
+		if errors.Is(refreshErr, raccoonoauth.ErrLoginRequired) {
+			delay = 24 * time.Hour
+		}
+		api.raccoonFailures.Store(attemptedAccount.ID, raccoonRefreshFailure{shallowCopyMap(attemptedAccount.Credentials), time.Now().Add(delay), refreshErr})
+	}
+	if attemptedAccount.IsRaccoon() && newCredentials != nil {
+		current, applied, err := persistRaccoonRefreshCredentials(ctx, api.accountRepo, attemptedAccount, newCredentials)
+		if err != nil {
+			api.raccoonFailures.Store(attemptedAccount.ID, raccoonRefreshFailure{shallowCopyMap(attemptedAccount.Credentials), time.Now().Add(24 * time.Hour), err})
+			return nil, err
+		}
+		if refreshErr != nil && applied {
+			api.raccoonFailures.Store(current.ID, raccoonRefreshFailure{shallowCopyMap(current.Credentials), time.Now().Add(time.Minute), refreshErr})
+			return &OAuthRefreshResult{Account: current, Refreshed: true, NewCredentials: newCredentials}, refreshErr
+		}
+		api.raccoonFailures.Delete(attemptedAccount.ID)
+		return &OAuthRefreshResult{Account: current, Refreshed: applied, NewCredentials: newCredentials}, nil
+	}
 	if refreshErr == nil && hasOpenAIRefreshCredentials(attemptedAccount, newCredentials) {
 		// The upstream rotation is irreversible. Cancellation of optional
 		// enrichment must not discard its result or cause an old-token retry.

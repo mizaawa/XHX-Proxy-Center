@@ -8,12 +8,14 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
 	"strings"
 	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/pkg/apicompat"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/logger"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/raccoonoauth"
 	"github.com/Wei-Shaw/sub2api/internal/util/responseheaders"
 	"github.com/gin-gonic/gin"
 	"go.uber.org/zap"
@@ -119,6 +121,10 @@ func (s *OpenAIGatewayService) failoverOpenAIUpstreamHTTPError(
 	upstreamModel string,
 ) *UpstreamFailoverError {
 	shouldFailover := s.shouldFailoverOpenAIUpstreamResponse(account, resp.StatusCode, upstreamMsg, respBody)
+	raccoonRestricted := account.IsRaccoon() && raccoonoauth.IsClientRestriction(resp.StatusCode, respBody)
+	if raccoonRestricted {
+		shouldFailover = true
+	}
 	tempUnscheduled := false
 	if c != nil && account != nil && account.Platform != PlatformGrok && !shouldFailover && !IsResponseCommitted(c) && s.rateLimitService != nil {
 		tempUnscheduled = s.rateLimitService.CheckErrorPolicy(ctx, account, resp.StatusCode, respBody, upstreamModel) == ErrorPolicyTempUnscheduled
@@ -154,10 +160,18 @@ func (s *OpenAIGatewayService) failoverOpenAIUpstreamHTTPError(
 		Detail:             upstreamDetail,
 	})
 	shouldDisable := tempUnscheduled
-	if account.Platform != PlatformGrok && !tempUnscheduled {
+	if raccoonRestricted {
+		// Never route a multi-hour provider restriction through the generic 5s 429
+		// fallback. A stale response must not overwrite concurrent reauthorization.
+		if _, err := s.quarantineRaccoonRestriction(ctx, account); err != nil {
+			slog.Warn("raccoon_restriction_quarantine_failed", "account_id", account.ID)
+		}
+		shouldDisable = true
+	}
+	if account.Platform != PlatformGrok && !tempUnscheduled && !raccoonRestricted {
 		shouldDisable = s.handleOpenAIAccountUpstreamError(ctx, account, resp.StatusCode, resp.Header, respBody, upstreamModel)
 	}
-	return s.newOpenAIAccountFailoverError(
+	failure := s.newOpenAIAccountFailoverError(
 		account,
 		resp.StatusCode,
 		resp.Header,
@@ -166,10 +180,18 @@ func (s *OpenAIGatewayService) failoverOpenAIUpstreamHTTPError(
 		shouldDisable,
 		!shouldDisable && account.IsPoolMode() && (account.IsPoolModeRetryableStatus(resp.StatusCode) || isOpenAITransientProcessingError(resp.StatusCode, upstreamMsg, respBody)),
 	)
+	if raccoonRestricted {
+		failure.NextAccountAction = NextAccountStop
+		failure.RetryableOnSameAccount = false
+	}
+	return failure
 }
 
 // openAIChatCompletionsTargetURL 解析账号的（非 Grok）Chat Completions 上游端点。
 func (s *OpenAIGatewayService) openAIChatCompletionsTargetURL(account *Account) (string, error) {
+	if account.IsRaccoon() {
+		return RaccoonChatURL, nil
+	}
 	baseURL := account.GetOpenAIBaseURL()
 	if baseURL == "" {
 		if account.IsMultiProtocolAPIKey() {
@@ -188,7 +210,11 @@ func (s *OpenAIGatewayService) openAIChatCompletionsTargetURL(account *Account) 
 
 // resolveCCFallbackTarget 解析两条 CC 回退路径共用的账号凭证与上游端点
 // （回退路径仅面向 APIKey 账号，凭证恒为 openai api_key）。
-func (s *OpenAIGatewayService) resolveCCFallbackTarget(account *Account) (apiKey string, targetURL string, err error) {
+func (s *OpenAIGatewayService) resolveCCFallbackTarget(ctx context.Context, account *Account) (apiKey string, targetURL string, err error) {
+	if account.IsRaccoon() {
+		apiKey, err = s.getRaccoonAccessToken(ctx, account, "")
+		return apiKey, RaccoonChatURL, err
+	}
 	apiKey = strings.TrimSpace(account.GetOpenAIProtocolAPIKey())
 	if apiKey == "" {
 		return "", "", fmt.Errorf("account %d missing api_key", account.ID)
@@ -217,6 +243,17 @@ func (s *OpenAIGatewayService) sendCCUpstreamRequest(
 	userAgent string,
 	grokCacheIdentity string,
 ) (*http.Response, error) {
+	if account.IsRaccoon() {
+		if targetURL != RaccoonChatURL {
+			return nil, fmt.Errorf("Raccoon credentials cannot be sent to another origin")
+		}
+		prepared, err := raccoonoauth.PrepareRequest("chat", body)
+		if err != nil {
+			return nil, err
+		}
+		body = prepared.Body
+		ctx = WithHTTPUpstreamRedirectsDisabled(ctx)
+	}
 	// DeepSeek thinking mode 要求历史 assistant 回传 reasoning_content。
 	// Responses→CC 回退在加密-only / 缺 reasoning item 且缓存未命中时会漏掉该
 	// 字段，上游 400 "The `reasoning_content` in the thinking mode must be
@@ -277,11 +314,30 @@ func (s *OpenAIGatewayService) sendCCUpstreamRequest(
 	account.ApplyHeaderOverrides(upstreamReq.Context(), upstreamReq.Header)
 	applyOpenCodeSessionHeader(c, account, targetURL, upstreamReq.Header, body)
 
+	if account.IsRaccoon() {
+		upstreamReq.Header.Set("Authorization", "Bearer "+bearerToken)
+		if err := applyRaccoonHeaders(upstreamReq, account); err != nil {
+			return nil, err
+		}
+	}
 	proxyURL := ""
 	if account.ProxyID != nil && account.Proxy != nil {
 		proxyURL = account.Proxy.URL()
 	}
+	if account.IsRaccoon() && account.ProxyID != nil && account.Proxy == nil {
+		return nil, fmt.Errorf("configured Raccoon proxy is unavailable")
+	}
 	resp, err := s.doOpenAIUpstream(upstreamReq, proxyURL, account)
+	if err == nil && account.IsRaccoon() && resp.StatusCode == http.StatusUnauthorized {
+		// Refresh a legacy credential once; IAM requires a new browser login.
+		if token, refreshErr := s.getRaccoonAccessToken(ctx, account, bearerToken); refreshErr == nil && token != bearerToken {
+			_ = resp.Body.Close()
+			retry := upstreamReq.Clone(upstreamReq.Context())
+			retry.Body = io.NopCloser(bytes.NewReader(body))
+			retry.Header.Set("Authorization", "Bearer "+token)
+			resp, err = s.doOpenAIUpstream(retry, proxyURL, account)
+		}
+	}
 	if err != nil {
 		return nil, s.handleOpenAIUpstreamTransportError(ctx, c, account, err, false)
 	}
@@ -319,6 +375,7 @@ func (s *OpenAIGatewayService) scanCCStream(
 	emit func(*apicompat.ChatCompletionsChunk),
 ) ccStreamScanState {
 	var st ccStreamScanState
+	var raccoonValidation raccoonStreamValidator
 
 	scanner := s.newUpstreamSSEScanner(resp.Body)
 	for scanner.Scan() {
@@ -333,6 +390,12 @@ func (s *OpenAIGatewayService) scanCCStream(
 		payload = strings.TrimSpace(payload)
 		if payload == "" {
 			continue
+		}
+		if account.IsRaccoon() {
+			if err := raccoonValidation.observe(payload); err != nil {
+				st.Err = err
+				break
+			}
 		}
 		if payload == "[DONE]" {
 			st.SawDone = true
@@ -351,6 +414,10 @@ func (s *OpenAIGatewayService) scanCCStream(
 
 		var chunk apicompat.ChatCompletionsChunk
 		if err := json.Unmarshal([]byte(payload), &chunk); err != nil {
+			if account.IsRaccoon() {
+				st.Err = errors.New("invalid Raccoon stream chunk")
+				break
+			}
 			logger.L().Warn(logPrefix+": failed to parse chat stream chunk",
 				zap.Error(err),
 				zap.String("request_id", requestID),
@@ -372,6 +439,9 @@ func (s *OpenAIGatewayService) scanCCStream(
 			)
 		}
 		st.Err = err
+	}
+	if account.IsRaccoon() && st.Err == nil && !st.SawDone {
+		st.Err = io.ErrUnexpectedEOF
 	}
 	return st
 }
@@ -407,6 +477,12 @@ func (s *OpenAIGatewayService) readCCUpstreamJSONResponse(
 	// DeepSeek 完全一致的形态。
 	respBody = applyRawChatCompletionsReasoningCompatResponse(account, upstreamModel, respBody)
 
+	if account.IsRaccoon() {
+		if err := validateRaccoonJSONResponse(respBody); err != nil {
+			writeError(c, http.StatusBadGateway, "api_error", err.Error())
+			return nil, OpenAIUsage{}, err
+		}
+	}
 	var ccResp apicompat.ChatCompletionsResponse
 	if err := json.Unmarshal(respBody, &ccResp); err != nil {
 		writeError(c, http.StatusBadGateway, "api_error", "Failed to parse upstream response")

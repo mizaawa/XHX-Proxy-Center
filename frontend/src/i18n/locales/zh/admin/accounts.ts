@@ -346,6 +346,7 @@ export default {
         opencode_go: 'OpenCode',
         typesafe: 'TypeSafe / Jev',
         ollama_cloud: 'Ollama Cloud',
+        raccoon: '商汤小浣熊',
       },
       cnProviders: {
         accountMode: {
@@ -993,7 +994,8 @@ export default {
       searchModels: '搜索模型...',
       noMatchingModels: '没有匹配的模型',
       fillRelatedModels: '同步最新支持模型',
-      syncUpstreamModels: '同步上游支持的模型',
+      syncUpstreamModels: '拉取模型',
+      raccoonModelCatalogHint: '使用此已保存账号拉取上游模型目录。目录可见不代表已验证调用权限，新增选择需保存后生效。',
       syncUpstreamModelsLoading: '同步上游中...',
       syncUpstreamModelsSuccess: '已从上游同步 {count} 个新模型（上游共 {total} 个）',
       syncUpstreamModelsNoChanges: '上游 {count} 个模型均已在白名单中',

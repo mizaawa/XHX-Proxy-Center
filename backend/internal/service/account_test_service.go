@@ -31,6 +31,7 @@ import (
 	"github.com/Wei-Shaw/sub2api/internal/pkg/geminicli"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/openai"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/openai_compat"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/raccoonoauth"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/xai"
 	"github.com/Wei-Shaw/sub2api/internal/util/urlvalidator"
 	"github.com/gin-gonic/gin"
@@ -385,6 +386,10 @@ func (s *AccountTestService) TestAccountConnection(c *gin.Context, accountID int
 		s.sendEvent(c, TestEvent{Type: "content", Text: "Synthetic Anthropic OAuth account is healthy and interactive."})
 		s.sendEvent(c, TestEvent{Type: "test_complete", Success: true})
 		return nil
+	}
+
+	if account.IsRaccoon() {
+		return s.testRaccoonAccountConnection(c, account, modelID, prompt)
 	}
 
 	// Route to platform-specific test method
@@ -2181,6 +2186,10 @@ func (s *AccountTestService) testOpenAIChatCompletionsConnection(
 ) error {
 	ctx := c.Request.Context()
 	apiURL := buildOpenAIChatCompletionsURL(normalizedBaseURL)
+	if account.IsRaccoon() {
+		apiURL = RaccoonChatURL
+		ctx = WithHTTPUpstreamRedirectsDisabled(ctx)
+	}
 
 	c.Writer.Header().Set("Content-Type", "text/event-stream")
 	c.Writer.Header().Set("Cache-Control", "no-cache")
@@ -2202,6 +2211,11 @@ func (s *AccountTestService) testOpenAIChatCompletionsConnection(
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Accept", "text/event-stream")
 	req.Header.Set("Authorization", "Bearer "+authToken)
+	if account.IsRaccoon() {
+		if err := applyRaccoonHeaders(req, account); err != nil {
+			return s.sendErrorAndEnd(c, err.Error())
+		}
+	}
 
 	// 官方 OpenCode / Command Code 上游收敛为规范客户端 UA，与真实转发路径一致。
 	applyOpenCodeUpstreamUserAgent(account, apiURL, req.Header)
@@ -2210,18 +2224,46 @@ func (s *AccountTestService) testOpenAIChatCompletionsConnection(
 	account.ApplyHeaderOverrides(req.Context(), req.Header)
 	applyOpenCodeSessionHeader(c, account, apiURL, req.Header, payloadBytes)
 
+	if account.IsRaccoon() && account.ProxyID != nil && account.Proxy == nil {
+		return s.sendErrorAndEnd(c, "Configured Raccoon proxy unavailable")
+	}
 	proxyURL := ""
 	if account.ProxyID != nil && account.Proxy != nil {
 		proxyURL = account.Proxy.URL()
 	}
 
-	resp, err := s.httpUpstream.DoWithTLS(req, proxyURL, account.ID, account.Concurrency, s.tlsFPProfileService.ResolveTLSProfile(account))
+	var resp *http.Response
+	if account.IsRaccoon() {
+		req.Header.Set("Authorization", "Bearer "+authToken)
+		if err := applyRaccoonHeaders(req, account); err != nil {
+			return s.sendErrorAndEnd(c, err.Error())
+		}
+		resp, err = s.httpUpstream.Do(req, proxyURL, account.ID, account.Concurrency)
+	} else {
+		resp, err = s.httpUpstream.DoWithTLS(req, proxyURL, account.ID, account.Concurrency, s.tlsFPProfileService.ResolveTLSProfile(account))
+	}
 	if err != nil {
+		if account.IsRaccoon() {
+			return s.sendErrorAndEnd(c, "Raccoon connection failed")
+		}
 		return s.sendErrorAndEnd(c, fmt.Sprintf("Chat Completions API (/v1/chat/completions) request failed: %s", err.Error()))
 	}
 	defer func() { _ = resp.Body.Close() }()
 
 	if resp.StatusCode != http.StatusOK {
+		if account.IsRaccoon() {
+			body, _ := io.ReadAll(io.LimitReader(resp.Body, 64*1024))
+			if raccoonoauth.IsClientRestriction(resp.StatusCode, body) {
+				if s.openaiGatewayService == nil {
+					return s.sendErrorAndEnd(c, "Raccoon restriction could not be persisted; stop testing this account")
+				}
+				if _, err := s.openaiGatewayService.quarantineRaccoonRestriction(ctx, account); err != nil {
+					return s.sendErrorAndEnd(c, "Raccoon restriction could not be persisted; stop testing this account")
+				}
+				return s.sendErrorAndEnd(c, RaccoonRestrictionMessage)
+			}
+			return s.sendErrorAndEnd(c, fmt.Sprintf("Raccoon upstream HTTP %d", resp.StatusCode))
+		}
 		body, _ := io.ReadAll(resp.Body)
 		if resp.StatusCode == http.StatusTooManyRequests {
 			s.reconcileOpenAI429State(ctx, account, resp.Header, body)

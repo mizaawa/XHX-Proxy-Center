@@ -471,6 +471,8 @@ type OpenAIGatewayService struct {
 	deferredService       *DeferredService
 	openAITokenProvider   *OpenAITokenProvider
 	grokTokenProvider     *GrokTokenProvider
+	raccoonRefreshOnce    sync.Once
+	raccoonRefreshAPI     *OAuthRefreshAPI
 	toolCorrector         *CodexToolCorrector
 	openaiWSResolver      OpenAIWSProtocolResolver
 	resolver              *ModelPricingResolver
@@ -1249,6 +1251,10 @@ func (s *OpenAIGatewayService) GetAccessToken(ctx context.Context, account *Acco
 			return "", "", err
 		}
 		account = credAccount
+	}
+	if account.IsRaccoon() {
+		token, err := s.getRaccoonAccessToken(ctx, account, "")
+		return token, "oauth", err
 	}
 	switch account.Type {
 	case AccountTypeOAuth:

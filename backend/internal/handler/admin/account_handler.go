@@ -1412,6 +1412,13 @@ func (h *AccountHandler) PreviewFromCRS(c *gin.Context) {
 // refreshSingleAccount refreshes credentials for a single OAuth account.
 // Returns (updatedAccount, warning, error) where warning is used for Antigravity ProjectIDMissing scenario.
 func (h *AccountHandler) refreshSingleAccount(ctx context.Context, account *service.Account) (*service.Account, string, error) {
+	if account.IsRaccoon() {
+		if h.accountTestService == nil {
+			return nil, "", fmt.Errorf("raccoon service unavailable")
+		}
+		updated, err := h.accountTestService.RefreshRaccoonAccount(ctx, account)
+		return updated, "", err
+	}
 	if !account.IsOAuth() {
 		return nil, "", infraerrors.BadRequest("NOT_OAUTH", "cannot refresh non-OAuth account")
 	}
@@ -2824,6 +2831,20 @@ func (h *AccountHandler) GetAvailableModels(c *gin.Context) {
 }
 
 func (h *AccountHandler) respondAvailableModels(c *gin.Context, account *service.Account) {
+	if account.IsRaccoon() {
+		models := []openai.Model{}
+		for name := range account.GetModelMapping() {
+			if !strings.Contains(name, "*") {
+				models = append(models, openai.Model{ID: name, Type: "model", DisplayName: name})
+			}
+		}
+		if len(models) == 0 {
+			models = append(models, openai.Model{ID: service.RaccoonDefaultModel, Type: "model", DisplayName: "DeepSeek v4.1 Flash 1017"})
+		}
+		sort.Slice(models, func(i, j int) bool { return models[i].ID < models[j].ID })
+		response.Success(c, models)
+		return
+	}
 	// Handle OpenAI accounts
 	if account.IsOpenAI() {
 		// Prefer the shared, account-keyed upstream catalog. If discovery fails,

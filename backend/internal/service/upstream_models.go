@@ -209,6 +209,13 @@ func newUpstreamModelSyncInternalError(message string, err error) error {
 // FetchUpstreamSupportedModels fetches only live model IDs. The admin sync path
 // uses SyncUpstreamModelCatalog so capability metadata can also be persisted.
 func (s *AccountTestService) FetchUpstreamSupportedModels(ctx context.Context, account *Account) ([]string, error) {
+	if account != nil && account.IsRaccoon() {
+		catalog, err := s.fetchRaccoonModelCatalog(ctx, account)
+		if err != nil {
+			return nil, err
+		}
+		return catalog.Models, nil
+	}
 	models, _, err := s.fetchUpstreamModelList(ctx, account)
 	return models, err
 }
@@ -223,6 +230,11 @@ func (s *AccountTestService) FetchUpstreamSupportedModels(ctx context.Context, a
 // snapshot. When no model is complete, the existing account snapshot is left
 // untouched.
 func (s *AccountTestService) SyncUpstreamModelCatalog(ctx context.Context, account *Account) (*UpstreamModelCatalog, error) {
+	// Raccoon has a native catalog, not an OpenAI /models endpoint. Do not
+	// fall back to configured IDs or enrich its private IDs from public registries.
+	if account != nil && account.IsRaccoon() {
+		return s.fetchRaccoonModelCatalog(ctx, account)
+	}
 	fetched, err := s.fetchUpstreamModelListWithObservation(ctx, account)
 	var (
 		models          []string

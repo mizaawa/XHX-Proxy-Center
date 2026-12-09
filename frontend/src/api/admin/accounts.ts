@@ -1151,7 +1151,14 @@ export async function refreshOpenCodeGoUsage(id: number): Promise<OpenCodeGoUsag
   return data
 }
 
+/** Validate an explicit native session or exchange an explicitly supplied callback. */
+export async function prepareRaccoonCredentials(input: { credentials?: Record<string, unknown>; callback?: string; proxy_id?: number | null }): Promise<Record<string, unknown>> {
+  const { data } = await apiClient.post<Record<string, unknown>>('/admin/accounts/raccoon/prepare', input)
+  return data
+}
+
 export const accountsAPI = {
+  prepareRaccoonCredentials,
   list,
   listWithEtag,
   getUpstreamBillingRatesWithEtag,

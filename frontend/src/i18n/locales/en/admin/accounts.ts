@@ -117,6 +117,7 @@ export default {
         opencode_go: 'OpenCode',
         typesafe: 'TypeSafe / Jev',
         ollama_cloud: 'Ollama Cloud',
+        raccoon: 'SenseTime Raccoon',
       },
       cnProviders: {
         accountMode: {
@@ -875,7 +876,8 @@ export default {
       searchModels: 'Search models...',
       noMatchingModels: 'No matching models',
       fillRelatedModels: 'Sync latest supported models',
-      syncUpstreamModels: 'Sync upstream supported models',
+      syncUpstreamModels: 'Pull models',
+      raccoonModelCatalogHint: 'Pulls the upstream catalog with this saved account. Model visibility does not guarantee inference access. New selections take effect after saving.',
       syncUpstreamModelsLoading: 'Syncing upstream...',
       syncUpstreamModelsSuccess: 'Synced {count} new model(s) from upstream ({total} upstream total)',
       syncUpstreamModelsNoChanges: 'All {count} upstream model(s) are already in the whitelist',

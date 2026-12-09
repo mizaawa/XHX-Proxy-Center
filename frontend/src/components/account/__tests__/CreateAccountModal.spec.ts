@@ -9,6 +9,7 @@ import {
 
 const {
   createAccountMock,
+  prepareRaccoonCredentialsMock,
   probeUpstreamBillingMock,
   previewUpstreamGroup,
   syncUpstreamModelsMock,
@@ -18,6 +19,7 @@ const {
   authIsSimpleMode,
 } = vi.hoisted(() => ({
   createAccountMock: vi.fn(),
+  prepareRaccoonCredentialsMock: vi.fn(),
   probeUpstreamBillingMock: vi.fn(),
   previewUpstreamGroup: vi.fn(),
   syncUpstreamModelsMock: vi.fn(),
@@ -68,6 +70,7 @@ vi.mock('@/api/admin', () => ({
 }))
 
 vi.mock('@/api/admin/accounts', () => ({
+  prepareRaccoonCredentials: prepareRaccoonCredentialsMock,
   getAntigravityDefaultModelMapping: vi.fn().mockResolvedValue([]),
 }))
 
@@ -224,6 +227,26 @@ describe('CreateAccountModal OpenAI long-context billing', () => {
   })
 
   afterEach(() => vi.useRealTimers())
+
+  it.each([true, false])('creates native Raccoon credentials without Anthropic model leakage (simple=%s)', async (simple) => {
+    authIsSimpleMode.value = simple
+    prepareRaccoonCredentialsMock.mockReset().mockResolvedValue({ access_token: 'synthetic-native-token', auth_mode: 'native_desktop' })
+    const wrapper = mountModal()
+    await wrapper.get('[data-testid="platform-raccoon"]').trigger('click')
+    await flushPromises()
+    await wrapper.get('[data-tour="account-form-name"]').setValue('Native Raccoon')
+    await wrapper.get('#raccoon-credential-json').setValue('{"access_token":"synthetic-native-token"}')
+    await wrapper.get('form#create-account-form').trigger('submit.prevent')
+    await flushPromises()
+    expect(prepareRaccoonCredentialsMock).toHaveBeenCalledOnce()
+    expect(createAccountMock).toHaveBeenCalledOnce()
+    expect(createAccountMock.mock.calls[0][0]).toMatchObject({
+      name: 'Native Raccoon', platform: 'raccoon', type: 'oauth', concurrency: 1,
+      credentials: { auth_mode: 'native_desktop', model_mapping: { 'sn-deepseek-v4-1-flash-1017': 'sn-deepseek-v4-1-flash-1017' } }
+    })
+    expect(Object.keys(createAccountMock.mock.calls[0][0].credentials.model_mapping)).toEqual(['sn-deepseek-v4-1-flash-1017'])
+    wrapper.unmount()
+  })
 
   it('fills the name and notes from the unsaved API key and its adaptive Chat URL', async () => {
     const wrapper = mountModal()
