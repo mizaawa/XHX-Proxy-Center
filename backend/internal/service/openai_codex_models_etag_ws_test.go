@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/config"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/egressusage"
 	coderws "github.com/coder/websocket"
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/require"
@@ -17,7 +18,7 @@ import (
 
 // runCodexMetadataWSTurn relays one upstream turn to a WebSocket client and
 // returns the events the client received up to response.completed.
-func runCodexMetadataWSTurn(t *testing.T, passthrough bool, groupID int64, upstreamEvents [][]byte) [][]byte {
+func runCodexMetadataWSTurn(t *testing.T, passthrough bool, groupID int64, upstreamEvents [][]byte, policy ...egressusage.Config) [][]byte {
 	t.Helper()
 	gin.SetMode(gin.TestMode)
 
@@ -78,6 +79,9 @@ func runCodexMetadataWSTurn(t *testing.T, passthrough bool, groupID int64, upstr
 
 		ginCtx, _ := gin.CreateTestContext(httptest.NewRecorder())
 		ginCtx.Request = r.Clone(r.Context())
+		if len(policy) > 0 {
+			ginCtx.Request = ginCtx.Request.WithContext(egressusage.WithTurns(ginCtx.Request.Context(), &egressusage.Turns{Load: func() egressusage.Config { return policy[0] }}))
+		}
 		ginCtx.Set("api_key", &APIKey{GroupID: &groupID})
 
 		readCtx, cancel := context.WithTimeout(r.Context(), 3*time.Second)
@@ -195,4 +199,30 @@ func TestCodexResponseMetadataETagNotRewrittenAfterConfiguredManifestOverWebSock
 	metadata := codexMetadataEvent(t, events)
 	require.False(t, gjson.GetBytes(metadata, "headers.x-models-etag").Exists())
 	require.Equal(t, "kept", gjson.GetBytes(metadata, "headers.x-codex-other").String())
+}
+
+func TestResponsesWSBothWritersProjectOnlyClientUsage(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		passthrough bool
+	}{{"ctx_pool", false}, {"passthrough", true}} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := egressusage.Default()
+			cfg.Enabled = true
+			cfg.ReadMin = 90
+			cfg.ReadMax = 90
+			cfg.WriteMin = 90
+			cfg.WriteMax = 90
+			cfg.ScaleEnabled = true
+			cfg.ScalePercent = 123
+			terminal := []byte(`{"type":"response.completed","response":{"id":"resp_egress_boundary","model":"gpt-5.1","usage":{"input_tokens":10000,"output_tokens":1000}}}`)
+			events := runCodexMetadataWSTurn(t, tc.passthrough, 96099, [][]byte{terminal}, cfg)
+			require.NotEmpty(t, events)
+			got := events[len(events)-1]
+			for key, want := range map[string]int64{"input_tokens": 12300, "output_tokens": 1230, "input_tokens_details.cached_tokens": 11070, "input_tokens_details.cache_write_tokens": 1107} {
+				require.Equal(t, want, gjson.GetBytes(got, "response.usage."+key).Int(), key)
+			}
+			require.EqualValues(t, 10000, gjson.GetBytes(terminal, "response.usage.input_tokens").Int())
+		})
+	}
 }

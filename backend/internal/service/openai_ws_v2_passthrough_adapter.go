@@ -11,6 +11,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/Wei-Shaw/sub2api/internal/pkg/egressusage"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/logger"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/openai"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/requestmodel"
@@ -21,6 +22,7 @@ import (
 )
 
 type openAIWSClientFrameConn struct {
+	usageTurns           *egressusage.Turns
 	conn                 *coderws.Conn
 	controlCtx           context.Context
 	interTurnIdleTimeout time.Duration
@@ -663,6 +665,7 @@ func (c *openAIWSClientFrameConn) WriteFrame(ctx context.Context, msgType coderw
 		if rewritten, changed := sanitizeOpenAICapacityShedErrorCodeForClient(payload); changed {
 			payload = rewritten
 		}
+		payload = c.usageTurns.Rewrite(payload)
 	}
 	return c.conn.Write(ctx, msgType, payload)
 }
@@ -967,7 +970,12 @@ func (s *OpenAIGatewayService) proxyResponsesWebSocketV2Passthrough(
 	completedTurns := atomic.Int32{}
 	turnLifecycle := newOpenAIWSPassthroughTurnLifecycle(true)
 	var acceptedTurnStartedAt atomic.Pointer[time.Time]
+	var turns *egressusage.Turns
+	if c != nil {
+		turns = egressusage.RequestTurns(c.Request)
+	}
 	clientFrameConn := &openAIWSClientFrameConn{
+		usageTurns:           turns,
 		conn:                 clientConn,
 		controlCtx:           ctx,
 		interTurnIdleTimeout: s.openAIWSIngressInterTurnIdleTimeout(),

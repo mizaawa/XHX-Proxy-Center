@@ -608,6 +608,8 @@ func registerSettingsRoutes(admin *gin.RouterGroup, h *handler.Handlers, stepUpA
 		adminSettings.GET("/stream-timeout", h.Admin.Setting.GetStreamTimeoutSettings)
 		adminSettings.PUT("/stream-timeout", h.Admin.Setting.UpdateStreamTimeoutSettings)
 		// 请求整流器配置
+		adminSettings.GET("/cache-simulation", h.Admin.Setting.GetEgressUsageSettings)
+		adminSettings.PUT("/cache-simulation", h.Admin.Setting.UpdateEgressUsageSettings)
 		adminSettings.GET("/rectifier", h.Admin.Setting.GetRectifierSettings)
 		adminSettings.PUT("/rectifier", h.Admin.Setting.UpdateRectifierSettings)
 		// Beta 策略配置
