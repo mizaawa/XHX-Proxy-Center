@@ -104,13 +104,13 @@
       <button
         v-if="canSyncUpstream && showSyncButton"
         type="button"
-        data-testid="sync-upstream-models"
+        :data-testid="isBulkRaccoonSync ? 'bulk-sync-upstream-models' : 'sync-upstream-models'"
         @click="syncUpstreamModels"
         :disabled="isSyncingUpstream"
         :aria-busy="isSyncingUpstream"
         class="rounded-lg border border-emerald-200 px-3 py-1.5 text-sm text-emerald-600 hover:bg-emerald-50 disabled:cursor-not-allowed disabled:opacity-60 dark:border-emerald-800 dark:text-emerald-400 dark:hover:bg-emerald-900/30"
       >
-        {{ isSyncingUpstream ? t('admin.accounts.syncUpstreamModelsLoading') : t('admin.accounts.syncUpstreamModels') }}
+        {{ isSyncingUpstream ? t('admin.accounts.syncUpstreamModelsLoading') : isBulkRaccoonSync ? t('admin.accounts.raccoonBulkPull') : t('admin.accounts.syncUpstreamModels') }}
       </button>
       <button
         type="button"
@@ -121,8 +121,8 @@
       </button>
     </div>
 
-    <p v-if="normalizedPlatforms.includes('raccoon')" class="mb-3 text-xs text-gray-500 dark:text-gray-400" data-testid="raccoon-model-catalog-hint">
-      {{ t('admin.accounts.raccoonModelCatalogHint') }}
+    <p v-if="isBulkRaccoonSync || (!bulkAccountIds && normalizedPlatforms.includes('raccoon'))" class="mb-3 text-xs text-gray-500 dark:text-gray-400" data-testid="raccoon-model-catalog-hint">
+      {{ isBulkRaccoonSync ? t('admin.accounts.raccoonBulkCatalogHint') : t('admin.accounts.raccoonModelCatalogHint') }}
     </p>
 
     <!-- Custom Model Input -->
@@ -156,6 +156,7 @@ import { useI18n } from 'vue-i18n'
 import { useAppStore } from '@/stores/app'
 import { accountsAPI } from '@/api/admin/accounts'
 import type { SyncUpstreamPreviewParams } from '@/api/admin/accounts'
+import { pullRaccoonCatalogs } from '@/utils/raccoonModelCatalog'
 import { useClipboard } from '@/composables/useClipboard'
 import ModelIcon from '@/components/common/ModelIcon.vue'
 import Icon from '@/components/icons/Icon.vue'
@@ -171,6 +172,7 @@ const props = withDefaults(defineProps<{
   platform?: string
   platforms?: string[]
   accountId?: number
+  bulkAccountIds?: number[]
   syncCredentials?: {
     platform: string
     type: string
@@ -197,7 +199,7 @@ const isSyncingUpstream = ref(false)
 let upstreamSyncVersion = 0
 
 watch(
-  () => [props.accountId, props.platform, props.platforms, props.syncCredentials],
+  () => [props.accountId, props.bulkAccountIds, props.platform, props.platforms, props.syncCredentials],
   () => {
     upstreamSyncVersion += 1
     isSyncingUpstream.value = false
@@ -226,7 +228,14 @@ const normalizedPlatforms = computed(() => {
   )
 })
 
+const isBulkRaccoonSync = computed(() =>
+  Boolean(props.bulkAccountIds?.length) &&
+  normalizedPlatforms.value.length === 1 && normalizedPlatforms.value[0] === 'raccoon' &&
+  supportsUpstreamModelSync('raccoon')
+)
+
 const canSyncUpstream = computed(() => {
+  if (props.bulkAccountIds) return isBulkRaccoonSync.value
   if (props.accountId) {
     if (normalizedPlatforms.value.length === 0) return true
     return normalizedPlatforms.value.some(supportsUpstreamModelSync)
@@ -320,6 +329,13 @@ const fillRelated = () => {
   emit('update:modelValue', newModels)
 }
 
+const appendUpstreamModels = (models: string[]) => {
+  const existing = new Set(props.modelValue)
+  const additions = models.filter(model => !existing.has(model))
+  emit('update:modelValue', [...props.modelValue, ...additions])
+  return additions.length
+}
+
 const syncUpstreamModels = async () => {
   if (isSyncingUpstream.value || !canSyncUpstream.value) return
 
@@ -329,6 +345,22 @@ const syncUpstreamModels = async () => {
   const isCurrentSync = () => syncVersion === upstreamSyncVersion
   isSyncingUpstream.value = true
   try {
+    if (props.bulkAccountIds) {
+      const { models, failed, total } = await pullRaccoonCatalogs(props.bulkAccountIds, isCurrentSync)
+      if (!isCurrentSync()) return
+      const added = models.length ? appendUpstreamModels(models) : 0
+      if (failed === total) {
+        appStore.showError(t('admin.accounts.raccoonBulkPullFailed', { total }))
+      } else if (failed) {
+        appStore.showWarning(t('admin.accounts.raccoonBulkPullPartial', { failed, total, added }))
+      } else if (!models.length) {
+        appStore.showInfo(t('admin.accounts.syncUpstreamModelsEmpty'))
+      } else {
+        appStore.showSuccess(t('admin.accounts.raccoonBulkPullDone', { total, added }))
+      }
+      return
+    }
+
     let result
     if (accountId) {
       result = await accountsAPI.syncUpstreamModels(accountId)
@@ -354,16 +386,7 @@ const syncUpstreamModels = async () => {
       emit('upstream-synced')
     }
 
-    const newModels = [...props.modelValue]
-    let addedCount = 0
-    for (const model of upstreamModels) {
-      if (!newModels.includes(model)) {
-        newModels.push(model)
-        addedCount += 1
-      }
-    }
-
-    emit('update:modelValue', newModels)
+    const addedCount = appendUpstreamModels(upstreamModels)
     const warnings = result.warnings ?? []
     const hasPartialMetadata = warnings.some(
       warning => warning.code === 'upstream_model_metadata_partial'

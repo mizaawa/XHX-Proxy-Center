@@ -5,9 +5,12 @@ import BulkEditAccountModal from '../BulkEditAccountModal.vue'
 import ModelWhitelistSelector from '../ModelWhitelistSelector.vue'
 import { adminAPI } from '@/api/admin'
 
-const { showError, showSuccess, translate } = vi.hoisted(() => ({
+const { showError, showSuccess, showInfo, showWarning, syncUpstreamModels, translate } = vi.hoisted(() => ({
   showError: vi.fn(),
   showSuccess: vi.fn(),
+  showInfo: vi.fn(),
+  showWarning: vi.fn(),
+  syncUpstreamModels: vi.fn(),
   translate: vi.fn((key: string) => key)
 }))
 
@@ -15,7 +18,8 @@ vi.mock('@/stores/app', () => ({
   useAppStore: () => ({
     showError,
     showSuccess,
-    showInfo: vi.fn()
+    showInfo,
+    showWarning
   })
 }))
 
@@ -29,6 +33,7 @@ vi.mock('@/api/admin', () => ({
 }))
 
 vi.mock('@/api/admin/accounts', () => ({
+  accountsAPI: { syncUpstreamModels },
   getAntigravityDefaultModelMapping: vi.fn()
 }))
 
@@ -86,6 +91,9 @@ describe('BulkEditAccountModal', () => {
     vi.mocked(adminAPI.accounts.checkMixedChannelRisk).mockReset()
     showError.mockReset()
     showSuccess.mockReset()
+    showWarning.mockReset()
+    showInfo.mockReset()
+    syncUpstreamModels.mockReset()
     translate.mockClear()
 
     vi.mocked(adminAPI.accounts.bulkUpdate).mockResolvedValue({
@@ -96,6 +104,88 @@ describe('BulkEditAccountModal', () => {
     vi.mocked(adminAPI.accounts.checkMixedChannelRisk).mockResolvedValue({
       has_risk: false
     } as any)
+  })
+
+  const raccoonSelection = { selectedPlatforms: ['raccoon'], selectedTypes: ['oauth'] }
+  const pullButton = '[data-testid="bulk-sync-upstream-models"]'
+  const enableModels = '#bulk-edit-model-restriction-enabled'
+
+  it('pulls every selected Raccoon catalog and saves a deduplicated allowlist only on submit', async () => {
+    syncUpstreamModels.mockResolvedValueOnce({ models: [' shared ', 'one', ''] })
+      .mockResolvedValueOnce({ models: ['shared', 'two'] })
+    const wrapper = mountModal(raccoonSelection)
+    expect(wrapper.find(pullButton).exists()).toBe(false)
+    await wrapper.get(enableModels).setValue(true)
+    const selector = wrapper.getComponent(ModelWhitelistSelector)
+    await selector.get('input[placeholder="admin.accounts.enterCustomModelName"]').setValue('manual')
+    await selector.get('input[placeholder="admin.accounts.enterCustomModelName"]').trigger('keydown.enter')
+    await wrapper.get(pullButton).trigger('click')
+    await flushPromises()
+    expect(syncUpstreamModels.mock.calls).toEqual([[1], [2]])
+    expect(selector.props('modelValue')).toEqual(['manual', 'one', 'shared', 'two'])
+    expect(adminAPI.accounts.bulkUpdate).not.toHaveBeenCalled()
+    await wrapper.get('#bulk-edit-account-form').trigger('submit.prevent')
+    await flushPromises()
+    expect(adminAPI.accounts.bulkUpdate).toHaveBeenCalledWith([1, 2], {
+      credentials: { model_mapping: { manual: 'manual', one: 'one', shared: 'shared', two: 'two' } }
+    })
+    wrapper.unmount()
+  })
+
+  it('reports partial and total failures without importing fallback IDs or clearing the draft', async () => {
+    syncUpstreamModels.mockResolvedValueOnce({ models: ['ok'] }).mockRejectedValueOnce(new Error('limited'))
+      .mockResolvedValueOnce({ discovery_source: 'configured_fallback', models: ['not-upstream'] })
+      .mockRejectedValueOnce(new Error('expired'))
+    const wrapper = mountModal(raccoonSelection)
+    await wrapper.get(enableModels).setValue(true)
+    const selector = wrapper.getComponent(ModelWhitelistSelector)
+    await wrapper.get(pullButton).trigger('click')
+    await flushPromises()
+    expect(showWarning).toHaveBeenCalledWith('admin.accounts.raccoonBulkPullPartial')
+    expect(selector.props('modelValue')).toEqual(['ok'])
+    await wrapper.get(pullButton).trigger('click')
+    await flushPromises()
+    expect(showError).toHaveBeenCalledWith('admin.accounts.raccoonBulkPullFailed')
+    expect(selector.props('modelValue')).toEqual(['ok'])
+    expect(adminAPI.accounts.bulkUpdate).not.toHaveBeenCalled()
+    wrapper.unmount()
+  })
+
+  it('blocks premature submits and drops outstanding results and queued IDs when the modal closes', async () => {
+    let finish!: (catalog: { models: string[] }) => void
+    const pending = new Promise(resolve => { finish = resolve })
+    syncUpstreamModels.mockReturnValue(pending)
+    const wrapper = mountModal({ ...raccoonSelection, accountIds: [1, 2, 3, 4, 5] })
+    await wrapper.get(enableModels).setValue(true)
+    await wrapper.get(pullButton).trigger('click')
+    expect(wrapper.get('button[form="bulk-edit-account-form"]').attributes('disabled')).toBeDefined()
+    await wrapper.get(pullButton).trigger('click')
+    await wrapper.get('#bulk-edit-account-form').trigger('submit.prevent')
+    expect(adminAPI.accounts.bulkUpdate).not.toHaveBeenCalled()
+    expect(syncUpstreamModels.mock.calls).toEqual([[1], [2], [3]])
+    await wrapper.setProps({ show: false })
+    await wrapper.setProps({ show: true, accountIds: [6, 7] })
+    await wrapper.get(enableModels).setValue(true)
+    finish({ models: ['stale'] })
+    await flushPromises()
+    expect(syncUpstreamModels).toHaveBeenCalledTimes(3)
+    expect(wrapper.getComponent(ModelWhitelistSelector).props('modelValue')).toEqual([])
+    expect(showSuccess).not.toHaveBeenCalled()
+    wrapper.unmount()
+  })
+
+  it.each([
+    { selectedPlatforms: ['raccoon', 'openai'] },
+    { selectedPlatforms: ['grok'] },
+    { selectedPlatforms: [] },
+    { accountIds: [] },
+    { target: { mode: 'filtered', selectedPlatforms: ['raccoon'], previewCount: 25, filters: { platform: 'raccoon' } } }
+  ])('never pulls mixed, unknown or filter-only targets: %j', async props => {
+    const wrapper = mountModal({ ...raccoonSelection, ...props })
+    await wrapper.get(enableModels).setValue(true)
+    expect(wrapper.find(pullButton).exists()).toBe(false)
+    expect(syncUpstreamModels).not.toHaveBeenCalled()
+    wrapper.unmount()
   })
 
   it('批量修改倍率时提示自动同步账号需要先关闭同步', async () => {

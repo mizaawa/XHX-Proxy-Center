@@ -424,7 +424,9 @@
               </div>
 
               <ModelWhitelistSelector
+                ref="whitelistSelector"
                 v-model="allowedModels"
+                :bulk-account-ids="bulkCatalogAccountIds"
                 :model-mappings="modelMappings"
                 :platforms="targetSelectedPlatforms"
               />
@@ -1513,7 +1515,7 @@
         <button
           type="submit"
           form="bulk-edit-account-form"
-          :disabled="submitting"
+          :disabled="submitting || whitelistSelector?.isSyncingUpstream"
           class="btn btn-primary"
         >
           <svg
@@ -1738,6 +1740,10 @@ interface ModelMapping {
 // State - field enable flags
 const enableBaseUrl = ref(false)
 const enableModelRestriction = ref(false)
+const whitelistSelector = ref<InstanceType<typeof ModelWhitelistSelector> | null>(null)
+const bulkCatalogAccountIds = computed(() =>
+  props.show && enableModelRestriction.value && targetMode.value === 'selected' ? props.accountIds : []
+)
 const enableCustomErrorCodes = ref(false)
 const enableInterceptWarmup = ref(false)
 // 身份上报变量仅 api_key 账号可用：所选账号里只要混有其它类型就不开放
@@ -2319,6 +2325,7 @@ const preCheckMixedChannelRisk = async (built: Record<string, unknown>): Promise
 }
 
 const handleSubmit = async () => {
+  if (whitelistSelector.value?.isSyncingUpstream) return
   if (targetMode.value === 'selected' && props.accountIds.length === 0) {
     appStore.showError(t('admin.accounts.bulkEdit.noSelection'))
     return

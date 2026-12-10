@@ -1,9 +1,10 @@
-interface AccountIDRow {
-  id: number
-}
+import type { AccountListItem } from '@/types'
+
+export type AccountSelectionKind = Pick<AccountListItem, 'platform' | 'type'>
+type AccountSelectionRow = AccountSelectionKind & { id: number }
 
 interface AccountListPage {
-  items: AccountIDRow[]
+  items: AccountSelectionRow[]
   total: number
   pages?: number
 }
@@ -16,10 +17,10 @@ type AccountPageFetcher = (
 
 const SELECT_ALL_PAGE_SIZE = 1000
 
-export async function fetchAllAccountIds(
+export async function fetchAccountSelection(
   fetchPage: AccountPageFetcher,
   filters: Record<string, unknown>
-): Promise<number[]> {
+): Promise<Map<number, AccountSelectionKind>> {
   const requestFilters = {
     ...filters,
     lite: '1',
@@ -30,16 +31,19 @@ export async function fetchAllAccountIds(
     firstPage.pages ?? 0,
     Math.ceil(firstPage.total / SELECT_ALL_PAGE_SIZE)
   )
-  const ids = firstPage.items.map(account => account.id)
+  const selection = new Map<number, AccountSelectionKind>()
+  const addPage = (items: AccountSelectionRow[]) => {
+    for (const { id, platform, type } of items) selection.set(id, { platform, type })
+  }
+  addPage(firstPage.items)
 
   for (let page = 2; page <= pageCount; page++) {
     const result = await fetchPage(page, SELECT_ALL_PAGE_SIZE, requestFilters)
-    ids.push(...result.items.map(account => account.id))
+    addPage(result.items)
   }
 
-  const uniqueIDs = Array.from(new Set(ids))
-  if (uniqueIDs.length !== firstPage.total) {
+  if (selection.size !== firstPage.total) {
     throw new Error('账号列表结果不完整')
   }
-  return uniqueIDs
+  return selection
 }

@@ -478,7 +478,7 @@
     <ImportDataModal :show="showImportData" @close="showImportData = false" @imported="handleDataImported" />
     <BulkEditAccountModal
       :show="showBulkEdit"
-      :account-ids="selIds"
+      :account-ids="bulkEditTarget?.mode === 'selected' ? bulkEditTarget.accountIds : selIds"
       :selected-platforms="selPlatforms"
       :selected-types="selTypes"
       :target="bulkEditTarget ?? undefined"
@@ -503,7 +503,7 @@
 </template>
 
 <script setup lang="ts">
-import { ref, reactive, computed, onMounted, onUnmounted, toRaw, watch } from 'vue'
+import { ref, shallowRef, reactive, computed, onMounted, onUnmounted, toRaw, watch } from 'vue'
 import { useIntervalFn } from '@vueuse/core'
 import { useI18n } from 'vue-i18n'
 import { useAppStore } from '@/stores/app'
@@ -543,7 +543,7 @@ import PlatformTypeBadge from '@/components/common/PlatformTypeBadge.vue'
 import Icon from '@/components/icons/Icon.vue'
 import ErrorPassthroughRulesModal from '@/components/admin/ErrorPassthroughRulesModal.vue'
 import TLSFingerprintProfilesModal from '@/components/admin/TLSFingerprintProfilesModal.vue'
-import { fetchAllAccountIds } from '@/utils/accountSelection'
+import { fetchAccountSelection, type AccountSelectionKind } from '@/utils/accountSelection'
 import { buildGrokUsageRefreshKey, buildAccountUsageRefreshKey } from '@/utils/accountUsageRefresh'
 import { formatDateTime, formatRelativeTime } from '@/utils/format'
 import { proxyExpiryBadgeClass, proxyExpiryLabelKey } from '@/utils/proxyExpiry'
@@ -590,22 +590,13 @@ type AccountBulkEditTarget =
       selectedPlatforms: AccountPlatform[]
       selectedTypes: AccountType[]
     }
-const selPlatforms = computed<AccountPlatform[]>(() => {
-  const platforms = new Set(
-    accounts.value
-      .filter(a => isSelected(a.id))
-      .map(a => a.platform)
-  )
-  return [...platforms]
-})
-const selTypes = computed<AccountType[]>(() => {
-  const types = new Set(
-    accounts.value
-      .filter(a => isSelected(a.id))
-      .map(a => a.type)
-  )
-  return [...types]
-})
+// Keep only routing metadata for selected rows, including rows on other pages.
+const selectedKinds = shallowRef(new Map<number, AccountSelectionKind>())
+const knownSelection = computed(() =>
+  selectedKinds.value.size === selIds.value.length ? [...selectedKinds.value.values()] : []
+)
+const selPlatforms = computed(() => [...new Set(knownSelection.value.map(row => row.platform))])
+const selTypes = computed(() => [...new Set(knownSelection.value.map(row => row.type))])
 const showCreate = ref(false)
 const showEdit = ref(false)
 const showSync = ref(false)
@@ -1184,6 +1175,13 @@ const {
 } = useTableSelection<AccountListItem>({
   rows: accounts,
   getId: (account) => account.id
+})
+
+watch([selectedSet, accounts], ([ids, visible]) => {
+  const next = new Map(selectedKinds.value)
+  for (const id of next.keys()) if (!ids.has(id)) next.delete(id)
+  for (const { id, platform, type } of visible) if (ids.has(id)) next.set(id, { platform, type })
+  selectedKinds.value = next
 })
 
 const selectingAllResults = ref(false)
@@ -2153,12 +2151,14 @@ const handleSelectAllResults = async () => {
   const filters = buildBulkEditFilterSnapshot()
   selectingAllResults.value = true
   try {
-    const ids = await fetchAllAccountIds(
+    const selection = await fetchAccountSelection(
       (page, pageSize, requestFilters) => adminAPI.accounts.list(page, pageSize, requestFilters),
       filters
     )
     if (requestVersion !== selectionRequestVersion.value) return
 
+    selectedKinds.value = selection
+    const ids = [...selection.keys()]
     setSelectedIds(ids)
     selectedAllResultIDs.value = new Set(ids)
   } catch (error) {

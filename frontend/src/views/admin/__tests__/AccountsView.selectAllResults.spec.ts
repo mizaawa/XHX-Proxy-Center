@@ -81,7 +81,7 @@ const makeAccounts = (count: number) => Array.from({ length: count }, (_, index)
 
 const AccountBulkActionsBarStub = {
   props: ['selectedIds', 'totalResults', 'selectingAll', 'allResultsSelected'],
-  emits: ['select-all-results', 'select-page', 'clear', 'refresh-token'],
+  emits: ['select-all-results', 'select-page', 'clear', 'refresh-token', 'edit-selected'],
   template: `
     <div>
       <span data-test="selected-count">{{ selectedIds.length }}</span>
@@ -90,6 +90,7 @@ const AccountBulkActionsBarStub = {
       <button data-test="select-page" @click="$emit('select-page')">select page</button>
       <button data-test="select-all-results" @click="$emit('select-all-results')">select all</button>
       <button data-test="clear" @click="$emit('clear')">clear</button>
+      <button data-test="edit-selected" @click="$emit('edit-selected')">edit</button>
       <button data-test="refresh-token" @click="$emit('refresh-token')">refresh token</button>
     </div>
   `
@@ -234,6 +235,23 @@ describe('admin AccountsView select all filtered results', () => {
 
     expect(wrapper.get('[data-test="selected-count"]').text()).toBe('0')
     expect(wrapper.get('[data-test="all-results-selected"]').text()).toBe('false')
+  })
+
+  it('includes off-page platforms when deciding which batch actions are safe and freezes the edit target', async () => {
+    const rows = makeAccounts(21).map((row, index) => ({ ...row, platform: index === 20 ? 'openai' : 'raccoon' }))
+    listAccounts.mockImplementation(async (_page: number, pageSize: number) => ({
+      items: rows.slice(0, pageSize), total: rows.length, pages: Math.ceil(rows.length / pageSize)
+    }))
+    const wrapper = mountView()
+    await flushPromises()
+    await wrapper.get('[data-test="select-all-results"]').trigger('click')
+    await flushPromises()
+    await wrapper.get('[data-test="edit-selected"]').trigger('click')
+    const modal = wrapper.getComponent({ name: 'BulkEditAccountModal' })
+    expect(modal.props('target').selectedPlatforms).toEqual(['raccoon', 'openai'])
+    await wrapper.get('[data-test="clear"]').trigger('click')
+    expect(modal.props('accountIds')).toEqual(rows.map(row => row.id))
+    wrapper.unmount()
   })
 
   it('keeps the original page selection when loading all results fails', async () => {
