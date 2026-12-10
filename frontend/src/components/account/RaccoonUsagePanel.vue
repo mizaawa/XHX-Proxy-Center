@@ -1,78 +1,97 @@
 <template>
-  <div class="space-y-1 text-xs" data-testid="raccoon-usage">
-    <div v-if="loading && !usage" role="status">{{ t('common.loading') }}</div>
-    <div v-else-if="error || usage?.error" role="status" class="text-amber-600 dark:text-amber-400">
-      {{ error || t(errorKey) }}
+  <div class="w-52 max-w-full space-y-1.5 text-xs tabular-nums" data-testid="raccoon-usage" :aria-busy="loading">
+    <div class="flex items-center justify-between gap-2">
+      <span class="flex min-w-0 items-center gap-1 text-gray-500 dark:text-gray-400" :title="pointsHint">
+        {{ t('admin.accounts.usageWindow.raccoonUsedRatio') }}
+        <span class="font-semibold text-gray-900 dark:text-gray-100" data-testid="used-percent">{{ progress ? percent(progress.percent) + '%' : '—' }}</span>
+        <span v-if="warnings" class="text-amber-600" :title="warnings" :aria-label="warnings">!</span>
+      </span>
+      <button type="button" class="shrink-0 rounded p-1 text-gray-400 hover:bg-gray-100 hover:text-primary-600 focus-visible:outline focus-visible:outline-2 focus-visible:outline-primary-500 disabled:opacity-50 dark:hover:bg-dark-700"
+        :title="refreshHint" :aria-label="t('admin.accounts.usageWindow.activeQuery')" :disabled="loading" @click="$emit('refresh')">
+        <svg class="h-3 w-3" :class="{ 'animate-spin': loading }" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true">
+          <path stroke-linecap="round" stroke-linejoin="round" d="M20 7v5h-5M4 17v-5h5M6.1 7a7 7 0 0 1 11.5-2L20 8M4 16l2.4 3A7 7 0 0 0 17.9 17" />
+        </svg>
+      </button>
     </div>
-    <template v-else-if="usage?.raccoon_points">
-      <div class="font-medium text-gray-900 dark:text-gray-100">
-        {{ t('admin.accounts.usageWindow.raccoonAvailable') }}:
-        <span data-testid="available-points">{{ number(usage.raccoon_points.available_points) }}</span>
-        {{ t('admin.accounts.usageWindow.raccoonPoints') }}
+    <div v-if="progress" role="progressbar" :aria-label="t('admin.accounts.usageWindow.raccoonUsedRatio')"
+      :aria-valuenow="progress.percent" :aria-valuemin="0" :aria-valuemax="100" :title="pointsHint"
+      class="h-1.5 overflow-hidden rounded-full bg-gray-100 dark:bg-gray-700">
+      <div class="h-full rounded-full transition-[width]" :class="progress.percent >= 80 ? 'bg-amber-500' : 'bg-emerald-500'" :style="{ width: progress.percent + '%' }"></div>
+    </div>
+    <div v-else role="status" class="truncate text-[10px] text-amber-600 dark:text-amber-400" :title="statusText">{{ statusText }}</div>
+    <dl class="grid grid-cols-2 gap-x-3 gap-y-1.5" data-testid="raccoon-metrics">
+      <div class="min-w-0" :title="pointsHint">
+        <dt class="text-[10px] leading-4 text-gray-400">{{ t('admin.accounts.usageWindow.raccoonUsedPoints') }}</dt>
+        <dd class="truncate font-medium leading-4 text-gray-900 dark:text-gray-100" data-testid="used-points">{{ number(progress?.used) }}</dd>
       </div>
-      <div v-if="progress" class="space-y-1" data-testid="raccoon-progress">
-        <div class="flex justify-between gap-3">
-          <span>{{ t('admin.accounts.usageWindow.raccoonUsed') }}: {{ number(progress.used) }}</span>
-          <span data-testid="used-percent">{{ percent(progress.percent) }}%</span>
-        </div>
-        <div role="progressbar" :aria-label="t('admin.accounts.usageWindow.raccoonUsed')"
-          :aria-valuenow="progress.percent" :aria-valuemin="0" :aria-valuemax="100"
-          class="h-1.5 overflow-hidden rounded-full bg-gray-200 dark:bg-gray-700">
-          <div class="h-full rounded-full" :class="progress.percent >= 80 ? 'bg-amber-500' : 'bg-emerald-500'" :style="{ width: progress.percent + '%' }"></div>
-        </div>
-        <div class="text-[10px] text-gray-400">{{ t('admin.accounts.usageWindow.raccoonFormula') }}</div>
-        <div v-if="usage.raccoon_points.usage_window_start && usage.raccoon_points.usage_window_end" class="text-[10px] text-gray-400">
-          {{ formatDateTime(usage.raccoon_points.usage_window_start) }} — {{ formatDateTime(usage.raccoon_points.usage_window_end) }}
-        </div>
+      <div class="min-w-0" :title="pointsHint">
+        <dt class="text-[10px] leading-4 text-gray-400">{{ t('admin.accounts.usageWindow.raccoonRemainingPoints') }}</dt>
+        <dd class="truncate font-medium leading-4 text-gray-900 dark:text-gray-100" data-testid="available-points">{{ number(points?.available_points) }}</dd>
       </div>
-      <div v-else class="text-[10px] text-amber-600">{{ t('admin.accounts.usageWindow.raccoonHistoryIncomplete') }}</div>
-      <div v-for="bucket in buckets" :key="bucket.key" class="flex justify-between gap-3 text-gray-500 dark:text-gray-400">
-        <span>{{ t('admin.accounts.usageWindow.' + bucket.label) }}</span><span>{{ number(bucket.value) }}</span>
+      <div class="min-w-0" :title="outputHint">
+        <dt class="text-[10px] leading-4 text-gray-400">{{ t('admin.accounts.usageWindow.raccoonOutputTokens') }}</dt>
+        <dd class="truncate font-medium leading-4 text-gray-900 dark:text-gray-100" data-testid="output-tokens">{{ compact(tokens?.output_tokens) }}</dd>
       </div>
-      <div v-if="usage.raccoon_points.topup_frozen" class="text-amber-600">{{ t('admin.accounts.usageWindow.raccoonFrozen') }}</div>
-      <div v-if="usage.raccoon_points.enterprise_reserved" class="text-amber-600">{{ t('admin.accounts.usageWindow.raccoonReserved') }}</div>
-      <div class="text-[10px] text-gray-400">{{ t('admin.accounts.usageWindow.raccoonBalanceHint') }}</div>
-      <div v-if="usage.updated_at" class="text-[10px] text-gray-400">{{ formatDateTime(usage.updated_at) }}</div>
-    </template>
-    <div v-else class="text-gray-400">{{ t('admin.accounts.usageWindow.raccoonUnknown') }}</div>
-    <button type="button" class="text-primary-600 hover:underline disabled:opacity-50" :disabled="loading" @click="$emit('refresh')">
-      {{ t('admin.accounts.usageWindow.activeQuery') }}
-    </button>
+      <div class="min-w-0" :title="cacheHint">
+        <dt class="text-[10px] leading-4 text-gray-400">{{ t('admin.accounts.usageWindow.raccoonCacheTokens') }}</dt>
+        <dd class="truncate font-medium leading-4 text-gray-900 dark:text-gray-100" data-testid="cache-tokens">{{ compact(cacheTotal) }}</dd>
+      </div>
+    </dl>
   </div>
 </template>
 
 <script setup lang="ts">
 import { computed } from 'vue'
 import { useI18n } from 'vue-i18n'
-import type { AccountUsageInfo, RaccoonPointsBalance } from '@/types'
+import type { AccountUsageInfo } from '@/types'
 import { formatDateTime } from '@/utils/format'
+
 const props = defineProps<{ usage: AccountUsageInfo | null; loading: boolean; error: string | null }>()
 defineEmits<{ refresh: [] }>()
 const { t, locale } = useI18n()
 const errorKey = computed(() => {
   const labels: Record<string, string> = { unauthenticated: 'raccoonLoginExpired', rate_limited: 'raccoonRateLimited', account_restricted: 'raccoonRestricted' }
-  const suffix = labels[props.usage?.error_code || '']
-  return 'admin.accounts.usageWindow.' + (suffix || 'raccoonUnavailable')
+  return 'admin.accounts.usageWindow.' + (labels[props.usage?.error_code || ''] || 'raccoonUnavailable')
 })
-const number = (value: number) => new Intl.NumberFormat(locale?.value || 'en-US').format(value)
+const valid = (value: unknown): value is number => typeof value === 'number' && Number.isSafeInteger(value) && value >= 0
+const number = (value: unknown) => valid(value) ? new Intl.NumberFormat(locale?.value || 'en-US').format(value) : '—'
+const compact = (value: unknown) => valid(value) ? new Intl.NumberFormat(locale?.value || 'en-US', { notation: 'compact', maximumFractionDigits: 2 }).format(value) : '—'
 const percent = (value: number) => new Intl.NumberFormat(locale?.value || 'en-US', { maximumFractionDigits: 1 }).format(value)
+const points = computed(() => props.usage?.raccoon_points)
+const tokens = computed(() => props.usage?.raccoon_token_usage?.source === 'local_usage_logs' ? props.usage.raccoon_token_usage : undefined)
 const progress = computed(() => {
-  const points = props.usage?.raccoon_points
-  const used = points?.used_points
-  const remaining = points?.available_points
-  if (!points?.usage_complete || typeof used !== 'number' || typeof remaining !== 'number' ||
-    !Number.isSafeInteger(used) || !Number.isSafeInteger(remaining) || used < 0 || remaining < 0) return null
+  const used = points.value?.used_points
+  const remaining = points.value?.available_points
+  if (!points.value?.usage_complete || !valid(used) || !valid(remaining)) return null
   const total = used + remaining
   if (!Number.isSafeInteger(total)) return null
   return { used, remaining, percent: total > 0 ? used / total * 100 : 0 }
 })
-const labels: [keyof RaccoonPointsBalance, string][] = [
-  ['daily_points', 'raccoonDaily'], ['monthly_points', 'raccoonMonthly'],
-  ['reward_points', 'raccoonReward'], ['topup_points', 'raccoonTopup'],
-  ['enterprise_topup_points', 'raccoonEnterprise'], ['total_chargeable_points', 'raccoonChargeable']
-]
-const buckets = computed(() => labels.flatMap(([key, label]) => {
-  const value = props.usage?.raccoon_points?.[key]
-  return typeof value === 'number' && Number.isFinite(value) ? [{ key, label, value }] : []
-}))
+const cacheTotal = computed(() => {
+  const read = tokens.value?.cache_read_tokens
+  const write = tokens.value?.cache_creation_tokens
+  return valid(read) && valid(write) && valid(read + write) ? read + write : undefined
+})
+const statusText = computed(() => {
+  if (props.loading && !props.usage) return t('common.loading')
+  if (props.error || props.usage?.error) return t(errorKey.value)
+  return t('admin.accounts.usageWindow.' + (points.value ? 'raccoonHistoryIncomplete' : 'raccoonUnknown'))
+})
+const warnings = computed(() => [
+  (props.error || props.usage?.raccoon_stale) && (points.value || tokens.value) ? t('admin.accounts.usageWindow.raccoonCachedSnapshot') : '',
+  points.value?.topup_frozen ? t('admin.accounts.usageWindow.raccoonFrozen') : '',
+  points.value?.enterprise_reserved ? t('admin.accounts.usageWindow.raccoonReserved') : ''
+].filter(Boolean).join(' · '))
+const pointsHint = computed(() => {
+  const lines = [`${t('admin.accounts.usageWindow.raccoonUsedPoints')}: ${number(progress.value?.used)} · ${t('admin.accounts.usageWindow.raccoonRemainingPoints')}: ${number(points.value?.available_points)}`, t('admin.accounts.usageWindow.raccoonFormula'), t('admin.accounts.usageWindow.raccoonBalanceHint')]
+  if (props.usage?.updated_at) lines.push(formatDateTime(props.usage.updated_at))
+  if (points.value?.usage_window_start && points.value.usage_window_end) lines.push(`${formatDateTime(points.value.usage_window_start)} — ${formatDateTime(points.value.usage_window_end)}`)
+  return lines.join('\n')
+})
+const tokenScope = computed(() => [t('admin.accounts.usageWindow.raccoonTokenScope'), tokens.value?.updated_at ? formatDateTime(tokens.value.updated_at) : ''].filter(Boolean).join('\n'))
+const outputHint = computed(() => `${tokenScope.value}
+${t('admin.accounts.usageWindow.raccoonOutputTokens')}: ${number(tokens.value?.output_tokens)}`)
+const cacheHint = computed(() => `${tokenScope.value}
+${t('admin.accounts.usageWindow.raccoonCacheDetail', { read: number(tokens.value?.cache_read_tokens), write: number(tokens.value?.cache_creation_tokens) })}`)
+const refreshHint = computed(() => [t('admin.accounts.usageWindow.activeQuery'), props.usage?.updated_at ? formatDateTime(props.usage.updated_at) : ''].filter(Boolean).join(' · '))
 </script>

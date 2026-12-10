@@ -3,20 +3,49 @@ package service
 import (
 	"encoding/json"
 	"errors"
-	"github.com/Wei-Shaw/sub2api/internal/pkg/apicompat"
 	"strings"
+
+	"github.com/Wei-Shaw/sub2api/internal/pkg/apicompat"
+	"github.com/tidwall/gjson"
 )
 
 var errRaccoonToolArguments = errors.New("invalid or incomplete Raccoon tool arguments")
+
+var errRaccoonEmptyCompletion = errors.New("Raccoon upstream returned no output or token usage")
+
+// Role, empty reasoning placeholders, heartbeats and accounting frames are not
+// model output. Accept genuine reasoning, refusals and tool-only completions.
+func raccoonHasOutput(message gjson.Result) bool {
+	for _, field := range []string{"reasoning_content", "reasoning", "refusal"} {
+		if value := message.Get(field); value.Type == gjson.String && value.String() != "" {
+			return true
+		}
+	}
+	content := message.Get("content")
+	if content.Type == gjson.String && content.String() != "" {
+		return true
+	}
+	for _, part := range content.Array() {
+		if part.Get("text").String() != "" || part.Get("refusal").String() != "" {
+			return true
+		}
+	}
+	return len(message.Get("tool_calls").Array()) != 0 || message.Get("function_call.name").String() != "" || message.Get("function_call.arguments").String() != ""
+}
+
+func raccoonHasUsage(u *apicompat.ChatUsage) bool {
+	return u != nil && (u.PromptTokens > 0 || u.CompletionTokens > 0 || u.TotalTokens > 0)
+}
 
 type raccoonToolParts struct {
 	id, name string
 	args     strings.Builder
 }
 type raccoonStreamValidator struct {
-	tools    map[[2]int]*raccoonToolParts
-	finished map[int]bool
-	bytes    int
+	tools                                map[[2]int]*raccoonToolParts
+	finished                             map[int]bool
+	bytes                                int
+	sawOutput, sawUsage, explicitNonStop bool
 }
 
 func raccoonValidToolArguments(raw string) bool {
@@ -41,6 +70,15 @@ func (v *raccoonStreamValidator) observe(payload string) error {
 	if v.tools == nil {
 		v.tools = make(map[[2]int]*raccoonToolParts)
 		v.finished = make(map[int]bool)
+	}
+	v.sawUsage = v.sawUsage || raccoonHasUsage(chunk.Usage)
+	if !v.sawOutput {
+		for _, choice := range gjson.Get(payload, "choices").Array() {
+			if raccoonHasOutput(choice.Get("delta")) {
+				v.sawOutput = true
+				break
+			}
+		}
 	}
 	for _, choice := range chunk.Choices {
 		if _, ok := v.finished[choice.Index]; !ok {
@@ -70,6 +108,7 @@ func (v *raccoonStreamValidator) observe(payload string) error {
 		}
 		if choice.FinishReason != nil && *choice.FinishReason != "" {
 			v.finished[choice.Index] = true
+			v.explicitNonStop = v.explicitNonStop || *choice.FinishReason == "content_filter" || *choice.FinishReason == "length"
 			if err := v.validateTools(choice.Index); err != nil {
 				return err
 			}
@@ -97,12 +136,25 @@ func (v *raccoonStreamValidator) finish() error {
 			return err
 		}
 	}
+	if !v.sawOutput && !v.sawUsage && !v.explicitNonStop {
+		return errRaccoonEmptyCompletion
+	}
 	return nil
 }
 func validateRaccoonJSONResponse(raw []byte) error {
 	var response apicompat.ChatCompletionsResponse
 	if json.Unmarshal(raw, &response) != nil || len(response.Choices) == 0 {
 		return errors.New("invalid Raccoon response")
+	}
+	if !raccoonHasUsage(response.Usage) {
+		meaningful := false
+		for _, choice := range gjson.GetBytes(raw, "choices").Array() {
+			reason := choice.Get("finish_reason").String()
+			meaningful = meaningful || raccoonHasOutput(choice.Get("message")) || reason == "content_filter" || reason == "length"
+		}
+		if !meaningful {
+			return errRaccoonEmptyCompletion
+		}
 	}
 	for _, choice := range response.Choices {
 		for _, call := range choice.Message.ToolCalls {

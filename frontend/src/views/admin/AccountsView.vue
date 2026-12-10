@@ -863,12 +863,15 @@ const flushQueuedUsageBatch = async () => {
         continue
       }
       const usage = usageMap[key] ?? null
-      nextUsage[key] = usage
+      const cached = usageBatchCache.get(accountID)
+      const keepSnapshot = !usage && accounts.value.some(a => a.id === accountID && a.platform === 'raccoon') &&
+        cached?.refreshKey === refreshKeys.get(accountID) && !!(cached?.data.raccoon_points || cached?.data.raccoon_token_usage)
+      nextUsage[key] = keepSnapshot ? { ...cached!.data, raccoon_stale: true } : usage
       nextErrors[key] = errorMap[key] ?? null
       nextLoading[key] = false
       if (usage) {
         usageBatchCache.set(accountID, { data: usage, ts: now, refreshKey: refreshKeys.get(accountID) ?? '' })
-      } else {
+      } else if (!keepSnapshot) {
         usageBatchCache.delete(accountID)
       }
     }
@@ -901,15 +904,18 @@ const queueBatchedUsage = (account: Account, options?: { force?: boolean }) => {
   const cacheKey = account.id
   const key = String(cacheKey)
 
-  if (force) {
+  const cached = usageBatchCache.get(cacheKey)
+  const sameIdentity = cached?.refreshKey === buildAccountUsageRefreshKey(account)
+  if (!force && cached && sameIdentity && Date.now() - cached.ts < USAGE_BATCH_CACHE_TTL) {
+    setUsageBatchState(cacheKey, cached.data, null)
+    setUsageBatchLoading(cacheKey, false)
+    return
+  }
+  if (account.platform === 'raccoon' && cached && sameIdentity) {
+    setUsageBatchState(cacheKey, cached.data, null)
+  } else if (force || !sameIdentity) {
     usageBatchCache.delete(cacheKey)
-  } else {
-    const cached = usageBatchCache.get(cacheKey)
-    if (cached && cached.refreshKey === buildAccountUsageRefreshKey(account) && Date.now() - cached.ts < USAGE_BATCH_CACHE_TTL) {
-      setUsageBatchState(cacheKey, cached.data, null)
-      setUsageBatchLoading(cacheKey, false)
-      return
-    }
+    if (account.platform === 'raccoon') setUsageBatchState(cacheKey, null, null)
   }
 
   usageBatchErrorByAccountId.value = {

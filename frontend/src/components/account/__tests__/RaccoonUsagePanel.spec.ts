@@ -10,28 +10,29 @@ describe('Raccoon native balance', () => {
  it('shows real zero and omits absent buckets and inferred percentage', () => {
   const w = mount(RaccoonUsagePanel, { props: { usage: usage({ available_points: 0, daily_points: 0 }), loading: false, error: null } })
   expect(w.get('[data-testid="available-points"]').text()).toBe('0')
-  expect(w.text()).toContain('raccoonDaily')
+  expect(w.text()).not.toContain('raccoonDaily')
   expect(w.text()).not.toContain('raccoonMonthly')
   expect(w.text()).not.toContain('%')
   expect(w.text()).not.toContain('$')
  })
- it('hides stale balances on failure and never shows upstream error text', () => {
-  const value = { ...usage({ available_points: 6540 }), error: 'private-server-message' }
+ it('retains a marked cached balance on failure and never shows upstream error text', () => {
+  const value = { ...usage({ available_points: 6540 }), raccoon_stale: true, error: 'private-server-message' }
   const w = mount(RaccoonUsagePanel, { props: { usage: value, loading: false, error: null } })
   expect(w.text()).toContain('raccoonUnavailable')
-  expect(w.text()).not.toContain('6,540')
+  expect(w.get('[data-testid="available-points"]').text()).toBe('6,540')
+  expect(w.get('[aria-label*="raccoonCachedSnapshot"]').exists()).toBe(true)
   expect(w.text()).not.toContain('private-server-message')
  })
  it('shows freeze/reservation flags and emits a readonly refresh', async () => {
   const w = mount(RaccoonUsagePanel, { props: { usage: usage({ available_points: 12, topup_frozen: true, enterprise_reserved: true }), loading: false, error: null } })
-  expect(w.text()).toContain('raccoonFrozen')
-  expect(w.text()).toContain('raccoonReserved')
+  expect(w.get('[aria-label*="raccoonFrozen"]').attributes('title')).toContain('raccoonFrozen')
+  expect(w.get('[aria-label*="raccoonReserved"]').attributes('title')).toContain('raccoonReserved')
   await w.get('button').trigger('click'); expect(w.emitted('refresh')).toHaveLength(1)
   await w.setProps({ loading: true }); expect(w.get('button').attributes('disabled')).toBeDefined()
  })
  it('distinguishes an unknown balance from zero', () => {
   const w = mount(RaccoonUsagePanel, { props: { usage: null, loading: false, error: null } })
-  expect(w.text()).toContain('raccoonUnknown'); expect(w.find('[data-testid="available-points"]').exists()).toBe(false)
+  expect(w.text()).toContain('raccoonUnknown'); expect(w.get('[data-testid="available-points"]').text()).toBe('—')
  })
 })
 
@@ -68,3 +69,58 @@ it.skipIf(!liveResult)('renders the sanitized real-service usage response', () =
   const w = mount(RaccoonUsagePanel, { props: { usage: usage({ available_points: remaining, used_points: used, usage_complete: true }), loading: false, error: null } })
   expect(w.find('[role="progressbar"]').exists()).toBe(false)
  })
+
+
+it('compact transaction: one bar and four account metrics', () => {
+ const value = { ...usage({ available_points: 6540, used_points: 60, usage_complete: true, daily_points: 540, reward_points: 6000 }), raccoon_token_usage: { output_tokens: 1234567, cache_creation_tokens: 40000, cache_read_tokens: 160000, source: 'local_usage_logs', updated_at: '2026-12-10T00:00:00Z' } } as AccountUsageInfo
+ const w = mount(RaccoonUsagePanel, { props: { usage: value, loading: false, error: null } })
+ const metric = (id: string) => w.find(`[data-testid="${id}"]`).exists() ? w.get(`[data-testid="${id}"]`).text() : null
+ expect(w.findAll('[role="progressbar"]')).toHaveLength(1)
+ expect(metric('used-percent')).toBe('0.9%')
+ expect(metric('used-points')).toBe('60')
+ expect(metric('available-points')).toBe('6,540')
+ expect(metric('output-tokens')).toBe('1.23M')
+ expect(metric('cache-tokens')).toBe('200K')
+ expect(w.text()).not.toContain('raccoonDaily')
+ expect(w.text()).not.toContain('raccoonFormula')
+ expect(w.get('[data-testid="raccoon-metrics"]').classes()).toContain('grid-cols-2')
+})
+
+
+it('distinguishes missing token statistics from a real zero', async () => {
+ const w = mount(RaccoonUsagePanel, { props: { usage: usage({ available_points: 12 }), loading: false, error: null } })
+ expect(w.get('[data-testid="output-tokens"]').text()).toBe('—')
+ expect(w.get('[data-testid="cache-tokens"]').text()).toBe('—')
+ await w.setProps({ usage: { ...usage({ available_points: 12 }), raccoon_token_usage: { output_tokens: 0, cache_creation_tokens: 0, cache_read_tokens: 0, source: 'local_usage_logs', updated_at: '2026-12-10T00:00:00Z' } } })
+ expect(w.get('[data-testid="output-tokens"]').text()).toBe('0')
+ expect(w.get('[data-testid="cache-tokens"]').text()).toBe('0')
+})
+
+it('keeps local token totals visible when upstream points are unavailable', () => {
+ const w = mount(RaccoonUsagePanel, { props: { usage: { ...usage({}), raccoon_points: undefined, error: 'private', error_code: 'rate_limited', raccoon_token_usage: { output_tokens: 1234, cache_creation_tokens: 10, cache_read_tokens: 20, source: 'local_usage_logs', updated_at: '2026-12-10T00:00:00Z' } }, loading: false, error: null } })
+ expect(w.get('[data-testid="output-tokens"]').text()).toBe('1.23K')
+ expect(w.get('[data-testid="cache-tokens"]').text()).toBe('30')
+ expect(w.get('[data-testid="available-points"]').text()).toBe('—')
+ expect(w.text()).toContain('raccoonRateLimited')
+ expect(w.text()).not.toContain('private')
+ expect(w.find('[role="progressbar"]').exists()).toBe(false)
+})
+
+it.each([[-1, 20, 10], [NaN, 20, 10], [1, Number.MAX_SAFE_INTEGER, 1], [1, 1.5, 1]])('handles invalid token counts without NaN or overflow (%s, %s, %s)', (output, read, write) => {
+ const w = mount(RaccoonUsagePanel, { props: { usage: { ...usage({ available_points: 12 }), raccoon_token_usage: { output_tokens: output, cache_read_tokens: read, cache_creation_tokens: write, source: 'local_usage_logs', updated_at: '2026-12-10T00:00:00Z' } }, loading: false, error: null } })
+ expect(w.text()).not.toContain('NaN')
+ expect(w.text()).not.toContain('Infinity')
+ expect(w.text()).not.toContain('-1')
+ if (output < 0 || Number.isNaN(output)) expect(w.get('[data-testid="output-tokens"]').text()).toBe('—')
+ else expect(w.get('[data-testid="cache-tokens"]').text()).toBe('—')
+})
+
+
+it('preserves the last token counts on transport failure and marks them stale', async () => {
+ const w = mount(RaccoonUsagePanel, { props: { usage: { ...usage({ available_points: 12 }), raccoon_token_usage: { output_tokens: 2000, cache_creation_tokens: 1, cache_read_tokens: 2, source: 'local_usage_logs', updated_at: '2026-12-10T00:00:00Z' } }, loading: false, error: null } })
+ await w.setProps({ error: 'private network details' })
+ expect(w.get('[data-testid="output-tokens"]').text()).toBe('2K')
+ expect(w.get('[data-testid="cache-tokens"]').text()).toBe('3')
+ expect(w.get('[aria-label*="raccoonCachedSnapshot"]').exists()).toBe(true)
+ expect(w.text()).not.toContain('private network details')
+})

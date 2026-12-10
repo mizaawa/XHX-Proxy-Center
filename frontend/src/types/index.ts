@@ -1537,7 +1537,18 @@ export interface RaccoonPointsBalance {
   topup_frozen: boolean
 }
 
+/** Totals from retained local logs for this saved account, not upstream lifetime usage. */
+export interface RaccoonTokenUsage {
+  output_tokens: number
+  cache_creation_tokens: number
+  cache_read_tokens: number
+  source: 'local_usage_logs'
+  updated_at: string
+}
+
 export interface AccountUsageInfo {
+  raccoon_token_usage?: RaccoonTokenUsage
+  raccoon_stale?: boolean
   raccoon_points?: RaccoonPointsBalance
 
   source?: 'passive' | 'active'

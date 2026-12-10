@@ -332,6 +332,9 @@ func (s *OpenAIGatewayService) sendCCUpstreamRequest(
 	if account.IsRaccoon() && account.ProxyID != nil && account.Proxy == nil {
 		return nil, fmt.Errorf("configured Raccoon proxy is unavailable")
 	}
+	// Routing/slot latency has already been recorded by the handler. Measure
+	// dispatch through upstream response headers separately from SSE output.
+	headersStart := time.Now()
 	resp, err := s.doOpenAIUpstream(upstreamReq, proxyURL, account)
 	if err == nil && account.IsRaccoon() && resp.StatusCode == http.StatusUnauthorized {
 		// Refresh a legacy credential once; IAM requires a new browser login.
@@ -342,6 +345,9 @@ func (s *OpenAIGatewayService) sendCCUpstreamRequest(
 			retry.Header.Set("Authorization", "Bearer "+token)
 			resp, err = s.doOpenAIUpstream(retry, proxyURL, account)
 		}
+	}
+	if account.IsRaccoon() && err == nil && resp != nil {
+		SetOpsLatencyMs(c, OpsUpstreamLatencyMsKey, time.Since(headersStart).Milliseconds())
 	}
 	if err != nil {
 		return nil, s.handleOpenAIUpstreamTransportError(ctx, c, account, err, false)
@@ -429,9 +435,15 @@ func (s *OpenAIGatewayService) scanCCStream(
 			)
 			continue
 		}
-		if st.FirstTokenMs == nil && !isOpenAIChatUsageOnlyStreamChunk(payload) && chatChunkStartsResponsesOutput(&chunk) {
-			ms := int(time.Since(startTime).Milliseconds())
-			st.FirstTokenMs = &ms
+		if st.FirstTokenMs == nil && !isOpenAIChatUsageOnlyStreamChunk(payload) {
+			started := chatChunkStartsResponsesOutput(&chunk)
+			if account.IsRaccoon() {
+				started = raccoonValidation.sawOutput
+			}
+			if started {
+				ms := int(time.Since(startTime).Milliseconds())
+				st.FirstTokenMs = &ms
+			}
 		}
 		emit(&chunk)
 	}

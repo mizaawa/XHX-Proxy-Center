@@ -259,6 +259,7 @@ func ProvideAccountUsageService(
 	)
 	service.agentIdentityWS = openAIGatewayService
 	service.raccoonGateway = openAIGatewayService
+	service.StartRaccoonUsageRefresh()
 	if opsService != nil {
 		service.opsMonitoring = opsService
 	}

@@ -250,6 +250,9 @@ func (s *OpenAIGatewayService) streamChatCompletionsAsAnthropic(
 	usage := scan.Usage
 
 	if scan.Err != nil {
+		if account.IsRaccoon() && scan.FirstTokenMs == nil && scan.Usage == (OpenAIUsage{}) {
+			return nil, newOpenAIUpstreamStreamReadError(scan.Err)
+		}
 		// Broken upstream read: skip finalization so no synthetic message_stop
 		// masks the truncation, and surface the error to flag usage incomplete
 		// (mirrors forwardResponsesViaRawChatCompletions).

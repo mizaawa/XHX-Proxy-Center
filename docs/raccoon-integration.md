@@ -118,8 +118,8 @@ cursor start/end timestamps are displayed without exposing owner IDs. Cursor pag
 bounded to 50 pages and 30 seconds; incomplete/error histories keep the valid balance
 but do not invent a percentage. Buckets are not summed because chargeability may differ. Owner IDs and raw upstream errors are never forwarded.
 
-Successful reads are cached for three minutes and coalesced per account/identity;
-manual refresh bypasses successful cache entries. Failures have a one-minute backoff,
+Successful snapshots are retained in-process and refreshed every five minutes.
+Concurrent refreshes are coalesced per account/identity; manual refresh bypasses successful entries. Failures have a one-minute backoff,
 including forced refresh. A 200109 restriction uses the existing conditional quarantine
 without retries or alternate accounts. No daily claim, grant, user-info mutation or chat
 request is issued by the usage reader.
@@ -130,3 +130,18 @@ Optional real-service verification (never enabled by CI): set
 and run `go test -tags=unit ./internal/service -run '^TestRaccoonUsageLiveReadOnly$' -count=1 -v`
 from `backend`. This fetches that credential’s balance and paginated bills and verifies cache reuse.
 Do not commit credential files or HAR/CSV exports.
+
+
+### 凭证卡片、后台刷新与缓存模拟
+
+凭证卡片只保留一条已用百分比进度条。下方两行分别是已用／剩余积分、累计输出／缓存 Token。已用积分来自完整账单窗口；账单缺失时不把未知用量显示为零。Token 来自本站该账号 ID 尚保留的调用日志，不是上游跨客户端总量。缓存 Token 为日志记录的读取与写入之和；悬停可看精确值和读写明细。
+
+服务启动后及每五分钟刷新活跃、可调度的小浣熊 OAuth 账号，最多四个并行，上一轮未结束不会重叠。成功快照缓存在服务进程中；重启重新预热。普通查询先读快照，不要求页面保持打开。限流、读账单失败或本地统计失败时保留同一凭证最近可用的数据，未观测到的数值显示为「—」。凭证或代理变更不复用旧身份的快照。
+
+「系统设置 → 缓存模拟」仅改变符合条件的**对外响应**中的用量，不改变实际计费、上游积分或本站账号 Token 总数。启用且实际应用时响应带有 `X-Sub2API-Usage-Mode: simulated`。
+
+### 首字慢和 0 Token 的排查
+
+连接测试指定一个账号；正式流式 API 使用内置 OpenAI 兼容调度器，在小浣熊候选范围内执行优先级、排队及故障处理。用同一模型、同一代理、相同输入长度及思考参数对比。用量日志的首 Token 从转发开始计时，**不含选号和等槽时间**；第一个非空文本、思考、拒答或有效工具增量才算输出。心跳、空角色和单纯的 usage 帧不算。没有输出也没有实际用量的普通空完成作为上游错误，不生成成功的 0/0 记录；已经收到的部分用量仍可入账。
+
+查服务日志 `raccoon.stream_timing`（流请求到首个输出或无输出结束至少 5 秒时）。`selection_ms`、`account_slot_ms` 分别为本次选号与取得账号槽的耗时；`pre_forward_ms` 包括准入、两者及此前尝试。`upstream_headers_ms` 是发起上游请求到收到响应头的时间；`forward_first_token_ms` 是本次转发开始到模型首个有效增量的时间，二者有重叠，不能相加。只有收到有效输出才记录首 Token 值。无 prompt、凭证或响应正文写入此日志。

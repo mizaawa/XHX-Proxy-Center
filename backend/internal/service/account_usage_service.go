@@ -223,6 +223,8 @@ type AICredit struct {
 
 // UsageInfo 账号使用量信息
 type UsageInfo struct {
+	RaccoonStale       bool                        `json:"raccoon_stale,omitempty"`
+	RaccoonTokenUsage  *RaccoonTokenUsage          `json:"raccoon_token_usage,omitempty"`
 	RaccoonPoints      *raccoonoauth.PointsBalance `json:"raccoon_points,omitempty"`
 	Source             string                      `json:"source,omitempty"`               // "passive" or "active"
 	UpdatedAt          *time.Time                  `json:"updated_at,omitempty"`           // 更新时间
@@ -348,6 +350,10 @@ type ClaudeUsageFetcher interface {
 
 // AccountUsageService 账号使用量查询服务
 type AccountUsageService struct {
+	raccoonLifecycleMu      sync.Mutex
+	raccoonCancel           context.CancelFunc
+	raccoonDone             chan struct{}
+	raccoonStopped          bool
 	raccoonGateway          *OpenAIGatewayService
 	accountRepo             AccountRepository
 	usageLogRepo            UsageLogRepository

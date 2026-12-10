@@ -2516,6 +2516,7 @@ describe('AccountUsageCell', () => {
 
 it('loads native Raccoon points instead of a blank usage window', async () => {
   getUsage.mockResolvedValue({
+    raccoon_token_usage: { output_tokens: 1200000, cache_creation_tokens: 50000, cache_read_tokens: 150000, source: 'local_usage_logs', updated_at: '2026-12-10T00:00:00Z' },
     source: 'active', updated_at: '2026-12-10T10:00:00Z', five_hour: null,
     raccoon_points: { available_points: 6540, used_points: 60, usage_complete: true, daily_points: 540, monthly_points: 0,
       reward_points: 6000, topup_points: 0, enterprise_topup_points: 0,
@@ -2528,8 +2529,29 @@ it('loads native Raccoon points instead of a blank usage window', async () => {
   await flushPromises()
   expect(getUsage).toHaveBeenCalledWith(91021)
   expect(wrapper.text()).toContain('6,540')
-  expect(wrapper.text()).toContain('540')
+  expect(wrapper.get('[data-testid="used-points"]').text()).toBe('60')
+  expect(wrapper.get('[data-testid="output-tokens"]').text()).toBe('1.2M')
+  expect(wrapper.get('[data-testid="cache-tokens"]').text()).toBe('200K')
   expect(wrapper.text()).not.toContain('NaN')
   expect(wrapper.get('[data-testid="used-percent"]').text()).toBe('0.9%')
   wrapper.unmount()
+})
+it('rereads the Raccoon snapshot every five minutes without forcing upstream or blanking the card', async () => {
+  vi.useFakeTimers()
+  const visibility = vi.spyOn(document, 'hidden', 'get').mockReturnValue(false)
+  const account = makeAccount({ id: 91022, platform: 'raccoon' })
+  const snapshot = (used: number) => ({ raccoon_points: { used_points: used, available_points: 75, usage_complete: true } })
+  let finish!: (usage: ReturnType<typeof snapshot>) => void
+  getUsage.mockResolvedValueOnce(snapshot(25)).mockImplementationOnce(() => new Promise(resolve => { finish = resolve }))
+  const wrapper = mount(AccountUsageCell, { props: { account } })
+  try {
+    await flushPromises()
+    expect(wrapper.get('[data-testid="used-percent"]').text()).toBe('25%')
+    await vi.advanceTimersByTimeAsync(300000)
+    expect(getUsage).toHaveBeenLastCalledWith(account.id)
+    expect(finish).toBeTypeOf('function')
+    expect(wrapper.get('[data-testid="used-points"]').text()).toBe('25')
+    finish(snapshot(35)); await flushPromises()
+    expect(wrapper.get('[data-testid="used-points"]').text()).toBe('35')
+  } finally { wrapper.unmount(); visibility.mockRestore(); vi.useRealTimers() }
 })

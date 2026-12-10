@@ -387,7 +387,7 @@ func (s *OpenAIGatewayService) streamRawChatCompletions(
 				if u := extractCCStreamUsage(payload); u != nil {
 					usage = *u
 				}
-				if firstTokenMs == nil && !usageOnlyChunk {
+				if firstTokenMs == nil && !usageOnlyChunk && (!account.IsRaccoon() || raccoonValidation.sawOutput) {
 					elapsed := int(time.Since(startTime).Milliseconds())
 					firstTokenMs = &elapsed
 				}
@@ -400,6 +400,12 @@ func (s *OpenAIGatewayService) streamRawChatCompletions(
 		writeLine(line)
 		// 不逐行 flush：scanner 下次向上游读取前统一 flush（见 flushBeforeUpstreamRead）。
 		flushPending = true
+		if raccoonDone {
+			// [DONE] ends the protocol, not the TCP connection. Complete the SSE
+			// event now so a lingering body cannot hold an account slot.
+			writeLine("")
+			break
+		}
 	}
 	flushToClient()
 
@@ -423,12 +429,21 @@ func (s *OpenAIGatewayService) streamRawChatCompletions(
 	}
 
 	scanErr := scanner.Err()
-	if account.IsRaccoon() && scanErr == nil && !clientDisconnected {
-		if raccoonValidationErr != nil {
-			return resultWithUsage(), newOpenAIUpstreamStreamReadError(raccoonValidationErr)
+	if account.IsRaccoon() {
+		// An upstream read deadline isn't proof the caller canceled. Don't
+		// report a successful zero-token request or invent a first token.
+		cause := raccoonValidationErr
+		if cause == nil && !raccoonDone {
+			cause = scanErr
+			if cause == nil {
+				cause = ErrOpenAIUpstreamStreamTruncated
+			}
 		}
-		if !raccoonDone {
-			return resultWithUsage(), newOpenAIUpstreamStreamReadError(ErrOpenAIUpstreamStreamTruncated)
+		if cause != nil {
+			if !raccoonValidation.sawOutput && usage == (OpenAIUsage{}) {
+				return nil, newOpenAIUpstreamStreamReadError(cause)
+			}
+			return resultWithUsage(), newOpenAIUpstreamStreamReadError(cause)
 		}
 	}
 	if scanErr != nil && !errors.Is(scanErr, context.Canceled) && !errors.Is(scanErr, context.DeadlineExceeded) {

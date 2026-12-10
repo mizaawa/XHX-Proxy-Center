@@ -541,6 +541,14 @@ export default {
         }
       },
       usageWindow: {
+        raccoonUsedRatio: "已用",
+        raccoonUsedPoints: "已用积分",
+        raccoonRemainingPoints: "剩余积分",
+        raccoonOutputTokens: "累计输出 Token",
+        raccoonCacheTokens: "累计缓存 Token",
+        raccoonCachedSnapshot: "显示上次成功查询的用量",
+        raccoonTokenScope: "仅统计此账号在本站保留的调用日志；缓存为实际记录的读取＋写入，不含对外模拟的用量。",
+        raccoonCacheDetail: "缓存读取：{read}；缓存写入：{write}",
         raccoonUsed: "已用（账单扣减）",
         raccoonFormula: "已用 ÷（已用＋当前剩余）",
         raccoonHistoryIncomplete: "账单尚未完整获取，暂不计算百分比。",

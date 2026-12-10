@@ -19,6 +19,19 @@ type raccoonUsageCacheEntry struct {
 	at    time.Time
 }
 
+// RaccoonTokenUsage is scoped to this saved account's retained local usage logs.
+// Points cannot be converted to tokens. Outbound simulated usage is never
+// counted here, nor are calls made through other clients.
+type RaccoonTokenUsage struct {
+	OutputTokens        int64     `json:"output_tokens"`
+	CacheCreationTokens int64     `json:"cache_creation_tokens"`
+	CacheReadTokens     int64     `json:"cache_read_tokens"`
+	Source              string    `json:"source"`
+	UpdatedAt           time.Time `json:"updated_at"`
+}
+
+// Reads never discard a successful snapshot when it expires. The service worker
+// refreshes it independently of open pages; explicit refreshes share singleflight.
 func (s *AccountUsageService) getRaccoonUsage(ctx context.Context, a *Account, force bool) (*UsageInfo, error) {
 	if a.Type != AccountTypeOAuth || a.ID <= 0 {
 		return nil, fmt.Errorf("raccoon usage requires a saved OAuth account")
@@ -26,34 +39,41 @@ func (s *AccountUsageService) getRaccoonUsage(ctx context.Context, a *Account, f
 	if s.raccoonGateway == nil {
 		return nil, fmt.Errorf("raccoon usage service unavailable")
 	}
-	// Credential / organization / proxy changes must never reuse a previous balance.
 	raw, err := json.Marshal([]any{a.Credentials, a.ProxyID, a.Proxy, a.Status, a.Schedulable})
 	if err != nil {
 		return nil, fmt.Errorf("invalid Raccoon usage identity")
 	}
 	key := sha256.Sum256(raw)
+	load := func() *raccoonUsageCacheEntry {
+		if s.cache != nil {
+			if value, ok := s.cache.raccoonCache.Load(a.ID); ok {
+				if entry, ok := value.(*raccoonUsageCacheEntry); ok && entry.key == key {
+					return entry
+				}
+			}
+		}
+		return nil
+	}
 	cached := func() *UsageInfo {
-		if s.cache == nil {
+		entry := load()
+		if entry == nil {
 			return nil
 		}
-		value, ok := s.cache.raccoonCache.Load(a.ID)
-		if !ok {
+		failed := entry.usage.Error != "" || entry.usage.RaccoonStale || (entry.usage.RaccoonPoints != nil && !entry.usage.RaccoonPoints.UsageComplete)
+		// Respect upstream error backoff even for manual refreshes.
+		if failed && time.Since(entry.at) < apiErrorCacheTTL {
+			copy := *entry.usage
+			return &copy
+		}
+		if force {
 			return nil
 		}
-		entry, ok := value.(*raccoonUsageCacheEntry)
-		if !ok || entry.key != key {
-			return nil
+		if entry.usage.RaccoonPoints != nil || entry.usage.RaccoonTokenUsage != nil {
+			copy := *entry.usage
+			copy.RaccoonStale = copy.RaccoonStale || time.Since(entry.at) >= raccoonUsageRefreshInterval
+			return &copy
 		}
-		ttl := apiCacheTTL
-		if entry.usage.Error != "" || (entry.usage.RaccoonPoints != nil && !entry.usage.RaccoonPoints.UsageComplete) {
-			ttl = apiErrorCacheTTL
-		} else if force {
-			return nil
-		}
-		if time.Since(entry.at) >= ttl {
-			return nil
-		}
-		return entry.usage
+		return nil
 	}
 	if value := cached(); value != nil {
 		return value, nil
@@ -62,24 +82,45 @@ func (s *AccountUsageService) getRaccoonUsage(ctx context.Context, a *Account, f
 		if value := cached(); value != nil {
 			return value, nil
 		}
+		previous := load()
 		usage := s.fetchRaccoonUsage(ctx, a)
+		if previous != nil && previous.usage.RaccoonPoints != nil && (usage.RaccoonPoints == nil || (!usage.RaccoonPoints.UsageComplete && previous.usage.RaccoonPoints.UsageComplete)) {
+			// Keep the complete used/remaining pair from one observation; never
+			// combine a fresh remaining balance with an old used-points total.
+			usage.RaccoonPoints = previous.usage.RaccoonPoints
+			usage.UpdatedAt = previous.usage.UpdatedAt
+			usage.RaccoonStale = true
+		}
+		if s.usageLogRepo != nil {
+			statsCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+			now := time.Now().UTC()
+			stats, statsErr := s.usageLogRepo.GetAccountStatsAggregated(statsCtx, a.ID, time.Time{}, now)
+			cancel()
+			if statsErr == nil && stats != nil && stats.TotalOutputTokens >= 0 && stats.TotalCacheCreationTokens >= 0 && stats.TotalCacheReadTokens >= 0 {
+				usage.RaccoonTokenUsage = &RaccoonTokenUsage{OutputTokens: stats.TotalOutputTokens, CacheCreationTokens: stats.TotalCacheCreationTokens, CacheReadTokens: stats.TotalCacheReadTokens, Source: "local_usage_logs", UpdatedAt: now}
+			} else if previous != nil && previous.usage.RaccoonTokenUsage != nil {
+				usage.RaccoonTokenUsage = previous.usage.RaccoonTokenUsage
+				usage.RaccoonStale = true
+			}
+		}
 		if s.cache != nil {
-			s.cache.raccoonCache.Store(a.ID, &raccoonUsageCacheEntry{key, usage, time.Now()})
+			s.cache.raccoonCache.Store(a.ID, &raccoonUsageCacheEntry{key: key, usage: usage, at: time.Now()})
 		}
 		return usage, nil
 	}
 	if s.cache == nil {
 		return fetch()
 	}
-	value, e, _ := s.cache.raccoonFlight.Do(fmt.Sprintf("%d:%x", a.ID, key), func() (any, error) { return fetch() })
-	if e != nil {
-		return nil, e
+	value, err, _ := s.cache.raccoonFlight.Do(fmt.Sprintf("%d:%x", a.ID, key), func() (any, error) { return fetch() })
+	if err != nil {
+		return nil, err
 	}
 	usage, ok := value.(*UsageInfo)
 	if !ok {
 		return nil, fmt.Errorf("invalid Raccoon usage cache result")
 	}
-	return usage, nil
+	copy := *usage
+	return &copy, nil
 }
 
 func raccoonUsageFailure(code, message string) *UsageInfo {
@@ -100,6 +141,9 @@ func (s *AccountUsageService) readRaccoonPoints(ctx context.Context, a *Account,
 	resp, err := (raccoonAccountTransport{s.raccoonGateway.httpUpstream, a}).RoundTrip(req)
 	if err != nil {
 		return nil, fail("network_error", "Raccoon points request failed")
+	}
+	if resp == nil || resp.Body == nil {
+		return nil, fail("invalid_response", "Raccoon points response has no body")
 	}
 	defer func() { _ = resp.Body.Close() }()
 	const maxBody = 1024 * 1024

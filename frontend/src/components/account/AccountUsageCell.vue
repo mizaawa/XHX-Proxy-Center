@@ -1600,6 +1600,10 @@ const loadUsage = async (options?: { source?: 'passive' | 'active'; bypassCache?
     return
   }
 
+  const accountID = props.account.id
+  // Keep the same credential’s last observation on screen while fetching.
+  const last = _usageCache.get(accountID)
+  if (props.account.platform === 'raccoon' && last?.refreshKey === usageRefreshKey.value) usageInfo.value = last.data
   // Check cache
   if (!options?.bypassCache) {
     const cached = _usageCache.get(props.account.id)
@@ -1619,9 +1623,9 @@ const loadUsage = async (options?: { source?: 'passive' | 'active'; bypassCache?
 			? adminAPI.accounts.getUsage(props.account.id, options.source, options.bypassCache === true)
 			: adminAPI.accounts.getUsage(props.account.id)
     const result = await enqueueUsageRequest(props.account, fetchFn)
-    if (!unmounted.value) {
+    if (!unmounted.value && props.account.id === accountID && usageRefreshKey.value === refreshKey) {
       usageInfo.value = result
-      _usageCache.set(props.account.id, { data: result, ts: Date.now(), refreshKey })
+      _usageCache.set(accountID, { data: result, ts: Date.now(), refreshKey })
     }
   } catch (e: any) {
     if (!unmounted.value) {
@@ -1690,7 +1694,7 @@ const loadActiveUsage = async () => {
   error.value = null
   try {
     const result = await adminAPI.accounts.getUsage(accountID, 'active', true)
-    if (!unmounted.value && props.account.id === accountID) {
+    if (!unmounted.value && props.account.id === accountID && usageRefreshKey.value === refreshKey) {
       usageInfo.value = result
       _usageCache.set(accountID, { data: result, ts: Date.now(), refreshKey })
     }
@@ -1842,6 +1846,16 @@ watch(
   { immediate: true, deep: true }
 )
 
+// Only read the server's snapshot; polling an open card never forces an
+// upstream login or bill scan. The backend refreshes even with this page closed.
+watch(() => props.account.platform === 'raccoon' && props.account.type === 'oauth', (eligible, _, onCleanup) => {
+  if (!eligible || typeof window === 'undefined') return
+  const timer = window.setInterval(() => {
+    if (!document.hidden && !loading.value && !activeQueryLoading.value) requestAutoLoad()
+  }, USAGE_CACHE_TTL)
+  onCleanup(() => window.clearInterval(timer))
+}, { immediate: true })
+
 watch(isBatchManaged, (managed, wasManaged) => {
   if (managed && !wasManaged) {
     syncManagedUsageState()
@@ -1868,6 +1882,7 @@ watch(
 
 watch(usageRefreshKey, (nextKey, prevKey) => {
   if (!prevKey || nextKey === prevKey) return
+  if (props.account.platform === 'raccoon') usageInfo.value = null
   if (!shouldFetchUsage.value) return
 
   if (isBatchManaged.value) {

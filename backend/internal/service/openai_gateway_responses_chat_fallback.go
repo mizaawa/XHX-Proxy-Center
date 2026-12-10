@@ -272,6 +272,9 @@ func (s *OpenAIGatewayService) streamChatCompletionsAsResponses(
 	})
 
 	if scan.Err != nil {
+		if account.IsRaccoon() && scan.FirstTokenMs == nil && scan.Usage == (OpenAIUsage{}) {
+			return nil, newOpenAIUpstreamStreamReadError(scan.Err)
+		}
 		return &OpenAIForwardResult{
 			RequestID:                     requestID,
 			UpstreamHeaders:               resp.Header,

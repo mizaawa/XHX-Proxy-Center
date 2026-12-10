@@ -2198,6 +2198,10 @@ func (s *AccountTestService) testOpenAIChatCompletionsConnection(
 	c.Writer.Flush()
 
 	payload := createOpenAIChatCompletionsTestPayload(testModelID, prompt)
+	// Compare the same usage-enabled, uncompressed stream as the gateway.
+	if account.IsRaccoon() {
+		payload["stream_options"] = map[string]bool{"include_usage": true}
+	}
 	payloadBytes, _ := json.Marshal(payload)
 
 	s.sendEvent(c, TestEvent{Type: "test_start", Model: testModelID})
@@ -2238,6 +2242,7 @@ func (s *AccountTestService) testOpenAIChatCompletionsConnection(
 		if err := applyRaccoonHeaders(req, account); err != nil {
 			return s.sendErrorAndEnd(c, err.Error())
 		}
+		req.Header.Set("Accept-Encoding", "identity")
 		resp, err = s.httpUpstream.Do(req, proxyURL, account.ID, account.Concurrency)
 	} else {
 		resp, err = s.httpUpstream.DoWithTLS(req, proxyURL, account.ID, account.Concurrency, s.tlsFPProfileService.ResolveTLSProfile(account))
@@ -2275,6 +2280,9 @@ func (s *AccountTestService) testOpenAIChatCompletionsConnection(
 		return s.sendErrorAndEnd(c, fmt.Sprintf("Chat Completions API (/v1/chat/completions) returned %d: %s", resp.StatusCode, string(body)))
 	}
 
+	if account.IsRaccoon() {
+		return s.processChatCompletionsTestStream(c, resp.Body, &raccoonStreamValidator{})
+	}
 	return s.processOpenAIChatCompletionsStream(c, resp.Body)
 }
 
@@ -2983,6 +2991,10 @@ func (s *AccountTestService) processClaudeStream(c *gin.Context, body io.Reader)
 // processOpenAIChatCompletionsStream processes SSE chunks from the
 // OpenAI-compatible Chat Completions API.
 func (s *AccountTestService) processOpenAIChatCompletionsStream(c *gin.Context, body io.Reader) error {
+	return s.processChatCompletionsTestStream(c, body, nil)
+}
+
+func (s *AccountTestService) processChatCompletionsTestStream(c *gin.Context, body io.Reader, raccoon *raccoonStreamValidator) error {
 	reader := bufio.NewReader(body)
 	seenJSON := false
 	seenFinish := false
@@ -2991,7 +3003,7 @@ func (s *AccountTestService) processOpenAIChatCompletionsStream(c *gin.Context, 
 		line, err := reader.ReadString('\n')
 		if err != nil {
 			if err == io.EOF {
-				if seenFinish {
+				if seenFinish && raccoon == nil {
 					s.sendEvent(c, TestEvent{Type: "status", Text: "已通过 /v1/chat/completions 验证"})
 					s.sendEvent(c, TestEvent{Type: "test_complete", Success: true})
 					return nil
@@ -3010,6 +3022,11 @@ func (s *AccountTestService) processOpenAIChatCompletionsStream(c *gin.Context, 
 		}
 
 		jsonStr := sseDataPrefix.ReplaceAllString(line, "")
+		if raccoon != nil {
+			if err := raccoon.observe(jsonStr); err != nil {
+				return s.sendErrorAndEnd(c, err.Error())
+			}
+		}
 		if jsonStr == "[DONE]" {
 			s.sendEvent(c, TestEvent{Type: "status", Text: "已通过 /v1/chat/completions 验证"})
 			s.sendEvent(c, TestEvent{Type: "test_complete", Success: true})
