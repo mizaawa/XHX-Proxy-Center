@@ -33,4 +33,12 @@ func TestRaccoonSlowStreamTimingSeparatesQueueAndOutput(t *testing.T) {
 	require.NotContains(t, fields, "upstream_headers_ms")
 	logRaccoonStreamTiming(c, log, 1, "load_balance", 0, 128, 2, 1, 5, 30000, result)
 	require.Zero(t, logs.Len())
+	// A fast thinking token followed by late visible text is still a slow request.
+	text := 31000
+	result.RawChatFirstTextFlushMs = &text
+	logRaccoonStreamTiming(c, log, 1, "load_balance", 0, 128, 2, 1, 5, 45000, result)
+	require.Equal(t, 1, logs.Len())
+	fields = logs.TakeAll()[0].ContextMap()
+	require.EqualValues(t, 150, fields["forward_first_token_ms"])
+	require.EqualValues(t, 31000, fields["forward_first_text_flush_ms"])
 }

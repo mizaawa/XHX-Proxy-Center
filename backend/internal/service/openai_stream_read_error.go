@@ -23,6 +23,11 @@ const (
 // EOF — without a read error — before any terminal signal arrived.
 var ErrOpenAIUpstreamStreamTruncated = errors.New("upstream stream ended before any terminal chunk")
 
+var (
+	errRawChatEmptyStream = errors.New("upstream chat completion contained neither an answer nor token usage")
+	errRawChatErrorEvent  = errors.New("upstream sent a chat stream error event")
+)
+
 type openAIUpstreamStreamReadError struct {
 	cause         error
 	clientCode    string
@@ -70,6 +75,15 @@ func OpenAIUpstreamStreamReadErrorDetails(err error) (code, message string, ok b
 
 func classifyOpenAIUpstreamStreamReadError(err error) (code, message string) {
 	if err != nil {
+		if errors.Is(err, errRawChatReadIdle) {
+			return "upstream_stream_idle_timeout", "Upstream stopped sending chat stream data"
+		}
+		if errors.Is(err, errRawChatEmptyStream) || errors.Is(err, errRaccoonEmptyCompletion) {
+			return "upstream_empty_completion", "Upstream returned no answer or token usage"
+		}
+		if errors.Is(err, errRawChatErrorEvent) {
+			return "upstream_stream_error_event", "Upstream reported an error before completing the stream"
+		}
 		if errors.Is(err, ErrOpenAIUpstreamStreamTruncated) {
 			return OpenAIUpstreamStreamTruncatedCode, "Upstream response stream ended before completion"
 		}
@@ -83,4 +97,15 @@ func classifyOpenAIUpstreamStreamReadError(err error) (code, message string) {
 		}
 	}
 	return OpenAIUpstreamStreamReadErrorCode, "Upstream response stream was interrupted"
+}
+
+// A failed Chat bridge can still return first-output timing for diagnostics.
+// Only provider-reported partial usage is billable; never turn the error into
+// an empty successful ledger entry. Other upstream protocols remain unchanged.
+func (r *OpenAIForwardResult) IsUnmeteredChatReadFailure(err error) bool {
+	if r == nil || err == nil || !r.Stream || r.RawChatFirstTextFlushMs == nil || r.ImageCount != 0 || r.Usage != (OpenAIUsage{}) {
+		return false
+	}
+	_, _, typed := OpenAIUpstreamStreamReadErrorDetails(err)
+	return typed
 }

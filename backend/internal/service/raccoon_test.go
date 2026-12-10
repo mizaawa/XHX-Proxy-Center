@@ -355,7 +355,8 @@ func TestRaccoonStreamCompressionNegotiation(t *testing.T) {
 	}{
 		{name: "raccoon_stream", platform: PlatformRaccoon, stream: true, encoding: "identity"},
 		{name: "raccoon_json", platform: PlatformRaccoon},
-		{name: "openai_stream", platform: PlatformOpenAI, stream: true},
+		{name: "openai_oauth_stream", platform: PlatformOpenAI, stream: true},
+		{name: "openai_apikey_stream", platform: PlatformOpenAI, stream: true, encoding: "identity"},
 		{name: "openai_json", platform: PlatformOpenAI},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -363,6 +364,9 @@ func TestRaccoonStreamCompressionNegotiation(t *testing.T) {
 			svc := &OpenAIGatewayService{cfg: rawChatCompletionsTestConfig(), httpUpstream: upstream}
 			account := raccoonTestAccount()
 			account.Platform = tc.platform
+			if tc.name == "openai_apikey_stream" {
+				account.Type = AccountTypeAPIKey
+			}
 			body := []byte(`{"model":"fixture","messages":[{"role":"user","content":"hello"}]}`)
 			c := adaptiveProtocolTestContext("/v1/chat/completions", body)
 			c.Request.Header.Set("Accept-Encoding", "gzip, br")

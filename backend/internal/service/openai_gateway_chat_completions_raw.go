@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"strings"
 	"time"
@@ -213,6 +214,12 @@ func (s *OpenAIGatewayService) forwardAsRawChatCompletionsWithStartTime(
 	// the outbound request (for example GLM xhigh is forwarded as max).
 	reasoningEffort := extractOpenAIReasoningEffortFromBody(upstreamBody, upstreamModel, billingModel, originalModel)
 	reasoningEffort = ApplyThinkingEnabledFallback(reasoningEffort, upstreamBody, upstreamModel)
+	// A long prompt can be completely silent until the provider finishes prefill.
+	// Keep the downstream connection alive without counting a comment as output.
+	if clientStream && (account.IsRaccoon() || account.IsOpenAIApiKey()) && s.cfg != nil {
+		stop := startOpenAISSEKeepalive(c, time.Duration(s.cfg.Gateway.StreamKeepaliveInterval)*time.Second)
+		defer stop()
+	}
 	resp, err := s.sendCCUpstreamRequest(ctx, c, account, targetURL, upstreamBody, clientStream, token, customUA, grokCacheIdentity)
 	if err != nil {
 		return nil, err
@@ -327,52 +334,115 @@ func (s *OpenAIGatewayService) streamRawChatCompletions(
 		}
 		flushPending = false
 	}
-	scanner := s.newUpstreamSSEScanner(&flushBeforeUpstreamRead{r: resp.Body, flush: flushToClient})
 	pendingLines := make([]string, 0, 8)
 	refusalDetector := newOpenAIChatSilentRefusalDetector(requestBodyLen)
-	var terminal openAIRawStreamTerminalState
+	var lastWireUsage string
 	var raccoonValidation raccoonStreamValidator
-	var raccoonValidationErr error
-	raccoonDone := false
+	var streamErr error
+	pendingBytes := 0
 	isRaccoon := account.IsRaccoon()
-	flushFirstEvent := isRaccoon || account.IsOpenAIApiKey()
+	semanticStream := isRaccoon || account.IsOpenAIApiKey()
+	terminal := openAIRawStreamTerminalState{requireUsageTrailer: semanticStream}
+	flushFirstEvent := semanticStream
 	firstOutputPending := false
-	var firstDataMs, firstOutputFlushMs *int
-
-	writeLine := func(line string) {
-		if clientDisconnected {
+	var firstDataMs, firstOutputFlushMs, firstTextFlushMs *int
+	firstTextPending := false
+	holdUnconfirmedStop := false
+	var lastTransportPing time.Time
+	sawReply, sawZeroMeter := false, false
+	emptyCompletion := func() bool {
+		// Reasoning opens a real stream, but is not a completed answer. A normal
+		// stop with no reply AND no metering is invalid on the native protocol;
+		// on arbitrary API-key channels distinguish an explicit 0/0 from absent usage.
+		return emptyRawChatCompletion(usage, terminal.permitsEmpty, firstTokenMs != nil, sawReply, isRaccoon, sawZeroMeter)
+	}
+	var eventOpen bool
+	var body io.Reader = resp.Body
+	var pingInterval time.Duration
+	ping := func() {
+		// Before the first actual output the header-phase keepalive owns the writer.
+		if !clientOutputStarted || clientDisconnected || (c.Request != nil && c.Request.Context().Err() != nil) {
 			return
 		}
-		if !clientOutputStarted && !refusalDetector.ShouldReleaseClientOutput() {
-			pendingLines = append(pendingLines, line)
+		comment := ": keepalive\n\n"
+		if eventOpen {
+			comment = ": keepalive\n"
+		} // Don't dispatch an incomplete SSE event.
+		if _, err := c.Writer.WriteString(comment); err != nil {
+			clientDisconnected = true
+			return
+		}
+		c.Writer.Flush()
+		lastTransportPing = time.Now()
+	}
+	if semanticStream && s.cfg != nil {
+		pingInterval = time.Duration(s.cfg.Gateway.StreamKeepaliveInterval) * time.Second
+		limit := time.Duration(s.cfg.Gateway.StreamDataIntervalTimeout) * time.Second
+		if pingInterval > 0 || limit > 0 {
+			watched := newRawChatIdleReader(resp.Body, pingInterval, limit, ping)
+			defer watched.stop()
+			body = watched
+		}
+	}
+	scanner := s.newUpstreamSSEScanner(&flushBeforeUpstreamRead{r: body, flush: flushToClient})
+
+	writeNow := func(line string) {
+		if clientDisconnected {
 			return
 		}
 		if !clientOutputStarted {
 			writeStreamHeaders()
-			for _, pending := range pendingLines {
-				if _, werr := c.Writer.WriteString(pending + "\n"); werr != nil {
-					clientDisconnected = true
-					logger.L().Debug("openai chat_completions raw: client disconnected, continuing to drain upstream for billing",
-						zap.Error(werr),
-						zap.String("request_id", requestID),
-					)
-					return
-				}
-			}
-			pendingLines = pendingLines[:0]
 			clientOutputStarted = true
 		}
-		if _, werr := c.Writer.WriteString(line + "\n"); werr != nil {
+		if _, err := c.Writer.WriteString(line + "\n"); err != nil {
 			clientDisconnected = true
-			logger.L().Debug("openai chat_completions raw: client disconnected, continuing to drain upstream for billing",
-				zap.Error(werr),
-				zap.String("request_id", requestID),
-			)
+			logger.L().Debug("openai chat_completions raw: client disconnected, continuing to drain upstream for billing", zap.Error(err), zap.String("request_id", requestID))
+			return
 		}
+		eventOpen = line != ""
+		flushPending = true
+	}
+	releasePending := func() {
+		for _, line := range pendingLines {
+			writeNow(line)
+		}
+		clear(pendingLines)
+		pendingLines = pendingLines[:0]
+		pendingBytes = 0
+	}
+	writeLine := func(line string) {
+		if clientDisconnected {
+			return
+		}
+		canRelease := refusalDetector.ShouldReleaseClientOutput()
+		if semanticStream {
+			canRelease = firstTokenMs != nil || usage != (OpenAIUsage{}) || terminal.permitsEmpty
+		}
+		if holdUnconfirmedStop || (!clientOutputStarted && !canRelease) {
+			pendingBytes += len(line) + 1
+			if semanticStream && (pendingBytes > 64<<10 || len(pendingLines) >= 1024) {
+				streamErr = errors.New("unconfirmed chat stream metadata exceeds limit")
+				return
+			}
+			pendingLines = append(pendingLines, line)
+			// Ongoing upstream metadata can prevent the read-idle timer from firing.
+			if holdUnconfirmedStop && pingInterval > 0 && time.Since(lastTransportPing) >= pingInterval {
+				ping()
+			}
+			return
+		}
+		if len(pendingLines) > 0 {
+			releasePending()
+		}
+		writeNow(line)
 	}
 
-	for scanner.Scan() {
+	for streamErr == nil && scanner.Scan() {
 		line := scanner.Text()
+		if event, ok := extractOpenAISSEEventLine(line); semanticStream && ok && strings.TrimSpace(event) == "error" {
+			streamErr = errRawChatErrorEvent
+			break
+		}
 		refusalDetector.ObserveSSELine(line)
 		if payload, ok := extractOpenAISSEDataLine(line); ok {
 			trimmedPayload := strings.TrimSpace(payload)
@@ -381,19 +451,56 @@ func (s *OpenAIGatewayService) streamRawChatCompletions(
 					elapsed := int(time.Since(startTime).Milliseconds())
 					firstDataMs = &elapsed
 				}
-				if raccoonValidationErr = raccoonValidation.observe(trimmedPayload); raccoonValidationErr != nil {
+				if streamErr = raccoonValidation.observe(trimmedPayload); streamErr != nil {
 					break
-				}
-				if trimmedPayload == "[DONE]" {
-					raccoonDone = true
 				}
 			}
 			terminal.ObserveDataLine(trimmedPayload)
+			if semanticStream && terminal.sawDone && emptyCompletion() {
+				streamErr = errRawChatEmptyStream
+				break
+			}
 			if trimmedPayload != "[DONE]" {
 				observer.ObserveOpenAI([]byte(payload), strings.TrimSpace(gjson.Get(payload, "type").String()))
 				usageOnlyChunk := isOpenAIChatUsageOnlyStreamChunk(payload)
-				if u := extractCCStreamUsage(payload); u != nil {
-					usage = *u
+				rawUsage := gjson.Get(payload, "usage")
+				if next, ok := openAIUsageFromGJSON(rawUsage); ok {
+					if semanticStream && next == (OpenAIUsage{}) && rawUsage.Get("total_tokens").Int() == 0 {
+						sawZeroMeter = sawZeroMeter || explicitZeroChatTokenPair(rawUsage)
+					}
+					if !semanticStream || next != (OpenAIUsage{}) || usage == (OpenAIUsage{}) {
+						usage = next
+						if semanticStream && next != (OpenAIUsage{}) {
+							lastWireUsage = strings.Clone(rawUsage.Raw)
+						}
+					} else if rawUsage.Get("total_tokens").Int() == 0 {
+						// Preserve the provider's actual snapshot on the wire too. A downstream
+						// gateway or SDK may account exclusively from the final usage event.
+						if fixed, err := sjson.SetRaw(payload, "usage", lastWireUsage); err == nil {
+							line = line[:len(line)-len(payload)] + fixed
+						}
+					}
+				}
+				if semanticStream && (gjson.Get(payload, "error").Type != gjson.Null || gjson.Get(payload, "type").String() == "error") {
+					streamErr = errRawChatErrorEvent
+					break
+				}
+				if semanticStream && firstTextFlushMs == nil && !firstTextPending && !usageOnlyChunk {
+					if isRaccoon {
+						firstTextPending, sawReply = raccoonValidation.sawVisibleText, raccoonValidation.sawReply
+					} else {
+						text, reply := chatPayloadReply(trimmedPayload)
+						firstTextPending = text
+						sawReply = sawReply || reply
+					}
+				}
+				// An eager client may treat finish_reason as final and never see a later
+				// error. Forward thinking live; hold only the uncertain stop / zero
+				// trailer until an answer, metering or the protocol boundary decides it.
+				if semanticStream && !holdUnconfirmedStop && !sawReply && !terminal.permitsEmpty && usage == (OpenAIUsage{}) &&
+					(terminal.sawFinishReason || (usageOnlyChunk && sawZeroMeter)) {
+					holdUnconfirmedStop = true
+					lastTransportPing = time.Now()
 				}
 				if flushFirstEvent && !firstOutputPending && !usageOnlyChunk {
 					if isRaccoon {
@@ -402,7 +509,7 @@ func (s *OpenAIGatewayService) streamRawChatCompletions(
 						firstOutputPending = chatPayloadHasOutput(trimmedPayload)
 					}
 				}
-				if firstTokenMs == nil && !usageOnlyChunk && (!isRaccoon || raccoonValidation.sawOutput) {
+				if firstTokenMs == nil && !usageOnlyChunk && (!semanticStream || firstOutputPending) {
 					elapsed := int(time.Since(startTime).Milliseconds())
 					firstTokenMs = &elapsed
 				}
@@ -412,21 +519,29 @@ func (s *OpenAIGatewayService) streamRawChatCompletions(
 		line = stripEmptyChatToolCallIdentityFromSSELine(line)
 
 		line = s.replaceModelInSSELine(line, upstreamModel, originalModel)
+		if holdUnconfirmedStop && (sawReply || usage != (OpenAIUsage{}) || terminal.permitsEmpty || terminal.sawDone) {
+			holdUnconfirmedStop = false
+		}
 		writeLine(line)
-		// 不逐行 flush：scanner 下次向上游读取前统一 flush（见 flushBeforeUpstreamRead）。
-		flushPending = true
 		// A downstream SSE parser dispatches at the blank line. Flush that first
 		// complete output event even when later chunks are already in the scanner.
 		// The rest still batch before the next upstream read.
-		if flushFirstEvent && firstOutputPending && line == "" && clientOutputStarted && !clientDisconnected {
+		if ((flushFirstEvent && firstOutputPending) || firstTextPending) && line == "" && clientOutputStarted && !clientDisconnected {
 			flushToClient()
-			flushFirstEvent = false
-			if isRaccoon {
-				elapsed := int(time.Since(startTime).Milliseconds())
-				firstOutputFlushMs = &elapsed
+			elapsed := int(time.Since(startTime).Milliseconds())
+			if flushFirstEvent && firstOutputPending {
+				flushFirstEvent = false
+				if isRaccoon {
+					firstOutputFlushMs = &elapsed
+				}
+			}
+			// A prior thinking/tool frame must not use up the first-text flush.
+			if firstTextPending {
+				firstTextFlushMs = &elapsed
+				firstTextPending = false
 			}
 		}
-		if raccoonDone {
+		if semanticStream && terminal.sawDone {
 			// [DONE] ends the protocol, not the TCP connection. Complete the SSE
 			// event now so a lingering body cannot hold an account slot.
 			writeLine("")
@@ -453,26 +568,39 @@ func (s *OpenAIGatewayService) streamRawChatCompletions(
 			FirstTokenMs:                  firstTokenMs,
 			RawChatFirstDataMs:            firstDataMs,
 			RawChatFirstOutputFlushMs:     firstOutputFlushMs,
+			RawChatFirstTextFlushMs:       firstTextFlushMs,
+			ClientDisconnect:              clientDisconnected,
 		}
 	}
 
 	scanErr := scanner.Err()
-	if account.IsRaccoon() {
-		// An upstream read deadline isn't proof the caller canceled. Don't
-		// report a successful zero-token request or invent a first token.
-		cause := raccoonValidationErr
-		if cause == nil && !raccoonDone {
-			cause = scanErr
-			if cause == nil {
-				cause = ErrOpenAIUpstreamStreamTruncated
-			}
+	clientAborted := clientDisconnected || (c.Request != nil && c.Request.Context().Err() != nil)
+	if isRaccoon && streamErr == nil && !terminal.sawDone && !clientAborted {
+		streamErr = scanErr
+		if streamErr == nil {
+			streamErr = ErrOpenAIUpstreamStreamTruncated
 		}
-		if cause != nil {
-			if !raccoonValidation.sawOutput && usage == (OpenAIUsage{}) {
-				return nil, newOpenAIUpstreamStreamReadError(cause)
-			}
-			return resultWithUsage(), newOpenAIUpstreamStreamReadError(cause)
+	}
+	if semanticStream && streamErr == nil && !clientAborted && terminal.Terminated() {
+		// Cumulative usage attached to a delta is not proof a broken connection finished.
+		if scanErr != nil && !terminal.sawDone {
+			streamErr = scanErr
+		} else if emptyCompletion() {
+			streamErr = errRawChatEmptyStream
 		}
+	}
+	if streamErr != nil {
+		if errors.Is(streamErr, errRawChatEmptyStream) && !clientOutputStarted && refusalDetector.IsSilentRefusal() {
+			return nil, newOpenAISilentRefusalFailoverError(c, account, requestID)
+		}
+		recordOpenAIRawStreamTruncation(c, account, requestID, streamErr, "http_error")
+		if firstTokenMs == nil && usage == (OpenAIUsage{}) {
+			return nil, newOpenAIUpstreamStreamReadError(streamErr)
+		}
+		return resultWithUsage(), newOpenAIUpstreamStreamReadError(streamErr)
+	}
+	if semanticStream && clientAborted && firstTokenMs == nil && usage == (OpenAIUsage{}) {
+		return nil, context.Canceled
 	}
 	if scanErr != nil && !errors.Is(scanErr, context.Canceled) && !errors.Is(scanErr, context.DeadlineExceeded) {
 		logger.L().Warn("openai chat_completions raw: stream read error",
@@ -483,9 +611,9 @@ func (s *OpenAIGatewayService) streamRawChatCompletions(
 
 	// 客户端取消/断开后上游读失败与上游截断不可区分（取消会连带取消上游请求），
 	// 沿用既有语义：按已收到的用量正常收尾计费，不判为上游故障。
-	clientAborted := clientDisconnected ||
-		errors.Is(scanErr, context.Canceled) ||
-		errors.Is(scanErr, context.DeadlineExceeded)
+	if !semanticStream {
+		clientAborted = clientAborted || errors.Is(scanErr, context.Canceled) || errors.Is(scanErr, context.DeadlineExceeded)
+	}
 
 	// 上游在任何终止信号之前结束：连接被 reset（scanErr != nil）或干净 EOF。
 	// 两者都不能再记成功——此前统一返回 nil error，把上游截断伪装成
@@ -510,29 +638,21 @@ func (s *OpenAIGatewayService) streamRawChatCompletions(
 		// 已写出语义字节：无法再 failover，改为带类型的上游错误。handler 会据此
 		// 补发 SSE error 帧并把本次请求计入 SLA 失败。
 		recordOpenAIRawStreamTruncation(c, account, requestID, cause, "http_error")
+		if semanticStream && firstTokenMs == nil && usage == (OpenAIUsage{}) {
+			return nil, newOpenAIUpstreamStreamReadError(cause)
+		}
 		return resultWithUsage(), newOpenAIUpstreamStreamReadError(cause)
 	}
 
-	if scanErr == nil && !clientDisconnected && !clientOutputStarted {
-		if refusalDetector.IsSilentRefusal() {
+	if scanErr == nil && !clientAborted {
+		if !clientOutputStarted && refusalDetector.IsSilentRefusal() {
 			return nil, newOpenAISilentRefusalFailoverError(c, account, requestID)
 		}
+		// Compatible API-key servers may end with a clean EOF instead of [DONE].
+		// The validation above decides the outcome before any deferred stop escapes.
 		if len(pendingLines) > 0 {
-			writeStreamHeaders()
-			for _, pending := range pendingLines {
-				if _, werr := c.Writer.WriteString(pending + "\n"); werr != nil {
-					clientDisconnected = true
-					logger.L().Debug("openai chat_completions raw: client disconnected during final flush",
-						zap.Error(werr),
-						zap.String("request_id", requestID),
-					)
-					break
-				}
-			}
-			if !clientDisconnected {
-				c.Writer.Flush()
-				clientOutputStarted = true
-			}
+			releasePending()
+			flushToClient()
 		}
 	}
 
@@ -547,6 +667,12 @@ func ensureOpenAIChatStreamUsage(body []byte) ([]byte, error) {
 		return body, err
 	}
 	return updated, nil
+}
+
+// Missing usage is not explicit 0/0. Accept both field names supported by the meter.
+func explicitZeroChatTokenPair(u gjson.Result) bool {
+	zero := func(k string) bool { v := u.Get(k); return v.Type == gjson.Number && v.Num == 0 }
+	return (zero("prompt_tokens") || zero("input_tokens")) && (zero("completion_tokens") || zero("output_tokens"))
 }
 
 func isOpenAIChatUsageOnlyStreamChunk(payload string) bool {

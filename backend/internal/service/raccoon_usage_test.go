@@ -333,3 +333,65 @@ func TestRaccoonUsageRefreshOnStartupAndTick(t *testing.T) {
 	_, ok := s.cache.raccoonCache.Load(paused.ID)
 	require.False(t, ok)
 }
+
+// Pausing an account (including provider quarantine) must neither erase its last
+// known quota nor query upstream. Reactivation invalidates the offline error;
+// a change in credential identity or proxy never inherits the prior balance.
+func TestRaccoonUsagePausePreservesSameIdentitySnapshot(t *testing.T) {
+	for _, restricted := range []bool{false, true} {
+		name := "paused"
+		if restricted {
+			name = "quarantine"
+		}
+		t.Run(name, func(t *testing.T) {
+			a := raccoonTestAccount()
+			u := &httpUpstreamRecorder{responses: []*http.Response{raccoonBalanceResponse(200, raccoonBalanceFixture), raccoonBalanceResponse(200, raccoonBillsFixture), raccoonBalanceResponse(200, raccoonBalanceFixture), raccoonBalanceResponse(200, raccoonBillsFixture)}}
+			repo := &raccoonTokenUsageRepo{stats: &usagestats.UsageStats{TotalOutputTokens: 812, TotalCacheReadTokens: 1245}}
+			s := &AccountUsageService{cache: NewUsageCache(), usageLogRepo: repo, raccoonGateway: &OpenAIGatewayService{httpUpstream: u}}
+			get := func(force bool) *UsageInfo {
+				v, err := s.GetUsageForAccount(context.Background(), a, force)
+				require.NoError(t, err)
+				return v
+			}
+			first := get(false)
+			require.NotNil(t, first.RaccoonPoints)
+			require.True(t, first.RaccoonPoints.UsageComplete)
+			require.NotNil(t, first.RaccoonPoints.UsedPoints)
+			require.Len(t, u.requests, 2)
+			a.Schedulable = false
+			wantCode := "account_unavailable"
+			if restricted {
+				a.Status = StatusError
+				a.ErrorMessage = RaccoonRestrictionMessage
+				wantCode = "account_restricted"
+			}
+			repo.err = errors.New("offline stats fixture")
+			for _, force := range []bool{false, true} {
+				v := get(force)
+				require.NotNil(t, v.RaccoonPoints, "changing availability is not a new credential")
+				require.Equal(t, first.RaccoonPoints, v.RaccoonPoints)
+				require.Equal(t, first.UpdatedAt, v.UpdatedAt)
+				require.Equal(t, first.RaccoonTokenUsage, v.RaccoonTokenUsage)
+				require.True(t, v.RaccoonStale)
+				require.Equal(t, wantCode, v.ErrorCode)
+				require.Len(t, u.requests, 2)
+			}
+			a.Status = StatusActive
+			a.Schedulable = true
+			a.ErrorMessage = ""
+			repo.err = nil
+			fresh := get(false)
+			require.Empty(t, fresh.ErrorCode)
+			require.False(t, fresh.RaccoonStale)
+			require.Len(t, u.requests, 4)
+			a.Schedulable = false
+			id := int64(42)
+			a.ProxyID = &id
+			repo.err = errors.New("offline stats fixture")
+			unknown := get(false)
+			require.Nil(t, unknown.RaccoonPoints)
+			require.Nil(t, unknown.RaccoonTokenUsage)
+			require.Len(t, u.requests, 4)
+		})
+	}
+}

@@ -221,6 +221,8 @@ func (s *OpenAIGatewayService) streamChatCompletionsAsAnthropic(
 
 	anthropicState := apicompat.NewChatCompletionsToAnthropicStreamState(compositeClientModel(c.Request.Context(), originalModel))
 	clientDisconnected := false
+	checkOutcome := account.IsRaccoon() || account.IsOpenAIApiKey()
+	var firstTextFlushMs *int
 
 	// 与 responses 兄弟不同：客户端断开后仍继续做事件转换（喂 anthropicState），
 	// 仅跳过写出，保证 finalize 阶段的 usage 汇总不受断开影响。
@@ -230,6 +232,7 @@ func (s *OpenAIGatewayService) streamChatCompletionsAsAnthropic(
 		if clientDisconnected {
 			return
 		}
+		wroteText := false
 		for _, aEvt := range anthropicEvents {
 			sse, err := apicompat.ResponsesAnthropicEventToSSE(aEvt)
 			if err != nil {
@@ -240,22 +243,21 @@ func (s *OpenAIGatewayService) streamChatCompletionsAsAnthropic(
 				clientDisconnected = true
 				break
 			}
+			wroteText = wroteText || (firstTextFlushMs == nil && aEvt.Type == "content_block_delta" && aEvt.Delta != nil && aEvt.Delta.Type == "text_delta" && strings.TrimSpace(aEvt.Delta.Text) != "")
 		}
 		if !clientDisconnected && len(anthropicEvents) > 0 {
 			c.Writer.Flush()
+			if checkOutcome && wroteText {
+				ms := int(time.Since(startTime).Milliseconds())
+				firstTextFlushMs = &ms
+			}
 		}
 	}
 
-	scan := s.scanCCStream(c, resp, account, upstreamModel, "openai messages chat fallback", requestID, startTime, emitChunk)
+	scan := s.scanCCStream(c, resp, account, upstreamModel, "openai messages chat fallback", requestID, startTime, convertedChatHeartbeat(c, writeStreamHeaders, &clientDisconnected), emitChunk)
 	usage := scan.Usage
 
-	if scan.Err != nil {
-		if account.IsRaccoon() && scan.FirstTokenMs == nil && scan.Usage == (OpenAIUsage{}) {
-			return nil, newOpenAIUpstreamStreamReadError(scan.Err)
-		}
-		// Broken upstream read: skip finalization so no synthetic message_stop
-		// masks the truncation, and surface the error to flag usage incomplete
-		// (mirrors forwardResponsesViaRawChatCompletions).
+	result := func() *OpenAIForwardResult {
 		return &OpenAIForwardResult{
 			RequestID:                     requestID,
 			UpstreamHeaders:               resp.Header,
@@ -272,7 +274,20 @@ func (s *OpenAIGatewayService) streamChatCompletionsAsAnthropic(
 			Duration:                      time.Since(startTime),
 			FirstTokenMs:                  scan.FirstTokenMs,
 			ClientDisconnect:              clientDisconnected,
-		}, fmt.Errorf("stream usage incomplete: %w", scan.Err)
+			RawChatFirstTextFlushMs:       firstTextFlushMs,
+		}
+	}
+	if scan.Err != nil {
+		if !checkOutcome {
+			return result(), fmt.Errorf("stream usage incomplete: %w", scan.Err)
+		}
+		err := failConvertedChatStream(c, account, requestID, scan.Err, clientDisconnected, func(_, message string) {
+			writeAnthropicError(c, http.StatusBadGateway, "api_error", message)
+		})
+		if scan.Usage == (OpenAIUsage{}) && firstTextFlushMs == nil {
+			return nil, err
+		}
+		return result(), err
 	}
 
 	// Finalize: close open blocks + emit message_delta/message_stop.
@@ -295,21 +310,5 @@ func (s *OpenAIGatewayService) streamChatCompletionsAsAnthropic(
 		logCCStreamMissingDoneSentinel("openai messages chat fallback", requestID)
 	}
 
-	return &OpenAIForwardResult{
-		RequestID:                     requestID,
-		UpstreamHeaders:               resp.Header,
-		Usage:                         usage,
-		Model:                         originalModel,
-		BillingModel:                  billingModel,
-		UpstreamModel:                 upstreamModel,
-		ReasoningEffort:               reasoningEffort,
-		UpstreamResponseModel:         observedUpstreamResponseModel(c),
-		UpstreamResponseModelConflict: observedUpstreamResponseModelConflict(c),
-		UpstreamResponseServiceTier:   observedUpstreamResponseServiceTier(c),
-		ServiceTier:                   resolvedOpenAIUpstreamServiceTier(c, serviceTier),
-		Stream:                        true,
-		Duration:                      time.Since(startTime),
-		FirstTokenMs:                  scan.FirstTokenMs,
-		ClientDisconnect:              clientDisconnected,
-	}, nil
+	return result(), nil
 }

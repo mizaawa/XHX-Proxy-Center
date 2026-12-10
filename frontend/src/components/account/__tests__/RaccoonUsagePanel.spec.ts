@@ -124,3 +124,20 @@ it('preserves the last token counts on transport failure and marks them stale', 
  expect(w.get('[aria-label*="raccoonCachedSnapshot"]').exists()).toBe(true)
  expect(w.text()).not.toContain('private network details')
 })
+
+it('keeps the full quota card after provider quarantine and explains the stale warning', () => {
+ const snapshot = {
+  ...usage({ available_points: 90, used_points: 10, usage_complete: true }),
+  raccoon_stale: true, error_code: 'account_restricted', error: 'private upstream detail',
+  raccoon_token_usage: { output_tokens: 812, cache_read_tokens: 1245, cache_creation_tokens: 0, source: 'local_usage_logs' as const, updated_at: '2026-12-10T00:00:00Z' }
+ }
+ const w = mount(RaccoonUsagePanel, { props: { usage: snapshot, loading: false, error: null } })
+ expect(w.findAll('[role="progressbar"]')).toHaveLength(1)
+ expect(w.get('[data-testid="used-percent"]').text()).toBe('10%')
+ expect(w.get('[data-testid="used-points"]').text()).toBe('10')
+ expect(w.get('[data-testid="available-points"]').text()).toBe('90')
+ expect(w.get('[data-testid="output-tokens"]').text()).toBe('812')
+ expect(w.get('[data-testid="cache-tokens"]').text()).toBe('1.25K')
+ expect(w.get('[aria-label*="raccoonCachedSnapshot"]').attributes('title')).toContain('raccoonRestricted')
+ expect(w.html()).not.toContain('private upstream detail')
+})

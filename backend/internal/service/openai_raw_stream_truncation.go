@@ -32,10 +32,18 @@ const openAIRawStreamTruncatedUpstreamMessage = "Upstream Chat Completions strea
 type openAIRawStreamTerminalState struct {
 	// sawDataLine 表示上游至少发过一行 `data:`，即响应确实是 SSE 语义流。
 	// 非 SSE 响应体（上游对 stream 请求返回裸 JSON）不参与截断判定，保持既有透传行为。
-	sawDataLine     bool
-	sawDone         bool
-	sawUsage        bool
-	sawFinishReason bool
+	sawDataLine         bool
+	sawDone             bool
+	sawUsage            bool
+	requireUsageTrailer bool // A content delta may carry cumulative, not final, usage.
+	sawFinishReason     bool
+	permitsEmpty        bool
+}
+
+// An ordinary finish with explicit zero metering and only a reasoning prelude
+// is not an answer. Usage is optional on third-party Chat upstreams.
+func emptyRawChatCompletion(usage OpenAIUsage, permitsEmpty, sawOutput, sawReply, native, sawZeroMeter bool) bool {
+	return usage == (OpenAIUsage{}) && !permitsEmpty && (!sawOutput || (!sawReply && (native || sawZeroMeter)))
 }
 
 // ObserveDataLine 从单行 SSE `data:` 载荷中提取终止信号。payload 需已 TrimSpace。
@@ -49,16 +57,19 @@ func (t *openAIRawStreamTerminalState) ObserveDataLine(payload string) {
 		return
 	}
 	if usage := gjson.Get(payload, "usage"); usage.Exists() && usage.IsObject() {
-		t.sawUsage = true
+		choices := gjson.Get(payload, "choices")
+		if !t.requireUsageTrailer || !choices.Exists() || (choices.IsArray() && len(choices.Array()) == 0) {
+			t.sawUsage = true
+		}
 	}
-	if t.sawFinishReason {
+	if t.permitsEmpty {
 		return
 	}
 	for _, choice := range gjson.Get(payload, "choices").Array() {
 		// finish_reason 为 null 时 String() 返回空串，不算终止。
-		if strings.TrimSpace(choice.Get("finish_reason").String()) != "" {
+		if reason := strings.TrimSpace(choice.Get("finish_reason").String()); reason != "" {
 			t.sawFinishReason = true
-			return
+			t.permitsEmpty = t.permitsEmpty || reason == "length" || reason == "content_filter"
 		}
 	}
 }

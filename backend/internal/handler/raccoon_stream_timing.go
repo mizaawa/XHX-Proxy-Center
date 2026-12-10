@@ -18,6 +18,9 @@ func logRaccoonStreamTiming(c *gin.Context, log *zap.Logger, accountID int64, la
 	if first != nil {
 		observedMs = int64(*first)
 	}
+	if result != nil && result.RawChatFirstTextFlushMs != nil {
+		observedMs = int64(*result.RawChatFirstTextFlushMs)
+	}
 	if preForwardMs+observedMs < slowMs {
 		return
 	}
@@ -46,6 +49,9 @@ func logRaccoonStreamTiming(c *gin.Context, log *zap.Logger, accountID int64, la
 		fields = append(fields, zap.Int("input_tokens", result.Usage.InputTokens), zap.Int("output_tokens", result.Usage.OutputTokens), zap.Int("cache_read_tokens", result.Usage.CacheReadInputTokens))
 		if ms := result.RawChatFirstDataMs; ms != nil {
 			fields = append(fields, zap.Int("forward_first_data_ms", *ms))
+		}
+		if ms := result.RawChatFirstTextFlushMs; ms != nil {
+			fields = append(fields, zap.Int("forward_first_text_flush_ms", *ms))
 		}
 		if ms := result.RawChatFirstOutputFlushMs; ms != nil {
 			fields = append(fields, zap.Int("forward_first_output_flush_ms", *ms))

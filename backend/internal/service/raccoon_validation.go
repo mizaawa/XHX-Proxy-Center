@@ -3,6 +3,7 @@ package service
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"strings"
 
 	"github.com/Wei-Shaw/sub2api/internal/pkg/apicompat"
@@ -11,12 +12,12 @@ import (
 
 var errRaccoonToolArguments = errors.New("invalid or incomplete Raccoon tool arguments")
 
-var errRaccoonEmptyCompletion = errors.New("empty Raccoon completion: no output or token usage")
+var errRaccoonEmptyCompletion = fmt.Errorf("empty Raccoon completion: %w", errRawChatEmptyStream)
 
 // Role, empty reasoning placeholders, heartbeats and accounting frames are not
 // model output. Accept genuine reasoning, refusals and tool-only completions.
 func chatMessageHasOutput(message gjson.Result) bool {
-	for _, field := range []string{"reasoning_content", "reasoning", "refusal"} {
+	for _, field := range []string{"reasoning_content", "reasoning", "thinking", "reasoning_summary", "refusal"} {
 		if value := message.Get(field); value.Type == gjson.String && value.String() != "" {
 			return true
 		}
@@ -30,7 +31,50 @@ func chatMessageHasOutput(message gjson.Result) bool {
 			return true
 		}
 	}
-	return len(message.Get("tool_calls").Array()) != 0 || message.Get("function_call.name").String() != "" || message.Get("function_call.arguments").String() != ""
+	return chatMessageHasNonTextReply(message)
+}
+
+func chatMessageHasNonTextReply(message gjson.Result) bool {
+	for _, field := range []string{"audio.data", "audio.transcript"} {
+		if value := message.Get(field); value.Type == gjson.String && value.Str != "" {
+			return true
+		}
+	}
+	for _, tool := range message.Get("tool_calls").Array() {
+		if tool.Get("id").String() != "" || tool.Get("function.name").String() != "" || tool.Get("function.arguments").String() != "" {
+			return true
+		}
+	}
+	return len(message.Get("images").Array()) > 0 || message.Get("function_call.name").String() != "" || message.Get("function_call.arguments").String() != ""
+}
+
+// Visible text is a separate milestone from reasoning, tool calls or an audio delta.
+// Until the first non-whitespace text event we must still forward all such frames.
+func chatMessageReply(message gjson.Result) (visibleText, reply bool) {
+	visible := func(v gjson.Result) bool { return v.Type == gjson.String && strings.TrimSpace(v.Str) != "" }
+	content := message.Get("content")
+	if visible(content) || visible(message.Get("refusal")) {
+		return true, true
+	}
+	if content.IsArray() {
+		for _, part := range content.Array() {
+			if visible(part.Get("text")) || visible(part.Get("refusal")) {
+				return true, true
+			}
+		}
+	}
+	return false, chatMessageHasNonTextReply(message)
+}
+
+func chatPayloadReply(payload string) (visibleText, reply bool) {
+	for _, choice := range gjson.Get(payload, "choices").Array() {
+		text, nonempty := chatMessageReply(choice.Get("delta"))
+		if text {
+			return true, true
+		}
+		reply = reply || nonempty
+	}
+	return false, reply
 }
 
 func chatPayloadHasOutput(payload string) bool {
@@ -46,6 +90,11 @@ func raccoonHasUsage(u *apicompat.ChatUsage) bool {
 	return u != nil && (u.PromptTokens > 0 || u.CompletionTokens > 0 || u.TotalTokens > 0)
 }
 
+func hasReportedChatUsage(raw gjson.Result) bool {
+	u, ok := openAIUsageFromGJSON(raw)
+	return ok && (u.InputTokens > 0 || u.OutputTokens > 0 || u.CacheReadInputTokens > 0 || u.CacheCreationInputTokens > 0)
+}
+
 type raccoonToolParts struct {
 	id, name string
 	args     strings.Builder
@@ -55,6 +104,7 @@ type raccoonStreamValidator struct {
 	finished                             map[int]bool
 	bytes                                int
 	sawOutput, sawUsage, explicitNonStop bool
+	sawReply, sawVisibleText             bool
 }
 
 func raccoonValidToolArguments(raw string) bool {
@@ -71,18 +121,31 @@ func (v *raccoonStreamValidator) observe(payload string) error {
 	if payload == "[DONE]" {
 		return v.finish()
 	}
-	var chunk apicompat.ChatCompletionsChunk
-	var envelope map[string]json.RawMessage
-	if json.Unmarshal([]byte(payload), &envelope) != nil || envelope == nil || envelope["error"] != nil || json.Unmarshal([]byte(payload), &chunk) != nil {
+	var chunk *struct {
+		apicompat.ChatCompletionsChunk
+		Error json.RawMessage `json:"error"`
+		Type  string          `json:"type"`
+	}
+	if json.Unmarshal([]byte(payload), &chunk) != nil || chunk == nil {
 		return errors.New("invalid Raccoon stream chunk")
+	}
+	if (len(chunk.Error) != 0 && string(chunk.Error) != "null") || chunk.Type == "error" {
+		return errRawChatErrorEvent
 	}
 	if v.tools == nil {
 		v.tools = make(map[[2]int]*raccoonToolParts)
 		v.finished = make(map[int]bool)
 	}
-	v.sawUsage = v.sawUsage || raccoonHasUsage(chunk.Usage)
+	if !v.sawUsage && chunk.Usage != nil {
+		v.sawUsage = raccoonHasUsage(chunk.Usage) || hasReportedChatUsage(gjson.Get(payload, "usage"))
+	}
+	if !v.sawVisibleText {
+		text, reply := chatPayloadReply(payload)
+		v.sawVisibleText = text
+		v.sawReply = v.sawReply || reply
+	}
 	if !v.sawOutput {
-		v.sawOutput = chatPayloadHasOutput(payload)
+		v.sawOutput = v.sawReply || chatPayloadHasOutput(payload)
 	}
 	for _, choice := range chunk.Choices {
 		if _, ok := v.finished[choice.Index]; !ok {
@@ -140,7 +203,7 @@ func (v *raccoonStreamValidator) finish() error {
 			return err
 		}
 	}
-	if !v.sawOutput && !v.sawUsage && !v.explicitNonStop {
+	if !v.sawReply && !v.sawUsage && !v.explicitNonStop {
 		return errRaccoonEmptyCompletion
 	}
 	return nil
@@ -150,11 +213,12 @@ func validateRaccoonJSONResponse(raw []byte) error {
 	if json.Unmarshal(raw, &response) != nil || len(response.Choices) == 0 {
 		return errors.New("invalid Raccoon response")
 	}
-	if !raccoonHasUsage(response.Usage) {
+	if !raccoonHasUsage(response.Usage) && !hasReportedChatUsage(gjson.GetBytes(raw, "usage")) {
 		meaningful := false
 		for _, choice := range gjson.GetBytes(raw, "choices").Array() {
 			reason := choice.Get("finish_reason").String()
-			meaningful = meaningful || chatMessageHasOutput(choice.Get("message")) || reason == "content_filter" || reason == "length"
+			_, reply := chatMessageReply(choice.Get("message"))
+			meaningful = meaningful || reply || reason == "content_filter" || reason == "length"
 		}
 		if !meaningful {
 			return errRaccoonEmptyCompletion

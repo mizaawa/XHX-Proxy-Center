@@ -20,6 +20,7 @@ import (
 	"github.com/Wei-Shaw/sub2api/internal/pkg/raccoonoauth"
 	"github.com/Wei-Shaw/sub2api/internal/util/responseheaders"
 	"github.com/gin-gonic/gin"
+	"github.com/tidwall/gjson"
 	"go.uber.org/zap"
 )
 
@@ -321,11 +322,11 @@ func (s *OpenAIGatewayService) sendCCUpstreamRequest(
 		if err := applyRaccoonHeaders(upstreamReq, account); err != nil {
 			return nil, err
 		}
-		if stream {
-			// A response compressor can hold SSE chunks before the scanner
-			// records first_token_ms. Request uncompressed Raccoon streams.
-			upstreamReq.Header.Set("Accept-Encoding", "identity")
-		}
+	}
+	// The outer API-key hop may traverse a compressing reverse proxy too.
+	// Negotiate uncompressed SSE at both hops, not just at the native endpoint.
+	if stream && (account.IsRaccoon() || account.IsOpenAIApiKey()) {
+		upstreamReq.Header.Set("Accept-Encoding", "identity")
 	}
 	proxyURL := ""
 	if account.ProxyID != nil && account.Proxy != nil {
@@ -405,26 +406,68 @@ func (s *OpenAIGatewayService) scanCCStream(
 	logPrefix string,
 	requestID string,
 	startTime time.Time,
+	onIdle func(),
 	emit func(*apicompat.ChatCompletionsChunk),
 ) ccStreamScanState {
 	var st ccStreamScanState
 	var raccoonValidation raccoonStreamValidator
+	native := account.IsRaccoon()
+	checkOutcome := native || account.IsOpenAIApiKey()
+	terminal := openAIRawStreamTerminalState{requireUsageTrailer: checkOutcome}
+	var sawReply, sawZeroMeter bool
 
-	scanner := s.newUpstreamSSEScanner(resp.Body)
+	var body io.Reader = resp.Body
+	var tick func()
+	if checkOutcome && s.cfg != nil {
+		interval := time.Duration(s.cfg.Gateway.StreamKeepaliveInterval) * time.Second
+		limit := time.Duration(s.cfg.Gateway.StreamDataIntervalTimeout) * time.Second
+		if interval > 0 && onIdle != nil {
+			last := time.Now()
+			tick = func() {
+				if time.Since(last) >= interval {
+					onIdle()
+					last = time.Now()
+				}
+			}
+		}
+		if tick != nil || limit > 0 {
+			r := newRawChatIdleReader(resp.Body, interval, limit, tick)
+			defer r.stop()
+			body = r
+		}
+	}
+	scanner := s.newUpstreamSSEScanner(body)
 	for scanner.Scan() {
 		line := scanner.Text()
+		if event, ok := extractOpenAISSEEventLine(line); checkOutcome && ok && strings.TrimSpace(event) == "error" {
+			st.Err = errRawChatErrorEvent
+			break
+		}
 		// Ollama Cloud DeepSeek 出站：在解析成 chunk 之前把 reasoning/thinking 归一化
 		// 成 reasoning_content，让协议转换器看到与官方 DeepSeek 完全一致的形态。
 		line = applyRawChatCompletionsReasoningCompatSSELine(account, upstreamModel, line)
 		payload, ok := extractOpenAISSEDataLine(line)
 		if !ok {
+			// A cascaded gateway may keep the upstream socket active with SSE
+			// comments alone. A local read-idle timer then never fires. Forward
+			// only a rate-limited, constant transport comment, not provider text.
+			if tick != nil && strings.HasPrefix(line, ":") {
+				tick()
+			}
 			continue
 		}
 		payload = strings.TrimSpace(payload)
 		if payload == "" {
 			continue
 		}
-		if account.IsRaccoon() {
+		if checkOutcome {
+			terminal.ObserveDataLine(payload)
+			if gjson.Get(payload, "error").Type != gjson.Null || gjson.Get(payload, "type").String() == "error" {
+				st.Err = errRawChatErrorEvent
+				break
+			}
+		}
+		if native {
 			if err := raccoonValidation.observe(payload); err != nil {
 				st.Err = err
 				break
@@ -441,8 +484,18 @@ func (s *OpenAIGatewayService) scanCCStream(
 			observer.ObserveOpenAI([]byte(payload), "")
 		}
 
+		ignoreZeroTrailer := false
 		if u := extractCCStreamUsage(payload); u != nil {
-			st.Usage = *u
+			// Some providers send a placeholder after a genuine cumulative snapshot.
+			// Keep both the ledger and the converted terminal event on that snapshot.
+			placeholder := checkOutcome && *u == (OpenAIUsage{}) && gjson.Get(payload, "usage.total_tokens").Int() == 0
+			if placeholder {
+				sawZeroMeter = sawZeroMeter || explicitZeroChatTokenPair(gjson.Get(payload, "usage"))
+			}
+			ignoreZeroTrailer = placeholder && st.Usage != (OpenAIUsage{})
+			if !ignoreZeroTrailer {
+				st.Usage = *u
+			}
 		}
 
 		var chunk apicompat.ChatCompletionsChunk
@@ -457,10 +510,25 @@ func (s *OpenAIGatewayService) scanCCStream(
 			)
 			continue
 		}
+		if ignoreZeroTrailer {
+			// Both converters retain their last non-nil usage.
+			chunk.Usage = nil
+		} else if checkOutcome {
+			restoreConvertedChatUsageAliases(chunk.Usage, st.Usage)
+		}
+		if checkOutcome && !sawReply {
+			if native {
+				sawReply = raccoonValidation.sawReply
+			} else {
+				_, sawReply = chatPayloadReply(payload)
+			}
+		}
 		if st.FirstTokenMs == nil && !isOpenAIChatUsageOnlyStreamChunk(payload) {
 			started := chatChunkStartsResponsesOutput(&chunk)
-			if account.IsRaccoon() {
+			if native {
 				started = raccoonValidation.sawOutput
+			} else if checkOutcome {
+				started = chatPayloadHasOutput(payload)
 			}
 			if started {
 				ms := int(time.Since(startTime).Milliseconds())
@@ -479,10 +547,76 @@ func (s *OpenAIGatewayService) scanCCStream(
 		}
 		st.Err = err
 	}
-	if account.IsRaccoon() && st.Err == nil && !st.SawDone {
-		st.Err = io.ErrUnexpectedEOF
+	if checkOutcome && st.Err == nil {
+		switch {
+		case native && !st.SawDone:
+			st.Err = io.ErrUnexpectedEOF
+		case !terminal.Terminated():
+			st.Err = ErrOpenAIUpstreamStreamTruncated
+		case emptyRawChatCompletion(st.Usage, terminal.permitsEmpty, st.FirstTokenMs != nil, sawReply, native, sawZeroMeter):
+			st.Err = errRawChatEmptyStream
+		}
 	}
 	return st
+}
+
+// Chat decoding recognizes prompt/completion names while billing also accepts
+// input/output names and cache aliases. Fill missing fields from that same
+// provider snapshot so conversion cannot tell a downstream key it consumed
+// zero when the ledger recorded tokens. Never create a missing usage object.
+func restoreConvertedChatUsageAliases(u *apicompat.ChatUsage, meter OpenAIUsage) {
+	if u == nil {
+		return
+	}
+	if u.PromptTokens == 0 {
+		u.PromptTokens = meter.InputTokens
+	}
+	if u.CompletionTokens == 0 {
+		u.CompletionTokens = meter.OutputTokens
+	}
+	if meter.CacheReadInputTokens <= 0 && meter.CacheCreationInputTokens <= 0 {
+		return
+	}
+	if u.PromptTokensDetails == nil {
+		u.PromptTokensDetails = &apicompat.ChatTokenDetails{}
+	}
+	d := u.PromptTokensDetails
+	if d.CachedTokens == 0 {
+		d.CachedTokens = meter.CacheReadInputTokens
+	}
+	if d.CacheCreationTokens == 0 && d.CacheWriteTokens == 0 {
+		d.CacheCreationTokens = meter.CacheCreationInputTokens
+	}
+}
+
+// Converted SSE events are written and flushed whole, so an idle comment
+// cannot dispatch a half-written event. Called only on the request goroutine.
+func convertedChatHeartbeat(c *gin.Context, headers func(), disconnected *bool) func() {
+	return func() {
+		if *disconnected || (c.Request != nil && c.Request.Context().Err() != nil) {
+			return
+		}
+		headers()
+		if _, err := c.Writer.WriteString(": keepalive\n\n"); err != nil {
+			*disconnected = true
+			return
+		}
+		c.Writer.Flush()
+	}
+}
+
+// Report a converted Chat failure once, in the client's protocol. A flushed
+// preamble is not proof of success. Do not echo the upstream body or replay it.
+func failConvertedChatStream(c *gin.Context, account *Account, id string, cause error, disconnected bool, write func(code, message string)) error {
+	if !disconnected && (c.Request == nil || c.Request.Context().Err() == nil) {
+		recordOpenAIRawStreamTruncation(c, account, id, cause, "http_error")
+		code, message := classifyOpenAIUpstreamStreamReadError(cause)
+		if c.Writer.Written() {
+			MarkOpsStreamFailure(c, "upstream_error", code, message, http.StatusBadGateway)
+		}
+		write(code, message)
+	}
+	return newOpenAIUpstreamStreamReadError(cause)
 }
 
 // logCCStreamMissingDoneSentinel 记录"上游未发 [DONE] 哨兵即结束"的 debug 日志。
@@ -536,6 +670,9 @@ func (s *OpenAIGatewayService) readCCUpstreamJSONResponse(
 	usage := OpenAIUsage{}
 	if parsed, ok := extractOpenAIUsageFromJSONBytes(respBody); ok {
 		usage = parsed
+		if account.IsRaccoon() || account.IsOpenAIApiKey() {
+			restoreConvertedChatUsageAliases(ccResp.Usage, usage)
+		}
 	}
 	return &ccResp, usage, nil
 }

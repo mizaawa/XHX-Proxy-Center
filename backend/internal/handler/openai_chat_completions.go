@@ -334,7 +334,7 @@ func (h *OpenAIGatewayHandler) ChatCompletions(c *gin.Context) {
 		if isPoolAttempt {
 			forwardBody = openAIModelMappedBody(poolPolicyBody, attemptPolicy.Mapping.Mapped, attemptPolicy.Mapping.MappedModel, h.gatewayService.ReplaceModelInBody)
 		}
-		writerSizeBeforeForward := c.Writer.Size()
+		writerSizeBeforeForward := service.OpenAICompactKeepaliveAdjustedWrittenSize(c)
 		result, err := func() (*service.OpenAIForwardResult, error) {
 			defer func() {
 				if accountReleaseFunc != nil {
@@ -372,6 +372,11 @@ func (h *OpenAIGatewayHandler) ChatCompletions(c *gin.Context) {
 		// 入账；failover 错误恒定 result=nil，不会重复计费。
 		submitChatUsage := func(res *service.OpenAIForwardResult) {
 			if res == nil {
+				return
+			}
+			// Partial replies with no provider metering still have a useful TTFT
+			// for Ops, but must not become successful 0/0 ledger entries.
+			if res.Stream && (account.IsRaccoon() || account.IsOpenAIApiKey()) && res.ImageCount == 0 && res.Usage == (service.OpenAIUsage{}) && (err != nil || res.ClientDisconnect || c.Request.Context().Err() != nil) {
 				return
 			}
 			stampOpenAIRequestedReasoningEffort(res, c)
@@ -434,7 +439,7 @@ func (h *OpenAIGatewayHandler) ChatCompletions(c *gin.Context) {
 						)
 						return
 					}
-					if c.Writer.Size() != writerSizeBeforeForward {
+					if service.OpenAICompactKeepaliveAdjustedWrittenSize(c) != writerSizeBeforeForward {
 						h.gatewayService.ObserveOpenAIAccountHealthFailure(c.Request.Context(), account, err)
 						h.handleFailoverExhausted(c, failoverErr, true)
 						return

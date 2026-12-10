@@ -14,9 +14,10 @@ import (
 )
 
 type raccoonUsageCacheEntry struct {
-	key   [sha256.Size]byte
-	usage *UsageInfo
-	at    time.Time
+	key         [sha256.Size]byte
+	usage       *UsageInfo
+	at          time.Time
+	unavailable string // availability of this observation; not the identity of its quota
 }
 
 // RaccoonTokenUsage is scoped to this saved account's retained local usage logs.
@@ -39,7 +40,9 @@ func (s *AccountUsageService) getRaccoonUsage(ctx context.Context, a *Account, f
 	if s.raccoonGateway == nil {
 		return nil, fmt.Errorf("raccoon usage service unavailable")
 	}
-	raw, err := json.Marshal([]any{a.Credentials, a.ProxyID, a.Proxy, a.Status, a.Schedulable})
+	// Status changes invalidate freshness, not the identity that owns the last balance.
+	unavailable := raccoonUsageUnavailableCode(a)
+	raw, err := json.Marshal([]any{a.Credentials, a.ProxyID, a.Proxy})
 	if err != nil {
 		return nil, fmt.Errorf("invalid Raccoon usage identity")
 	}
@@ -56,7 +59,7 @@ func (s *AccountUsageService) getRaccoonUsage(ctx context.Context, a *Account, f
 	}
 	cached := func() *UsageInfo {
 		entry := load()
-		if entry == nil {
+		if entry == nil || entry.unavailable != unavailable {
 			return nil
 		}
 		failed := entry.usage.Error != "" || entry.usage.RaccoonStale || (entry.usage.RaccoonPoints != nil && !entry.usage.RaccoonPoints.UsageComplete)
@@ -104,14 +107,14 @@ func (s *AccountUsageService) getRaccoonUsage(ctx context.Context, a *Account, f
 			}
 		}
 		if s.cache != nil {
-			s.cache.raccoonCache.Store(a.ID, &raccoonUsageCacheEntry{key: key, usage: usage, at: time.Now()})
+			s.cache.raccoonCache.Store(a.ID, &raccoonUsageCacheEntry{key: key, usage: usage, at: time.Now(), unavailable: unavailable})
 		}
 		return usage, nil
 	}
 	if s.cache == nil {
 		return fetch()
 	}
-	value, err, _ := s.cache.raccoonFlight.Do(fmt.Sprintf("%d:%x", a.ID, key), func() (any, error) { return fetch() })
+	value, err, _ := s.cache.raccoonFlight.Do(fmt.Sprintf("%d:%x:%s", a.ID, key, unavailable), func() (any, error) { return fetch() })
 	if err != nil {
 		return nil, err
 	}
@@ -173,9 +176,22 @@ func (s *AccountUsageService) readRaccoonPoints(ctx context.Context, a *Account,
 	return body, nil
 }
 
+func raccoonUsageUnavailableCode(a *Account) string {
+	if a.IsActive() && a.Schedulable {
+		return ""
+	}
+	if a.Status == StatusError && a.ErrorMessage == RaccoonRestrictionMessage {
+		return "account_restricted"
+	}
+	return "account_unavailable"
+}
+
 func (s *AccountUsageService) fetchRaccoonUsage(ctx context.Context, a *Account) *UsageInfo {
-	if !a.IsActive() || !a.Schedulable {
-		return raccoonUsageFailure("account_unavailable", "Raccoon account is paused or unavailable")
+	if code := raccoonUsageUnavailableCode(a); code != "" {
+		if code == "account_restricted" {
+			return raccoonUsageFailure(code, RaccoonRestrictionMessage)
+		}
+		return raccoonUsageFailure(code, "Raccoon account is paused or unavailable")
 	}
 	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()

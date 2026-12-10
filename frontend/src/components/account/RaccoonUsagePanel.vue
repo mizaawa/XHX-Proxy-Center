@@ -79,6 +79,7 @@ const statusText = computed(() => {
 })
 const warnings = computed(() => [
   (props.error || props.usage?.raccoon_stale) && (points.value || tokens.value) ? t('admin.accounts.usageWindow.raccoonCachedSnapshot') : '',
+  props.usage?.raccoon_stale && props.usage.error_code ? t(errorKey.value) : '',
   points.value?.topup_frozen ? t('admin.accounts.usageWindow.raccoonFrozen') : '',
   points.value?.enterprise_reserved ? t('admin.accounts.usageWindow.raccoonReserved') : ''
 ].filter(Boolean).join(' · '))
