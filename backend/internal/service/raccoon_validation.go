@@ -11,7 +11,7 @@ import (
 
 var errRaccoonToolArguments = errors.New("invalid or incomplete Raccoon tool arguments")
 
-var errRaccoonEmptyCompletion = errors.New("Raccoon upstream returned no output or token usage")
+var errRaccoonEmptyCompletion = errors.New("empty Raccoon completion: no output or token usage")
 
 // Role, empty reasoning placeholders, heartbeats and accounting frames are not
 // model output. Accept genuine reasoning, refusals and tool-only completions.
