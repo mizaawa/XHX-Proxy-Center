@@ -345,3 +345,31 @@ func TestRaccoonPDFWirePreservesInlineDocument(t *testing.T) {
 		}
 	}
 }
+
+func TestRaccoonStreamCompressionNegotiation(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		platform string
+		stream   bool
+		encoding string
+	}{
+		{name: "raccoon_stream", platform: PlatformRaccoon, stream: true, encoding: "identity"},
+		{name: "raccoon_json", platform: PlatformRaccoon},
+		{name: "openai_stream", platform: PlatformOpenAI, stream: true},
+		{name: "openai_json", platform: PlatformOpenAI},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			upstream := &httpUpstreamRecorder{resp: &http.Response{StatusCode: http.StatusOK, Header: make(http.Header), Body: io.NopCloser(strings.NewReader("{}"))}}
+			svc := &OpenAIGatewayService{cfg: rawChatCompletionsTestConfig(), httpUpstream: upstream}
+			account := raccoonTestAccount()
+			account.Platform = tc.platform
+			body := []byte(`{"model":"fixture","messages":[{"role":"user","content":"hello"}]}`)
+			c := adaptiveProtocolTestContext("/v1/chat/completions", body)
+			c.Request.Header.Set("Accept-Encoding", "gzip, br")
+			resp, err := svc.sendCCUpstreamRequest(context.Background(), c, account, RaccoonChatURL, body, tc.stream, "fixture", "", "")
+			require.NoError(t, err)
+			defer resp.Body.Close()
+			require.Equal(t, tc.encoding, upstream.lastReq.Header.Get("Accept-Encoding"))
+		})
+	}
+}

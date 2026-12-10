@@ -319,6 +319,11 @@ func (s *OpenAIGatewayService) sendCCUpstreamRequest(
 		if err := applyRaccoonHeaders(upstreamReq, account); err != nil {
 			return nil, err
 		}
+		if stream {
+			// A response compressor can hold SSE chunks before the scanner
+			// records first_token_ms. Request uncompressed Raccoon streams.
+			upstreamReq.Header.Set("Accept-Encoding", "identity")
+		}
 	}
 	proxyURL := ""
 	if account.ProxyID != nil && account.Proxy != nil {
