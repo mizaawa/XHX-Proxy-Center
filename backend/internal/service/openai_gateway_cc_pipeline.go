@@ -10,7 +10,9 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"net/http/httptrace"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/pkg/apicompat"
@@ -334,8 +336,28 @@ func (s *OpenAIGatewayService) sendCCUpstreamRequest(
 	}
 	// Routing/slot latency has already been recorded by the handler. Measure
 	// dispatch through upstream response headers separately from SSE output.
+	dispatch := func(req *http.Request) (*http.Response, error) {
+		if !stream || !account.IsRaccoon() {
+			return s.doOpenAIUpstream(req, proxyURL, account)
+		}
+		// Keep the credential refresh retry's upload timing separate. A transport
+		// without httptrace support must not report zero as an observed duration.
+		c.Set(OpsRaccoonPostUploadHeadersMsKey, nil)
+		var sent atomic.Pointer[time.Time]
+		trace := &httptrace.ClientTrace{WroteRequest: func(info httptrace.WroteRequestInfo) {
+			if info.Err == nil {
+				now := time.Now()
+				sent.Store(&now)
+			}
+		}}
+		resp, err := s.doOpenAIUpstream(req.WithContext(httptrace.WithClientTrace(req.Context(), trace)), proxyURL, account)
+		if completed := sent.Load(); err == nil && resp != nil && completed != nil {
+			SetOpsLatencyMs(c, OpsRaccoonPostUploadHeadersMsKey, time.Since(*completed).Milliseconds())
+		}
+		return resp, err
+	}
 	headersStart := time.Now()
-	resp, err := s.doOpenAIUpstream(upstreamReq, proxyURL, account)
+	resp, err := dispatch(upstreamReq)
 	if err == nil && account.IsRaccoon() && resp.StatusCode == http.StatusUnauthorized {
 		// Refresh a legacy credential once; IAM requires a new browser login.
 		if token, refreshErr := s.getRaccoonAccessToken(ctx, account, bearerToken); refreshErr == nil && token != bearerToken {
@@ -343,7 +365,7 @@ func (s *OpenAIGatewayService) sendCCUpstreamRequest(
 			retry := upstreamReq.Clone(upstreamReq.Context())
 			retry.Body = io.NopCloser(bytes.NewReader(body))
 			retry.Header.Set("Authorization", "Bearer "+token)
-			resp, err = s.doOpenAIUpstream(retry, proxyURL, account)
+			resp, err = dispatch(retry)
 		}
 	}
 	if account.IsRaccoon() && err == nil && resp != nil {

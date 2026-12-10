@@ -30,11 +30,12 @@ const (
 	OpsUpstreamEndpointKey = "ops_upstream_endpoint"
 
 	// Optional stage latencies (milliseconds) for troubleshooting and alerting.
-	OpsAuthLatencyMsKey      = "ops_auth_latency_ms"
-	OpsRoutingLatencyMsKey   = "ops_routing_latency_ms"
-	OpsUpstreamLatencyMsKey  = "ops_upstream_latency_ms"
-	OpsResponseLatencyMsKey  = "ops_response_latency_ms"
-	OpsTimeToFirstTokenMsKey = "ops_time_to_first_token_ms"
+	OpsAuthLatencyMsKey              = "ops_auth_latency_ms"
+	OpsRoutingLatencyMsKey           = "ops_routing_latency_ms"
+	OpsUpstreamLatencyMsKey          = "ops_upstream_latency_ms"
+	OpsRaccoonPostUploadHeadersMsKey = "ops_raccoon_post_upload_headers_ms"
+	OpsResponseLatencyMsKey          = "ops_response_latency_ms"
+	OpsTimeToFirstTokenMsKey         = "ops_time_to_first_token_ms"
 	// OpenAI WS 关键观测字段
 	OpsOpenAIWSQueueWaitMsKey = "ops_openai_ws_queue_wait_ms"
 	OpsOpenAIWSConnPickMsKey  = "ops_openai_ws_conn_pick_ms"

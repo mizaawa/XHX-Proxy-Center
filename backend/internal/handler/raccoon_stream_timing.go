@@ -35,12 +35,21 @@ func logRaccoonStreamTiming(c *gin.Context, log *zap.Logger, accountID int64, la
 	}
 	if ms, ok := getContextInt64(c, service.OpsUpstreamLatencyMsKey); ok {
 		fields = append(fields, zap.Int64("upstream_headers_ms", ms))
+		if afterUpload, seen := getContextInt64(c, service.OpsRaccoonPostUploadHeadersMsKey); seen {
+			fields = append(fields, zap.Int64("upstream_post_upload_headers_ms", afterUpload))
+		}
 	}
 	if first != nil {
 		fields = append(fields, zap.Int("forward_first_token_ms", *first))
 	}
 	if result != nil {
-		fields = append(fields, zap.Int("input_tokens", result.Usage.InputTokens), zap.Int("output_tokens", result.Usage.OutputTokens))
+		fields = append(fields, zap.Int("input_tokens", result.Usage.InputTokens), zap.Int("output_tokens", result.Usage.OutputTokens), zap.Int("cache_read_tokens", result.Usage.CacheReadInputTokens))
+		if ms := result.RawChatFirstDataMs; ms != nil {
+			fields = append(fields, zap.Int("forward_first_data_ms", *ms))
+		}
+		if ms := result.RawChatFirstOutputFlushMs; ms != nil {
+			fields = append(fields, zap.Int("forward_first_output_flush_ms", *ms))
+		}
 	}
 	log.Info("raccoon.stream_timing", fields...)
 }

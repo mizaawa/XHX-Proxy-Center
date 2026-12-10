@@ -334,6 +334,10 @@ func (s *OpenAIGatewayService) streamRawChatCompletions(
 	var raccoonValidation raccoonStreamValidator
 	var raccoonValidationErr error
 	raccoonDone := false
+	isRaccoon := account.IsRaccoon()
+	flushFirstEvent := isRaccoon || account.IsOpenAIApiKey()
+	firstOutputPending := false
+	var firstDataMs, firstOutputFlushMs *int
 
 	writeLine := func(line string) {
 		if clientDisconnected {
@@ -372,7 +376,11 @@ func (s *OpenAIGatewayService) streamRawChatCompletions(
 		refusalDetector.ObserveSSELine(line)
 		if payload, ok := extractOpenAISSEDataLine(line); ok {
 			trimmedPayload := strings.TrimSpace(payload)
-			if account.IsRaccoon() {
+			if isRaccoon {
+				if firstDataMs == nil && trimmedPayload != "" && trimmedPayload != "[DONE]" {
+					elapsed := int(time.Since(startTime).Milliseconds())
+					firstDataMs = &elapsed
+				}
 				if raccoonValidationErr = raccoonValidation.observe(trimmedPayload); raccoonValidationErr != nil {
 					break
 				}
@@ -387,7 +395,14 @@ func (s *OpenAIGatewayService) streamRawChatCompletions(
 				if u := extractCCStreamUsage(payload); u != nil {
 					usage = *u
 				}
-				if firstTokenMs == nil && !usageOnlyChunk && (!account.IsRaccoon() || raccoonValidation.sawOutput) {
+				if flushFirstEvent && !firstOutputPending && !usageOnlyChunk {
+					if isRaccoon {
+						firstOutputPending = raccoonValidation.sawOutput
+					} else {
+						firstOutputPending = chatPayloadHasOutput(trimmedPayload)
+					}
+				}
+				if firstTokenMs == nil && !usageOnlyChunk && (!isRaccoon || raccoonValidation.sawOutput) {
 					elapsed := int(time.Since(startTime).Milliseconds())
 					firstTokenMs = &elapsed
 				}
@@ -400,6 +415,17 @@ func (s *OpenAIGatewayService) streamRawChatCompletions(
 		writeLine(line)
 		// 不逐行 flush：scanner 下次向上游读取前统一 flush（见 flushBeforeUpstreamRead）。
 		flushPending = true
+		// A downstream SSE parser dispatches at the blank line. Flush that first
+		// complete output event even when later chunks are already in the scanner.
+		// The rest still batch before the next upstream read.
+		if flushFirstEvent && firstOutputPending && line == "" && clientOutputStarted && !clientDisconnected {
+			flushToClient()
+			flushFirstEvent = false
+			if isRaccoon {
+				elapsed := int(time.Since(startTime).Milliseconds())
+				firstOutputFlushMs = &elapsed
+			}
+		}
 		if raccoonDone {
 			// [DONE] ends the protocol, not the TCP connection. Complete the SSE
 			// event now so a lingering body cannot hold an account slot.
@@ -425,6 +451,8 @@ func (s *OpenAIGatewayService) streamRawChatCompletions(
 			Stream:                        true,
 			Duration:                      time.Since(startTime),
 			FirstTokenMs:                  firstTokenMs,
+			RawChatFirstDataMs:            firstDataMs,
+			RawChatFirstOutputFlushMs:     firstOutputFlushMs,
 		}
 	}
 

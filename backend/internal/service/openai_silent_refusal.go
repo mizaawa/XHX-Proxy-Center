@@ -95,7 +95,7 @@ func (d *openAIChatSilentRefusalDetector) ObserveChatChunk(chunk apicompat.ChatC
 			d.observeFinishReason(*choice.FinishReason)
 		}
 		delta := choice.Delta
-		if delta.Content != nil && *delta.Content != "" {
+		if (delta.Content != nil && *delta.Content != "") || (delta.Refusal != nil && *delta.Refusal != "") {
 			d.sawContent = true
 		}
 		if delta.ReasoningContent != nil {
@@ -167,6 +167,10 @@ func (d *openAIChatSilentRefusalDetector) observeChatChoicesPayload(payload []by
 			continue
 		}
 		if content := delta.Get("content"); content.Exists() && content.String() != "" {
+			d.sawContent = true
+		}
+		// An explicit refusal is real client-visible output, not a silent stop.
+		if refusal := delta.Get("refusal"); refusal.Type == gjson.String && refusal.String() != "" {
 			d.sawContent = true
 		}
 		if delta.Get("tool_calls").Exists() {

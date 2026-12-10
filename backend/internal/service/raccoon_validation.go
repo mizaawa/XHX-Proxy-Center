@@ -15,7 +15,7 @@ var errRaccoonEmptyCompletion = errors.New("empty Raccoon completion: no output 
 
 // Role, empty reasoning placeholders, heartbeats and accounting frames are not
 // model output. Accept genuine reasoning, refusals and tool-only completions.
-func raccoonHasOutput(message gjson.Result) bool {
+func chatMessageHasOutput(message gjson.Result) bool {
 	for _, field := range []string{"reasoning_content", "reasoning", "refusal"} {
 		if value := message.Get(field); value.Type == gjson.String && value.String() != "" {
 			return true
@@ -31,6 +31,15 @@ func raccoonHasOutput(message gjson.Result) bool {
 		}
 	}
 	return len(message.Get("tool_calls").Array()) != 0 || message.Get("function_call.name").String() != "" || message.Get("function_call.arguments").String() != ""
+}
+
+func chatPayloadHasOutput(payload string) bool {
+	for _, choice := range gjson.Get(payload, "choices").Array() {
+		if chatMessageHasOutput(choice.Get("delta")) {
+			return true
+		}
+	}
+	return false
 }
 
 func raccoonHasUsage(u *apicompat.ChatUsage) bool {
@@ -73,12 +82,7 @@ func (v *raccoonStreamValidator) observe(payload string) error {
 	}
 	v.sawUsage = v.sawUsage || raccoonHasUsage(chunk.Usage)
 	if !v.sawOutput {
-		for _, choice := range gjson.Get(payload, "choices").Array() {
-			if raccoonHasOutput(choice.Get("delta")) {
-				v.sawOutput = true
-				break
-			}
-		}
+		v.sawOutput = chatPayloadHasOutput(payload)
 	}
 	for _, choice := range chunk.Choices {
 		if _, ok := v.finished[choice.Index]; !ok {
@@ -150,7 +154,7 @@ func validateRaccoonJSONResponse(raw []byte) error {
 		meaningful := false
 		for _, choice := range gjson.GetBytes(raw, "choices").Array() {
 			reason := choice.Get("finish_reason").String()
-			meaningful = meaningful || raccoonHasOutput(choice.Get("message")) || reason == "content_filter" || reason == "length"
+			meaningful = meaningful || chatMessageHasOutput(choice.Get("message")) || reason == "content_filter" || reason == "length"
 		}
 		if !meaningful {
 			return errRaccoonEmptyCompletion
