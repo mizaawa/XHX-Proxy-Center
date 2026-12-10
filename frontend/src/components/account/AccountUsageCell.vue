@@ -514,6 +514,12 @@
       </div>
     </template>
 
+    <RaccoonUsagePanel
+      v-else-if="account.platform === 'raccoon' && account.type === 'oauth'"
+      :usage="usageInfo" :loading="loading || activeQueryLoading" :error="error"
+      @refresh="loadActiveUsage"
+    />
+
     <!-- Multi-protocol API-key providers (CN vendors, OpenCode, Command Code):
          coding-plan / subscription quota windows or balance -->
     <template v-else-if="isMultiProtocolApiKeyPlatform(account.platform)">
@@ -803,6 +809,7 @@ import {
   isMultiProtocolApiKeyPlatform
 } from './credentialsBuilder'
 import OpenCodeGoUsageCell from './OpenCodeGoUsageCell.vue'
+import RaccoonUsagePanel from './RaccoonUsagePanel.vue'
 
 // Module-level cache shared across all AccountUsageCell instances
 const _usageCache = new Map<number, { data: AccountUsageInfo; ts: number; refreshKey: string }>()
@@ -901,7 +908,7 @@ const shouldFetchUsage = computed(() => {
   if (props.account.platform === 'grok') {
     return props.account.type === 'oauth'
   }
-  if (props.account.platform === 'openai') {
+  if (props.account.platform === 'openai' || props.account.platform === 'raccoon') {
     return props.account.type === 'oauth'
   }
   // ollama_cloud 与 CN 平台同构：/usage API 对 apikey 账号一律拒绝（后端只

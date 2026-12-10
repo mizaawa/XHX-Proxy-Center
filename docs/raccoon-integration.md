@@ -98,3 +98,35 @@ go test -tags unit -count=1 ./internal/service -run 'TestRaccoon|TestFrontendBui
 合计 24 个真实推理请求全部通过内容与终止事件断言，用量记录全部归属同一账号；凭证准备校验及账号创建返回成功。本轮没有出现 403/429，不能据此保证后续不受账号、额度或上游策略限制。
 
 这里的图片能力指消息中的图片输入和识别，不包含图片生成；工具能力指客户端函数工具，不等于服务端执行任意工具。既有的 PDF、Responses 持久状态引用、托管文件等边界仍然适用。单账号单模型验收不能外推为全部模型、所有协议扩展或永久可用性。
+
+## Native points usage (v0.2.33)
+
+The account usage window uses the existing admin `GET /api/v1/admin/accounts/:id/usage`
+(and batch usage) endpoint. Raccoon OAuth accounts use two fixed-origin read-only GET endpoints:
+`https://xiaohuanxiong.com/api/web/points/v1/balance` and
+`https://xiaohuanxiong.com/api/web/points/v2/bills?paging.limit=100&type=all`. The selected account's
+credential lifecycle, organization identity, proxy and redirect restrictions are reused.
+
+`raccoon_points` contains native remaining points: available, daily, monthly, reward,
+top-up, enterprise top-up and total chargeable points, plus freeze/reservation flags.
+Absent buckets are omitted; zero is a genuine zero balance. These are not USD or tokens.
+The UI computes used / (used + current available points) * 100. Used points are the sum
+of negative bill-group points in the complete upstream bill window (currently the last
+three months), not lifetime usage or a fixed subscription quota. Positive grants are
+not usage; bill_count is not multiplied; duplicate group IDs are counted once. Returned
+cursor start/end timestamps are displayed without exposing owner IDs. Cursor paging is
+bounded to 50 pages and 30 seconds; incomplete/error histories keep the valid balance
+but do not invent a percentage. Buckets are not summed because chargeability may differ. Owner IDs and raw upstream errors are never forwarded.
+
+Successful reads are cached for three minutes and coalesced per account/identity;
+manual refresh bypasses successful cache entries. Failures have a one-minute backoff,
+including forced refresh. A 200109 restriction uses the existing conditional quarantine
+without retries or alternate accounts. No daily claim, grant, user-info mutation or chat
+request is issued by the usage reader.
+
+Optional real-service verification (never enabled by CI): set
+`RACCOON_USAGE_CREDENTIAL_FILE` to a local native credential JSON file, optionally set
+`RACCOON_USAGE_RESULT_FILE` to an external destination for the sanitized usage response,
+and run `go test -tags=unit ./internal/service -run '^TestRaccoonUsageLiveReadOnly$' -count=1 -v`
+from `backend`. This fetches that credential’s balance and paginated bills and verifies cache reuse.
+Do not commit credential files or HAR/CSV exports.

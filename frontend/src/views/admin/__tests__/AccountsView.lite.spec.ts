@@ -492,4 +492,18 @@ describe('admin AccountsView lite account list', () => {
     consoleError.mockRestore()
     wrapper.unmount()
   })
+  it('loads and renders native Raccoon points through the account-list batch route', async () => {
+    vi.useFakeTimers()
+    vi.spyOn(window, 'matchMedia').mockImplementation(() => ({ matches: true, addEventListener: vi.fn(), removeEventListener: vi.fn() }) as unknown as MediaQueryList)
+    listAccounts.mockResolvedValue({ items: [{ ...listRow, platform: 'raccoon' }], total: 1, page: 1, page_size: 20, pages: 1 })
+    getBatchUsage.mockResolvedValue({ usage: { '42': { source: 'active', five_hour: null, updated_at: null, raccoon_points: { available_points: 6540, daily_points: 540, reward_points: 6000 } } }, errors: {} })
+    const wrapper = mountView(true, true)
+    await flushPromises()
+    await vi.advanceTimersByTimeAsync(1)
+    await flushPromises()
+    expect(getBatchUsage).toHaveBeenCalledWith([42], false)
+    expect(wrapper.get('[data-testid="available-points"]').text()).toBe('6,540')
+    wrapper.unmount()
+  })
+
 })

@@ -1521,7 +1521,25 @@ export interface GrokBillingSummary {
   failed_windows?: string[]
 }
 
+export interface RaccoonPointsBalance {
+  used_points?: number
+  usage_complete: boolean
+  usage_window_start?: string
+  usage_window_end?: string
+  available_points: number
+  daily_points?: number
+  monthly_points?: number
+  reward_points?: number
+  topup_points?: number
+  enterprise_topup_points?: number
+  total_chargeable_points?: number
+  enterprise_reserved: boolean
+  topup_frozen: boolean
+}
+
 export interface AccountUsageInfo {
+  raccoon_points?: RaccoonPointsBalance
+
   source?: 'passive' | 'active'
   updated_at: string | null
   five_hour: UsageProgress | null

@@ -2513,3 +2513,23 @@ describe('AccountUsageCell', () => {
     expect(wrapper.text()).not.toContain('7d F')
   })
 })
+
+it('loads native Raccoon points instead of a blank usage window', async () => {
+  getUsage.mockResolvedValue({
+    source: 'active', updated_at: '2026-12-10T10:00:00Z', five_hour: null,
+    raccoon_points: { available_points: 6540, used_points: 60, usage_complete: true, daily_points: 540, monthly_points: 0,
+      reward_points: 6000, topup_points: 0, enterprise_topup_points: 0,
+      total_chargeable_points: 6540, enterprise_reserved: false, topup_frozen: false }
+  })
+  const wrapper = mount(AccountUsageCell, {
+    props: { account: makeAccount({ id: 91021, platform: 'raccoon' }) },
+    global: { stubs: { teleport: true } }
+  })
+  await flushPromises()
+  expect(getUsage).toHaveBeenCalledWith(91021)
+  expect(wrapper.text()).toContain('6,540')
+  expect(wrapper.text()).toContain('540')
+  expect(wrapper.text()).not.toContain('NaN')
+  expect(wrapper.get('[data-testid="used-percent"]').text()).toBe('0.9%')
+  wrapper.unmount()
+})
