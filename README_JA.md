@@ -30,7 +30,7 @@ corepack prepare pnpm@9 --activate
 pnpm --dir frontend install --frozen-lockfile
 ```
 
-現在の構成は Go 1.27.4、Node.js 24、pnpm 9、PostgreSQL 18、Redis 8 です。バックエンドは `backend/` で `go run ./cmd/server`、フロントエンドはルートで `pnpm --dir frontend dev` を実行します。既定ポートは 8080 と 3000 です。初回セットアップでデータベース・Redis・管理者を設定してください。
+現在の構成は Go 1.27.5、Node.js 24、pnpm 9、PostgreSQL 18、Redis 8 です。バックエンドは `backend/` で `go run ./cmd/server`、フロントエンドはルートで `pnpm --dir frontend dev` を実行します。既定ポートは 8080 と 3000 です。初回セットアップでデータベース・Redis・管理者を設定してください。
 
 独自イメージを公開前に試す場合：
 

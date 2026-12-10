@@ -56,7 +56,7 @@ cd XHX-Proxy-Center
 
 Gemini Code Assist / Google One 与 Antigravity 不再附带 Google OAuth 客户端凭据。使用哪个登录方式，就在部署环境配置对应的 `GEMINI_CLI_OAUTH_CLIENT_ID` / `GEMINI_CLI_OAUTH_CLIENT_SECRET` 或 `ANTIGRAVITY_OAUTH_CLIENT_ID` / `ANTIGRAVITY_OAUTH_CLIENT_SECRET`。自有 Gemini CLI 客户端还应设置已注册的 `GEMINI_CLI_OAUTH_REDIRECT_URI`。不使用这些登录方式可留空，API Key 接入不受影响。真实值不要提交到 Git。
 
-版本以仓库配置为准：当前 `backend/go.mod` 要求 Go 1.27.4，Docker/CI 使用 Node.js 24、pnpm 9，部署模板使用 PostgreSQL 18 和 Redis 8。先准备可访问的数据库和 Redis。
+版本以仓库配置为准：当前 `backend/go.mod` 要求 Go 1.27.5，Docker/CI 使用 Node.js 24、pnpm 9，部署模板使用 PostgreSQL 18 和 Redis 8。先准备可访问的数据库和 Redis。
 
 ```bash
 corepack enable

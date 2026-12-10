@@ -45,7 +45,7 @@ cd XHX-Proxy-Center
 
 No Google OAuth credentials are bundled. To enable Gemini Code Assist / Google One, set `GEMINI_CLI_OAUTH_CLIENT_ID` and `GEMINI_CLI_OAUTH_CLIENT_SECRET` with the registered `GEMINI_CLI_OAUTH_REDIRECT_URI`. Antigravity uses `ANTIGRAVITY_OAUTH_CLIENT_ID` and `ANTIGRAVITY_OAUTH_CLIENT_SECRET`. These are optional for API-key deployments; keep real values outside Git.
 
-Use the versions in the repository: currently Go 1.27.4 in `backend/go.mod`, Node.js 24 and pnpm 9 in Docker/CI, PostgreSQL 18 and Redis 8 in the deployment template.
+Use the versions in the repository: currently Go 1.27.5 in `backend/go.mod`, Node.js 24 and pnpm 9 in Docker/CI, PostgreSQL 18 and Redis 8 in the deployment template.
 
 ```bash
 corepack enable
