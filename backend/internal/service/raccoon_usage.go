@@ -21,10 +21,10 @@ type raccoonUsageCacheEntry struct {
 
 func (s *AccountUsageService) getRaccoonUsage(ctx context.Context, a *Account, force bool) (*UsageInfo, error) {
 	if a.Type != AccountTypeOAuth || a.ID <= 0 {
-		return nil, fmt.Errorf("Raccoon usage requires a saved OAuth account")
+		return nil, fmt.Errorf("raccoon usage requires a saved OAuth account")
 	}
 	if s.raccoonGateway == nil {
-		return nil, fmt.Errorf("Raccoon usage service unavailable")
+		return nil, fmt.Errorf("raccoon usage service unavailable")
 	}
 	// Credential / organization / proxy changes must never reuse a previous balance.
 	raw, err := json.Marshal([]any{a.Credentials, a.ProxyID, a.Proxy, a.Status, a.Schedulable})
