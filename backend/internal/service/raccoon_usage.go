@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -180,10 +181,8 @@ func (s *AccountUsageService) readRaccoonPoints(ctx context.Context, a *Account,
 		return nil, fail("invalid_response", "Invalid Raccoon points response")
 	}
 	if raccoonoauth.IsClientRestriction(resp.StatusCode, body) {
-		attempted := snapshotOAuthRefreshAccount(a)
-		attempted.Credentials["access_token"] = token
-		if _, err := s.raccoonGateway.quarantineRaccoonRestriction(ctx, attempted); err != nil {
-			return nil, fail("account_restricted", "Raccoon account restricted (200109); failed to persist paused state")
+		if _, err := s.raccoonGateway.cooldownRaccoonRestriction(ctx, a, resp.Header); err != nil {
+			return nil, fail("account_restricted", "Raccoon account restricted (200109); failed to persist cooldown")
 		}
 		return nil, fail("account_restricted", RaccoonRestrictionMessage)
 	}
@@ -202,6 +201,9 @@ func (s *AccountUsageService) readRaccoonPoints(ctx context.Context, a *Account,
 }
 
 func raccoonUsageUnavailableCode(a *Account) string {
+	if raccoonRestrictionPending(a) && a.IsRateLimited() {
+		return "account_restricted"
+	}
 	if a.IsActive() && a.Schedulable {
 		return ""
 	}
@@ -225,12 +227,15 @@ func (s *AccountUsageService) fetchRaccoonUsage(ctx context.Context, a *Account)
 	// Leave time within the admin client's 30s timeout for the local fallback and token stats.
 	ctx, cancel := context.WithTimeout(ctx, 20*time.Second)
 	defer cancel()
-	token, err := s.raccoonGateway.getRaccoonAccessToken(ctx, a, "")
+	attempt, token, err := s.raccoonGateway.raccoonDispatchCredential(ctx, a, "")
+	if errors.Is(err, raccoonoauth.ErrAccountRestricted) {
+		return raccoonUsageFailure("account_restricted", RaccoonRestrictionMessage), scope
+	}
 	if err != nil {
 		return raccoonUsageFailure("unauthenticated", "Raccoon credentials unavailable; check the account login state"), scope
 	}
 	// A successful OAuth refresh may have selected a new bearer while probing.
-	return s.fetchRaccoonPoints(ctx, a, token), raccoonPointsScope(a, token)
+	return s.fetchRaccoonPoints(ctx, attempt, token), raccoonPointsScope(attempt, token)
 }
 
 func (s *AccountUsageService) fetchRaccoonPoints(ctx context.Context, a *Account, token string) *UsageInfo {

@@ -4,10 +4,12 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strconv"
 	"strings"
 
 	"github.com/Wei-Shaw/sub2api/internal/pkg/apicompat"
 	"github.com/tidwall/gjson"
+	"github.com/tidwall/sjson"
 )
 
 var errRaccoonToolArguments = errors.New("invalid or incomplete Raccoon tool arguments")
@@ -84,6 +86,44 @@ func chatPayloadHasOutput(payload string) bool {
 		}
 	}
 	return false
+}
+
+// normalizeRaccoonThinking bridges the native Chat stream to the reasoning
+// field understood by all three client protocols. Only an explicit upstream
+// start can supply a one-space reasoning delta; role, headers, usage, and an
+// empty reasoning placeholder are not evidence that generation has begun.
+func normalizeRaccoonThinking(payload string, beforeFirstOutput bool) string {
+	if !strings.Contains(payload, `"thinking"`) && !strings.Contains(payload, `"reasoning"`) &&
+		!strings.Contains(payload, `"reasoning_summary"`) && !strings.Contains(payload, `"thinking_start"`) && !strings.Contains(payload, `"reasoning_start"`) {
+		return payload
+	}
+	for i, choice := range gjson.Get(payload, "choices").Array() {
+		delta := choice.Get("delta")
+		canonical := delta.Get("reasoning_content")
+		if !delta.IsObject() || (canonical.Type != gjson.Null && (canonical.Type != gjson.String || canonical.Str != "")) {
+			continue
+		}
+		var text string
+		for _, key := range []string{"reasoning", "thinking", "reasoning_summary"} {
+			if v := delta.Get(key); v.Type == gjson.String && v.Str != "" {
+				text = v.Str
+				break
+			}
+		}
+		if text == "" && beforeFirstOutput && choice.Get("finish_reason").String() == "" && !chatMessageHasOutput(delta) {
+			kind := delta.Get("type").Str
+			if kind == "thinking_start" || kind == "reasoning_start" || delta.Get("thinking").Type == gjson.True {
+				text = " " // never inject into answer text or tool arguments
+				beforeFirstOutput = false
+			}
+		}
+		if text != "" && gjson.Valid(payload) {
+			if fixed, err := sjson.Set(payload, "choices."+strconv.Itoa(i)+".delta.reasoning_content", text); err == nil {
+				payload = fixed
+			}
+		}
+	}
+	return payload
 }
 
 func raccoonHasUsage(u *apicompat.ChatUsage) bool {

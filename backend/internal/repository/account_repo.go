@@ -1355,8 +1355,9 @@ func (r *accountRepository) ListOAuthRefreshCandidatePage(ctx context.Context, o
 	}
 	if options.RequireRefreshToken {
 		query += `
-			AND credentials ? 'refresh_token'
-			AND btrim(credentials->>'refresh_token') <> ''`
+			AND ((credentials ? 'refresh_token' AND btrim(credentials->>'refresh_token') <> '')
+				OR (platform = 'raccoon' AND schedulable AND credentials ? 'raccoon_200109_pending'
+					AND (rate_limit_reset_at IS NULL OR rate_limit_reset_at <= NOW())))`
 	}
 	if options.ExcludeRetryCooldown {
 		query += `
@@ -1688,11 +1689,18 @@ func (r *accountRepository) updateOAuthCredentialsIfUnchanged(
 	if err != nil {
 		return false, err
 	}
+	recoverySet := ""
+	if platform == service.PlatformRaccoon && expectedCredentials["raccoon_200109_pending"] != nil && credentials["raccoon_200109_pending"] == nil {
+		// Clear only the elapsed window after verification of this generation.
+		// A later cooldown imposed by another source must survive the refresh.
+		recoverySet = `rate_limited_at = CASE WHEN a.rate_limit_reset_at <= NOW() THEN NULL ELSE a.rate_limited_at END,
+            rate_limit_reset_at = CASE WHEN a.rate_limit_reset_at <= NOW() THEN NULL ELSE a.rate_limit_reset_at END,`
+	}
 	result, err := r.sql.ExecContext(ctx, `
-		WITH updated AS (
-		UPDATE accounts AS a
-		SET credentials = $1::jsonb,
-			updated_at = NOW()
+        WITH updated AS (
+        UPDATE accounts AS a
+        SET credentials = $1::jsonb, `+recoverySet+`
+            updated_at = NOW()
 		WHERE a.id = $2
 			AND a.deleted_at IS NULL
 			AND a.platform = $3
@@ -4258,14 +4266,14 @@ func (r *accountRepository) ListShadowsByParent(ctx context.Context, parentID in
 	return out, nil
 }
 
-// SetRaccoonOAuthRestrictionIfUnchanged quarantines a provider-restricted native
+// SetRaccoonOAuthRestrictionIfUnchanged records a timed cooldown on a native
 // account atomically with scheduler invalidation, preserving any newer login.
 func (r *accountRepository) SetRaccoonOAuthRestrictionIfUnchanged(
 	ctx context.Context,
 	id int64,
 	expectedCredentials map[string]any,
 	expectedProxyID *int64,
-	errorMsg string,
+	resetAt time.Time,
 ) (bool, error) {
 	if r == nil || r.sql == nil {
 		return false, errors.New("account repository SQL executor is not configured")
@@ -4277,24 +4285,23 @@ func (r *accountRepository) SetRaccoonOAuthRestrictionIfUnchanged(
 	result, err := r.sql.ExecContext(ctx, `
 		WITH updated AS (
 		UPDATE accounts AS a
-		SET status = $1,
-			error_message = $2,
-			schedulable = FALSE,
+		SET rate_limit_reset_at = GREATEST(a.rate_limit_reset_at, $1::timestamptz),
+            rate_limited_at = NOW(),
+            credentials = jsonb_set(a.credentials, '{raccoon_200109_pending}', to_jsonb(clock_timestamp()::text)),
 			updated_at = NOW()
-		WHERE a.id = $3
+		WHERE a.id = $2
 			AND a.deleted_at IS NULL
-			AND a.platform = $4
-			AND a.type = $5
-			AND a.status = $6
-			AND a.credentials = $7::jsonb
-			AND a.proxy_id IS NOT DISTINCT FROM $8
+			AND a.platform = $3
+			AND a.type = $4
+			AND a.status = $5 AND a.schedulable
+			AND (a.credentials - 'raccoon_200109_pending') = ($6::jsonb - 'raccoon_200109_pending')
+			AND a.proxy_id IS NOT DISTINCT FROM $7
 		RETURNING a.id
 		)
 		INSERT INTO scheduler_outbox (event_type, account_id, group_id, payload)
-		SELECT $9, updated.id, NULL, NULL FROM updated
+		SELECT $8, updated.id, NULL, NULL FROM updated
 	`,
-		service.StatusError,
-		errorMsg,
+		resetAt,
 		id,
 		service.PlatformRaccoon,
 		service.AccountTypeOAuth,

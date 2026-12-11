@@ -139,12 +139,17 @@ func (s *OpenAIGatewayService) forwardAsRawChatCompletionsWithStartTime(
 
 	// Grok Composer does not accept image_url parts directly, but Grok Build
 	// can describe the images first. Bridge only this exact failure mode.
-	token, tokenKind, err := s.getRequestCredential(ctx, c, account)
-	if err != nil {
-		return nil, err
-	}
-	if strings.TrimSpace(token) == "" {
-		return nil, fmt.Errorf("account %d missing %s credential", account.ID, tokenKind)
+	var token string
+	var err error
+	if !account.IsRaccoon() { // Native OAuth is resolved with its CAS snapshot at dispatch.
+		var tokenKind string
+		token, tokenKind, err = s.getRequestCredential(ctx, c, account)
+		if err != nil {
+			return nil, err
+		}
+		if strings.TrimSpace(token) == "" {
+			return nil, fmt.Errorf("account %d missing %s credential", account.ID, tokenKind)
+		}
 	}
 
 	var bridgeUsage OpenAIUsage
@@ -220,7 +225,7 @@ func (s *OpenAIGatewayService) forwardAsRawChatCompletionsWithStartTime(
 		stop := startOpenAISSEKeepalive(c, time.Duration(s.cfg.Gateway.StreamKeepaliveInterval)*time.Second)
 		defer stop()
 	}
-	resp, err := s.sendCCUpstreamRequest(ctx, c, account, targetURL, upstreamBody, clientStream, token, customUA, grokCacheIdentity)
+	resp, attempt, err := s.sendCCUpstreamRequest(ctx, c, account, targetURL, upstreamBody, clientStream, token, customUA, grokCacheIdentity)
 	if err != nil {
 		return nil, err
 	}
@@ -261,7 +266,7 @@ func (s *OpenAIGatewayService) forwardAsRawChatCompletionsWithStartTime(
 			}
 			return s.handleChatCompletionsErrorResponse(resp, c, account, billingModel)
 		}
-		if foErr := s.failoverOpenAIUpstreamHTTPError(ctx, c, account, resp, respBody, upstreamMsg, upstreamModel); foErr != nil {
+		if foErr := s.failoverOpenAIUpstreamHTTPError(ctx, c, attempt, resp, respBody, upstreamMsg, upstreamModel); foErr != nil {
 			return nil, foErr
 		}
 		return s.handleChatCompletionsErrorResponse(resp, c, account, billingModel)
@@ -448,6 +453,10 @@ func (s *OpenAIGatewayService) streamRawChatCompletions(
 		if payload, ok := extractOpenAISSEDataLine(line); ok {
 			trimmedPayload := strings.TrimSpace(payload)
 			if isRaccoon {
+				if normalized := normalizeRaccoonThinking(payload, firstTokenMs == nil); normalized != payload {
+					line = line[:len(line)-len(payload)] + normalized
+					payload, trimmedPayload = normalized, strings.TrimSpace(normalized)
+				}
 				if firstDataMs == nil && trimmedPayload != "" && trimmedPayload != "[DONE]" {
 					elapsed := int(time.Since(startTime).Milliseconds())
 					firstDataMs = &elapsed

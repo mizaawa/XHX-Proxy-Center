@@ -51,6 +51,19 @@ function makeAccount(overrides: Partial<Account>): Account {
 }
 
 describe('AccountStatusIndicator', () => {
+  it('shows verified recovery rather than automatic scheduling on a Raccoon 429', async () => {
+    const account = makeAccount({
+      platform: 'raccoon', credentials: { raccoon_200109_pending: 'generation-1' },
+      rate_limit_reset_at: '2099-01-01T00:00:00Z'
+    })
+    const wrapper = mount(AccountStatusIndicator, { props: { account }, global: { stubs: { Icon: true } } })
+    expect(wrapper.text()).toContain('admin.accounts.status.raccoonVerificationIn')
+    await wrapper.setProps({ account: { ...account, rate_limit_reset_at: '2000-01-01T00:00:00Z' } })
+    expect(wrapper.text()).toContain('admin.accounts.status.raccoonVerifying')
+    await wrapper.setProps({ account: { ...account, rate_limit_reset_at: null, credentials: {} } })
+    expect(wrapper.text()).not.toContain('admin.accounts.status.raccoonVerifying')
+  })
+
   it('Claude 5 系列模型限流时显示 Opus 和 Sonnet 的短别名', () => {
     const wrapper = mount(AccountStatusIndicator, {
       props: {

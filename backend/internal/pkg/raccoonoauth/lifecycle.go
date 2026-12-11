@@ -17,7 +17,7 @@ import (
 var (
 	ErrLoginRequired     = errors.New("raccoon session requires sign-in")
 	ErrSessionChanged    = errors.New("raccoon account changed during refresh")
-	ErrAccountRestricted = errors.New("raccoon account restricted by upstream (200109); automatic retries are disabled")
+	ErrAccountRestricted = errors.New("raccoon account restricted by upstream (200109); credential validation required")
 )
 
 // StatusError carries only safe protocol metadata, never upstream bodies or tokens.
@@ -108,7 +108,7 @@ func accountRequest(ctx context.Context, client *http.Client, method, path, acce
 		return nil, ErrLoginRequired
 	}
 	if IsClientRestriction(resp.StatusCode, raw) {
-		return nil, ErrAccountRestricted
+		return nil, errors.Join(ErrAccountRestricted, &StatusError{Status: resp.StatusCode, RetryAfter: retryDelay(resp.Header.Get("Retry-After"), time.Now())})
 	}
 	if resp.StatusCode != http.StatusOK {
 		return nil, &StatusError{resp.StatusCode, retryDelay(resp.Header.Get("Retry-After"), time.Now())}

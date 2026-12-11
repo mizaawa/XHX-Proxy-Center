@@ -1762,3 +1762,41 @@ func idsOfAccounts(accounts []service.Account) []int64 {
 	}
 	return out
 }
+
+func (s *AccountRepoSuite) TestRaccoonRestrictionGenerationAndRecovery() {
+	seed := mustCreateAccount(s.T(), s.client, &service.Account{Name: "raccoon-cooldown", Platform: service.PlatformRaccoon, Type: service.AccountTypeOAuth, Status: service.StatusActive, Schedulable: true, Credentials: map[string]any{"access_token": "synthetic"}})
+	original, err := s.repo.GetByID(s.ctx, seed.ID)
+	s.Require().NoError(err)
+	past := time.Now().Add(-time.Minute)
+	set := func(at time.Time) {
+		applied, err := s.repo.SetRaccoonOAuthRestrictionIfUnchanged(s.ctx, seed.ID, original.Credentials, original.ProxyID, at)
+		s.Require().NoError(err)
+		s.Require().True(applied)
+	}
+	set(past)
+	first, err := s.repo.GetByID(s.ctx, seed.ID)
+	s.Require().NoError(err)
+	s.Require().False(first.IsSchedulable())
+	s.Require().Equal(service.StatusActive, first.Status)
+	set(past)
+	second, err := s.repo.GetByID(s.ctx, seed.ID)
+	s.Require().NoError(err)
+	s.Require().NotEqual(first.GetCredential("raccoon_200109_pending"), second.GetCredential("raccoon_200109_pending"))
+	applied, err := s.repo.UpdateRaccoonOAuthCredentialsIfUnchanged(s.ctx, seed.ID, first.Credentials, nil, original.Credentials)
+	s.Require().NoError(err)
+	s.Require().False(applied, "stale verification must not release a renewed restriction")
+	applied, err = s.repo.UpdateRaccoonOAuthCredentialsIfUnchanged(s.ctx, seed.ID, second.Credentials, nil, original.Credentials)
+	s.Require().NoError(err)
+	s.Require().True(applied)
+	restored, err := s.repo.GetByID(s.ctx, seed.ID)
+	s.Require().NoError(err)
+	s.Require().True(restored.IsSchedulable())
+	s.Require().Nil(restored.RateLimitResetAt)
+	later := time.Now().Add(time.Hour).UTC().Truncate(time.Second)
+	set(later)
+	set(past)
+	cooling, err := s.repo.GetByID(s.ctx, seed.ID)
+	s.Require().NoError(err)
+	s.Require().True(cooling.RateLimitResetAt.Equal(later))
+	s.Require().False(cooling.IsSchedulable())
+}

@@ -89,7 +89,7 @@ func TestRaccoonUsageErrorsDoNotRetryOrLeak(t *testing.T) {
 		})
 	}
 }
-func TestRaccoonUsageRestrictionQuarantines(t *testing.T) {
+func TestRaccoonUsageRestrictionCoolsAccount(t *testing.T) {
 	a := raccoonTestAccount()
 	repo := &raccoonRestrictionRepo{refreshAPIAccountRepo: refreshAPIAccountRepo{account: a}}
 	u := &httpUpstreamRecorder{resp: raccoonBalanceResponse(429, `{"error":{"code":200109,"message":"private-response"}}`)}
@@ -98,7 +98,9 @@ func TestRaccoonUsageRestrictionQuarantines(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, "account_restricted", info.ErrorCode)
 	require.Equal(t, 1, repo.calls)
-	require.False(t, a.Schedulable)
+	require.True(t, a.Schedulable)
+	require.True(t, a.IsRateLimited())
+	require.False(t, a.IsSchedulable())
 	_, err = s.GetUsageForAccount(context.Background(), a, true)
 	require.NoError(t, err)
 	require.Len(t, u.requests, 1)

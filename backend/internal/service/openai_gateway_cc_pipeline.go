@@ -164,10 +164,10 @@ func (s *OpenAIGatewayService) failoverOpenAIUpstreamHTTPError(
 	})
 	shouldDisable := tempUnscheduled
 	if raccoonRestricted {
-		// Never route a multi-hour provider restriction through the generic 5s 429
-		// fallback. A stale response must not overwrite concurrent reauthorization.
-		if _, err := s.quarantineRaccoonRestriction(ctx, account); err != nil {
-			slog.Warn("raccoon_restriction_quarantine_failed", "account_id", account.ID)
+		// Stop this request. The cooldown gates verification of the same login,
+		// not a retry or failover of the rejected operation.
+		if _, err := s.cooldownRaccoonRestriction(ctx, account, resp.Header); err != nil {
+			slog.Warn("raccoon_restriction_cooldown_failed", "account_id", account.ID)
 		}
 		shouldDisable = true
 	}
@@ -213,10 +213,10 @@ func (s *OpenAIGatewayService) openAIChatCompletionsTargetURL(account *Account) 
 
 // resolveCCFallbackTarget 解析两条 CC 回退路径共用的账号凭证与上游端点
 // （回退路径仅面向 APIKey 账号，凭证恒为 openai api_key）。
-func (s *OpenAIGatewayService) resolveCCFallbackTarget(ctx context.Context, account *Account) (apiKey string, targetURL string, err error) {
+func (s *OpenAIGatewayService) resolveCCFallbackTarget(account *Account) (apiKey string, targetURL string, err error) {
 	if account.IsRaccoon() {
-		apiKey, err = s.getRaccoonAccessToken(ctx, account, "")
-		return apiKey, RaccoonChatURL, err
+		// Native OAuth is resolved by sendCCUpstreamRequest immediately before dispatch.
+		return "", RaccoonChatURL, nil
 	}
 	apiKey = strings.TrimSpace(account.GetOpenAIProtocolAPIKey())
 	if apiKey == "" {
@@ -245,14 +245,18 @@ func (s *OpenAIGatewayService) sendCCUpstreamRequest(
 	bearerToken string,
 	userAgent string,
 	grokCacheIdentity string,
-) (*http.Response, error) {
+) (*http.Response, *Account, error) {
 	if account.IsRaccoon() {
 		if targetURL != RaccoonChatURL {
-			return nil, errors.New("refusing to send Raccoon credentials to another origin")
+			return nil, nil, errors.New("refusing to send Raccoon credentials to another origin")
 		}
 		prepared, err := raccoonoauth.PrepareRequest("chat", body)
 		if err != nil {
-			return nil, err
+			return nil, nil, err
+		}
+		account, bearerToken, err = s.raccoonDispatchCredential(ctx, account, "")
+		if err != nil {
+			return nil, nil, err
 		}
 		body = prepared.Body
 		ctx = WithHTTPUpstreamRedirectsDisabled(ctx)
@@ -267,13 +271,13 @@ func (s *OpenAIGatewayService) sendCCUpstreamRequest(
 	// Ollama Cloud 请求期定价预检（raw CC 出站）：未定价模型在任何上游 I/O 之前
 	// 显式 400，且 400 已由 helper 写出。非 failover 错误 ⇒ 不换号、不写账号处置。
 	if err := s.enforceOllamaCloudRequestPricingPreflight(ctx, c, account, body); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	upstreamCtx, releaseUpstreamCtx := detachUpstreamContext(ctx)
 	upstreamReq, err := http.NewRequestWithContext(upstreamCtx, http.MethodPost, targetURL, bytes.NewReader(body))
 	releaseUpstreamCtx()
 	if err != nil {
-		return nil, fmt.Errorf("build upstream request: %w", err)
+		return nil, nil, fmt.Errorf("build upstream request: %w", err)
 	}
 	// 记录本次实际选择的协议端点，供错误日志和用量日志在没有
 	// OpenAIForwardResult（例如 503/传输失败）时使用。每次发送都覆盖，
@@ -320,7 +324,7 @@ func (s *OpenAIGatewayService) sendCCUpstreamRequest(
 	if account.IsRaccoon() {
 		upstreamReq.Header.Set("Authorization", "Bearer "+bearerToken)
 		if err := applyRaccoonHeaders(upstreamReq, account); err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 	}
 	// The outer API-key hop may traverse a compressing reverse proxy too.
@@ -333,7 +337,7 @@ func (s *OpenAIGatewayService) sendCCUpstreamRequest(
 		proxyURL = account.Proxy.URL()
 	}
 	if account.IsRaccoon() && account.ProxyID != nil && account.Proxy == nil {
-		return nil, fmt.Errorf("configured Raccoon proxy is unavailable")
+		return nil, nil, fmt.Errorf("configured Raccoon proxy is unavailable")
 	}
 	// Routing/slot latency has already been recorded by the handler. Measure
 	// dispatch through upstream response headers separately from SSE output.
@@ -361,21 +365,29 @@ func (s *OpenAIGatewayService) sendCCUpstreamRequest(
 	resp, err := dispatch(upstreamReq)
 	if err == nil && account.IsRaccoon() && resp.StatusCode == http.StatusUnauthorized {
 		// Refresh a legacy credential once; IAM requires a new browser login.
-		if token, refreshErr := s.getRaccoonAccessToken(ctx, account, bearerToken); refreshErr == nil && token != bearerToken {
+		if next, token, refreshErr := s.raccoonDispatchCredential(ctx, account, bearerToken); refreshErr == nil && token != bearerToken {
+			account = next
 			_ = resp.Body.Close()
 			retry := upstreamReq.Clone(upstreamReq.Context())
 			retry.Body = io.NopCloser(bytes.NewReader(body))
 			retry.Header.Set("Authorization", "Bearer "+token)
 			resp, err = dispatch(retry)
+		} else if errors.Is(refreshErr, raccoonoauth.ErrAccountRestricted) {
+			// Credential refresh itself was restricted. It persisted the 429;
+			// don't reclassify the original 401 or switch to another account.
+			_ = resp.Body.Close()
+			failure := s.newOpenAIAccountFailoverError(account, http.StatusTooManyRequests, nil, nil, RaccoonRestrictionMessage, true, false)
+			failure.NextAccountAction = NextAccountStop
+			return nil, nil, failure
 		}
 	}
 	if account.IsRaccoon() && err == nil && resp != nil {
 		SetOpsLatencyMs(c, OpsUpstreamLatencyMsKey, time.Since(headersStart).Milliseconds())
 	}
 	if err != nil {
-		return nil, s.handleOpenAIUpstreamTransportError(ctx, c, account, err, false)
+		return nil, nil, s.handleOpenAIUpstreamTransportError(ctx, c, account, err, false)
 	}
-	return resp, nil
+	return resp, account, nil
 }
 
 // ccStreamScanState 是 scanCCStream 返回的读取状态快照。
@@ -468,6 +480,7 @@ func (s *OpenAIGatewayService) scanCCStream(
 			}
 		}
 		if native {
+			payload = normalizeRaccoonThinking(payload, st.FirstTokenMs == nil)
 			if err := raccoonValidation.observe(payload); err != nil {
 				st.Err = err
 				break

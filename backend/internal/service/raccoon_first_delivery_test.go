@@ -11,10 +11,12 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/require"
+	"github.com/tidwall/gjson"
 )
 
 const firstDeliveryTail = "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":7,\"completion_tokens\":2}}\n\ndata: [DONE]\n\n"
@@ -31,6 +33,9 @@ func TestRaccoonFirstEventBeforeUpstreamCompletion(t *testing.T) {
 		{"/v1/chat/completions", "refusal", rawChatCompletionsTestAccount()},
 		{"/v1/responses", "content", raccoonTestAccount()},
 		{"/v1/messages", "content", raccoonTestAccount()},
+		{"/v1/chat/completions", "reasoning_content", raccoonTestAccount()},
+		{"/v1/responses", "thinking", raccoonTestAccount()},
+		{"/v1/messages", "reasoning_summary", raccoonTestAccount()},
 	} {
 		t.Run(tc.account.Platform+tc.route+"/"+tc.field, func(t *testing.T) {
 			gate := make(chan struct{})
@@ -121,5 +126,110 @@ func TestRaccoonFirstEventFlushInsideBufferedBurst(t *testing.T) {
 			require.Equal(t, wire, w.Body.String())
 			require.Equal(t, 2, r.Usage.OutputTokens)
 		})
+	}
+}
+
+// Drive the real streaming and RecordUsage paths with distinct upstream times.
+// No wall-clock tolerance: an overwritten TTFT would be exactly 11000, not 2000.
+func TestRaccoonThinkingFirstTokenInUsageLog(t *testing.T) {
+	for _, route := range []string{"chat/completions", "responses", "messages"} {
+		for _, tc := range []struct{ name, delta, reasoning string }{
+			{"canonical", `{"reasoning_content":"step"}`, "step"},
+			{"API-key relay", `{"reasoning_content":"step"}`, "step"},
+			{"alias", `{"reasoning_content":"","thinking":"step"}`, "step"},
+			{"summary", `{"reasoning_summary":"step"}`, "step"},
+			{"start without text", `{"type":"thinking_start"}`, " "},
+			{"no upstream signal", `{"role":"assistant","reasoning_content":""}`, ""},
+		} {
+			t.Run(route+"/"+tc.name, func(t *testing.T) {
+				a := raccoonTestAccount()
+				if tc.name == "API-key relay" {
+					a = rawChatCompletionsTestAccount()
+				}
+				var result *OpenAIForwardResult
+				synctest.Test(t, func(t *testing.T) {
+					pr, pw := io.Pipe()
+					defer pr.Close()
+					defer pw.Close()
+					w := httptest.NewRecorder()
+					c, _ := gin.CreateTestContext(w)
+					c.Request = httptest.NewRequest("POST", "/v1/"+route, nil)
+					svc := &OpenAIGatewayService{cfg: rawChatCompletionsTestConfig()}
+					resp := racoonSSE("")
+					resp.Body = pr
+					start := time.Now()
+					done := make(chan error, 1)
+					go func() {
+						var err error
+						if route == "chat/completions" {
+							result, err = svc.streamRawChatCompletions(c, resp, a, "m", "m", "m", nil, nil, start, openAISilentRefusalMinRequestBodyBytes)
+						} else {
+							result, err = runConvertedTest(svc, c, resp, a, route, start)
+						}
+						done <- err
+					}()
+					write := func(wire string) { _, err := io.WriteString(pw, wire); require.NoError(t, err); synctest.Wait() }
+					delta := func(d string) string { return `data: {"choices":[{"index":0,"delta":` + d + `}]}` + "\n\n" }
+					time.Sleep(time.Second)
+					write(": ping\n\n" + delta(`{"role":"assistant","reasoning_content":null}`) + "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":1}}\n\n")
+					time.Sleep(time.Second)
+					write(delta(tc.delta))
+					if tc.reasoning == " " {
+						write(delta(tc.delta))
+					} // repeat notifications aren't extra output
+					var early []string
+					for line := range strings.SplitSeq(w.Body.String(), "\n") {
+						p, ok := extractOpenAISSEDataLine(line)
+						if !ok {
+							continue
+						}
+						var v gjson.Result
+						switch route {
+						case "chat/completions":
+							v = gjson.Get(p, "choices.0.delta.reasoning_content")
+						case "responses":
+							if gjson.Get(p, "type").Str == "response.reasoning_summary_text.delta" {
+								v = gjson.Get(p, "delta")
+							}
+						case "messages":
+							if gjson.Get(p, "delta.type").Str == "thinking_delta" {
+								v = gjson.Get(p, "delta.thinking")
+							}
+						}
+						if v.Type == gjson.String && v.Str != "" {
+							early = append(early, v.Str)
+						}
+					}
+					if tc.reasoning != "" {
+						require.Equal(t, []string{tc.reasoning}, early)
+						require.True(t, w.Flushed)
+					} else {
+						require.Empty(t, early)
+					}
+					time.Sleep(9 * time.Second)
+					write(delta(`{"content":"answer"}`))
+					time.Sleep(time.Second)
+					write(firstDeliveryTail)
+					require.NoError(t, <-done)
+					require.NotNil(t, result)
+					require.NotNil(t, result.RawChatFirstTextFlushMs)
+					require.Equal(t, 11000, *result.RawChatFirstTextFlushMs)
+					require.Equal(t, 12*time.Second, result.Duration)
+				})
+				usageRepo := &openAIRecordUsageLogRepoStub{inserted: true}
+				billing := newOpenAIRecordUsageServiceWithBillingRepoForTest(usageRepo, &openAIRecordUsageBillingRepoStub{result: &UsageBillingApplyResult{Applied: true}}, &openAIRecordUsageUserRepoStub{}, &openAIRecordUsageSubRepoStub{}, nil)
+				require.NoError(t, billing.RecordUsage(context.Background(), &OpenAIRecordUsageInput{Result: result, Account: a, User: &User{ID: 2}, APIKey: &APIKey{ID: 3, Group: &Group{RateMultiplier: 1}}, APIKeyService: &openAIRecordUsageAPIKeyQuotaStub{}}))
+				require.NotNil(t, usageRepo.lastLog)
+				require.NotNil(t, usageRepo.lastLog.FirstTokenMs)
+				want := 2000
+				if tc.reasoning == "" {
+					want = 11000
+				}
+				require.Equal(t, want, *usageRepo.lastLog.FirstTokenMs)
+				require.Equal(t, result.FirstTokenMs, usageRepo.lastLog.FirstTokenMs)
+				require.Equal(t, 7, usageRepo.lastLog.InputTokens)
+				require.Equal(t, 2, usageRepo.lastLog.OutputTokens)
+			})
+		}
 	}
 }

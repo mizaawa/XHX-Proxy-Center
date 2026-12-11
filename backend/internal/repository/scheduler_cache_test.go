@@ -155,3 +155,11 @@ func TestSchedulerMetadataAccountDropsInvalidUpstreamBillingProbe(t *testing.T) 
 		require.NotContains(t, metadata.Extra, service.UpstreamBillingProbeExtraKey)
 	}
 }
+
+func TestSchedulerProjectionRetainsRaccoonRestriction(t *testing.T) {
+	full := map[string]any{"raccoon_200109_pending": "verification-generation", "access_token": "synthetic"}
+	projected := filterSchedulerCredentials(full)
+	if projected["raccoon_200109_pending"] != full["raccoon_200109_pending"] || projected["access_token"] != nil {
+		t.Fatal("candidate snapshot lost the scheduling gate or included a bearer")
+	}
+}

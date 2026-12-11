@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net/http"
 	"reflect"
 	"strconv"
 	"strings"
@@ -287,6 +288,34 @@ func (api *OAuthRefreshAPI) RefreshIfNeeded(
 	// 4. 执行平台特定刷新逻辑
 	attemptedAccount := snapshotOAuthRefreshAccount(freshAccount)
 	newCredentials, refreshErr := executor.Refresh(ctx, freshAccount)
+	// Preserve rotated credentials first. A renewed 200109 belongs to the
+	// credential that was actually rejected, not a concurrently replaced login.
+	recordRaccoonCooldown := func(a *Account) error {
+		base := executor
+		if gated, ok := base.(*rateLimitedOAuthRefreshExecutor); ok {
+			// Background refresh wraps the provider executor to limit I/O.
+			base = gated.OAuthRefreshExecutor
+		}
+		r, ok := base.(*RaccoonTokenRefresher)
+		if !ok || r.gateway == nil || refreshErr == nil || (!errors.Is(refreshErr, raccoonoauth.ErrAccountRestricted) && !raccoonRestrictionPending(a)) {
+			return nil
+		}
+		headers := make(http.Header)
+		var status *raccoonoauth.StatusError
+		if errors.As(refreshErr, &status) && status.RetryAfter > 0 {
+			headers.Set("Retry-After", strconv.FormatInt(int64((status.RetryAfter+time.Second-1)/time.Second), 10))
+		}
+		if _, err := r.gateway.cooldownRaccoonRestriction(ctx, a, headers); err != nil {
+			return fmt.Errorf("persist Raccoon cooldown: %w", err)
+		}
+		return refreshErr
+	}
+	if newCredentials == nil {
+		if err := recordRaccoonCooldown(attemptedAccount); err != nil {
+			return nil, err
+		}
+	}
+
 	if attemptedAccount.IsRaccoon() && refreshErr != nil {
 		delay := time.Minute
 		var status *raccoonoauth.StatusError
@@ -305,6 +334,12 @@ func (api *OAuthRefreshAPI) RefreshIfNeeded(
 			return nil, err
 		}
 		if refreshErr != nil && applied {
+			// GetByID after a successful CAS can already see another login.
+			rotated := snapshotOAuthRefreshAccount(attemptedAccount)
+			rotated.Credentials = newCredentials
+			if err := recordRaccoonCooldown(rotated); err != nil {
+				return &OAuthRefreshResult{Account: current, Refreshed: true, NewCredentials: newCredentials}, err
+			}
 			api.raccoonFailures.Store(current.ID, raccoonRefreshFailure{shallowCopyMap(current.Credentials), time.Now().Add(time.Minute), refreshErr})
 			return &OAuthRefreshResult{Account: current, Refreshed: true, NewCredentials: newCredentials}, refreshErr
 		}

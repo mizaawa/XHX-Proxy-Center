@@ -91,12 +91,12 @@ func TestRaccoonNoForeignEndpointOrMissingProxy(t *testing.T) {
 	svc := &OpenAIGatewayService{cfg: rawChatCompletionsTestConfig(), httpUpstream: upstream}
 	body := []byte(`{"model":"fixture","messages":[{"role":"user","content":"hello"}]}`)
 	c := adaptiveProtocolTestContext("/v1/chat/completions", body)
-	_, err := svc.sendCCUpstreamRequest(context.Background(), c, a, "https://example.invalid/v1/chat/completions", body, false, "fixture", "", "")
+	_, _, err := svc.sendCCUpstreamRequest(context.Background(), c, a, "https://example.invalid/v1/chat/completions", body, false, "fixture", "", "")
 	require.Error(t, err)
 	require.Empty(t, upstream.requests)
 	id := int64(55)
 	a.ProxyID = &id
-	_, err = svc.sendCCUpstreamRequest(context.Background(), c, a, RaccoonChatURL, body, false, "fixture", "", "")
+	_, _, err = svc.sendCCUpstreamRequest(context.Background(), c, a, RaccoonChatURL, body, false, "fixture", "", "")
 	require.Error(t, err)
 	require.Empty(t, upstream.requests)
 }
@@ -257,8 +257,8 @@ func TestRaccoonSelectionRejectsAccountSwitch(t *testing.T) {
 }
 func TestRaccoonBackgroundRegistrationAndScheduler(t *testing.T) {
 	s := &TokenRefreshService{}
-	s.registerRaccoon(&httpUpstreamRecorder{})
-	s.registerRaccoon(&httpUpstreamRecorder{})
+	s.registerRaccoon(&OpenAIGatewayService{httpUpstream: &httpUpstreamRecorder{}})
+	s.registerRaccoon(&OpenAIGatewayService{httpUpstream: &httpUpstreamRecorder{}})
 	require.Equal(t, []string{PlatformRaccoon}, s.eligiblePlatforms())
 	a := raccoonTestAccount()
 	a.Credentials["expires_at"] = time.Now().Add(-time.Minute).Format(time.RFC3339)
@@ -330,7 +330,7 @@ func TestRaccoonPDFWirePreservesInlineDocument(t *testing.T) {
 				upstream := &httpUpstreamRecorder{resp: raccoonTestResponse(status, reply)}
 				svc := &OpenAIGatewayService{cfg: rawChatCompletionsTestConfig(), httpUpstream: upstream}
 				c := adaptiveProtocolTestContext("/v1/chat/completions", body)
-				response, err := svc.sendCCUpstreamRequest(context.Background(), c, a, RaccoonChatURL, body, stream, a.GetCredential("access_token"), "", "")
+				response, _, err := svc.sendCCUpstreamRequest(context.Background(), c, a, RaccoonChatURL, body, stream, a.GetCredential("access_token"), "", "")
 				require.NoError(t, err)
 				actualReply, err := io.ReadAll(response.Body)
 				require.NoError(t, err)
@@ -370,7 +370,7 @@ func TestRaccoonStreamCompressionNegotiation(t *testing.T) {
 			body := []byte(`{"model":"fixture","messages":[{"role":"user","content":"hello"}]}`)
 			c := adaptiveProtocolTestContext("/v1/chat/completions", body)
 			c.Request.Header.Set("Accept-Encoding", "gzip, br")
-			resp, err := svc.sendCCUpstreamRequest(context.Background(), c, account, RaccoonChatURL, body, tc.stream, "fixture", "", "")
+			resp, _, err := svc.sendCCUpstreamRequest(context.Background(), c, account, RaccoonChatURL, body, tc.stream, "fixture", "", "")
 			require.NoError(t, err)
 			defer resp.Body.Close()
 			require.Equal(t, tc.encoding, upstream.lastReq.Header.Get("Accept-Encoding"))

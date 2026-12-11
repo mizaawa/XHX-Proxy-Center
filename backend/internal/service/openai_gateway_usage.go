@@ -565,12 +565,9 @@ func (s *OpenAIGatewayService) RecordUsage(ctx context.Context, input *OpenAIRec
 	}
 	usageLog.OpenAIWSMode = result.OpenAIWSMode
 	usageLog.DurationMs = &durationMs
+	// A Chat hop may be native or an API-key relay. Record its first model
+	// activity on either hop; first visible text is separate flush telemetry.
 	usageLog.FirstTokenMs = result.FirstTokenMs
-	// On text-producing raw chats, report when the first complete text event was
-	// actually flushed. Keep upstream TTFT for scheduling and for non-text replies.
-	if result.RawChatFirstTextFlushMs != nil {
-		usageLog.FirstTokenMs = result.RawChatFirstTextFlushMs
-	}
 	usageLog.CreatedAt = time.Now()
 	// 设置渠道信息
 	usageLog.ChannelID = optionalInt64Ptr(input.ChannelID)

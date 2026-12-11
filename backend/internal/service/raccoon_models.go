@@ -31,7 +31,7 @@ func (s *AccountTestService) fetchRaccoonModelCatalog(ctx context.Context, accou
 	}
 	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
-	token, err := s.openaiGatewayService.getRaccoonAccessToken(ctx, account, "")
+	attempt, token, err := s.openaiGatewayService.raccoonDispatchCredential(ctx, account, "")
 	if err != nil {
 		return nil, newUpstreamModelSyncUpstreamError("Raccoon account is unavailable or requires login; check its credentials and status", err)
 	}
@@ -41,11 +41,11 @@ func (s *AccountTestService) fetchRaccoonModelCatalog(ctx context.Context, accou
 	}
 	req.Header.Set("Authorization", "Bearer "+token)
 	req.Header.Set("Accept", "application/json")
-	if err := applyRaccoonHeaders(req, account); err != nil {
+	if err := applyRaccoonHeaders(req, attempt); err != nil {
 		return nil, newUpstreamModelSyncConfigError("Invalid Raccoon account identity", err)
 	}
 	// This transport checks the fixed origin and selected proxy and disables redirects.
-	resp, err := (raccoonAccountTransport{s.httpUpstream, account}).RoundTrip(req)
+	resp, err := (raccoonAccountTransport{s.httpUpstream, attempt}).RoundTrip(req)
 	if err != nil {
 		return nil, newUpstreamModelSyncUpstreamError("Failed to request Raccoon model catalog", err)
 	}
@@ -60,10 +60,8 @@ func (s *AccountTestService) fetchRaccoonModelCatalog(ctx context.Context, accou
 	}
 	if raccoonoauth.IsClientRestriction(resp.StatusCode, body) {
 		// Preserve existing provider restriction handling; never retry or rotate accounts.
-		attempted := snapshotOAuthRefreshAccount(account)
-		attempted.Credentials["access_token"] = token
-		if _, err := s.openaiGatewayService.quarantineRaccoonRestriction(ctx, attempted); err != nil {
-			return nil, newUpstreamModelSyncInternalError("Raccoon restricted this account; failed to persist its paused state", err)
+		if _, err := s.openaiGatewayService.cooldownRaccoonRestriction(ctx, attempt, resp.Header); err != nil {
+			return nil, newUpstreamModelSyncInternalError("Raccoon restricted this account; failed to persist its cooldown", err)
 		}
 		return nil, &UpstreamModelSyncError{Kind: UpstreamModelSyncErrorUpstream, StatusCode: resp.StatusCode, Message: RaccoonRestrictionMessage}
 	}

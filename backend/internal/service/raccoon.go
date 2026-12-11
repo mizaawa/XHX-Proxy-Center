@@ -95,13 +95,14 @@ func (t raccoonAccountTransport) RoundTrip(req *http.Request) (*http.Response, e
 type RaccoonTokenRefresher struct {
 	upstream HTTPUpstream
 	rejected string
+	gateway  *OpenAIGatewayService
 }
 
 func (r *RaccoonTokenRefresher) CacheKey(a *Account) string {
 	return fmt.Sprintf("raccoon:oauth:%d", a.ID)
 }
 func (r *RaccoonTokenRefresher) CanRefresh(a *Account) bool {
-	if !a.IsRaccoon() || a.Type != AccountTypeOAuth {
+	if !a.IsRaccoon() || a.Type != AccountTypeOAuth || (raccoonRestrictionPending(a) && (!a.Schedulable || a.IsRateLimited())) {
 		return false
 	}
 	c, err := raccoonoauth.ParseCredentials(a.GetCredential("access_token"), a.GetCredential("refresh_token"), time.Unix(0, 0))
@@ -121,19 +122,29 @@ func (r *RaccoonTokenRefresher) Refresh(ctx context.Context, a *Account) (map[st
 		return nil, err
 	}
 	client := &http.Client{Transport: raccoonAccountTransport{r.upstream, a}}
-	if raccoonValidationPending(a) {
+	// A restricted legacy bearer may have expired during cooldown. In that
+	// case use its normal refresh grant before validating the replacement.
+	expiredLegacy := raccoonRestrictionPending(a) && !c.IAM && c.RefreshToken != "" && !c.ExpiresAt.IsZero() && !c.ExpiresAt.After(time.Now())
+	if raccoonValidationPending(a) && !expiredLegacy {
 		if err := raccoonoauth.ValidateCredentials(ctx, client, *c); err != nil {
 			return nil, err
 		}
 		out := shallowCopyMap(a.Credentials)
 		delete(out, "raccoon_validation_pending")
+		delete(out, raccoonRestrictionKey)
 		return out, nil
 	}
 	next, err := raccoonoauth.RefreshCredentials(ctx, client, *c)
 	if next == nil {
 		return nil, err
 	}
+	if expiredLegacy && err == nil && !next.IAM {
+		err = raccoonoauth.ValidateCredentials(ctx, client, *next)
+	}
 	out := shallowCopyMap(a.Credentials)
+	if err == nil {
+		delete(out, raccoonRestrictionKey)
+	}
 	delete(out, "raccoon_validation_pending")
 	if err != nil {
 		out["raccoon_validation_pending"] = true
@@ -174,8 +185,15 @@ func persistRaccoonRefreshCredentials(parent context.Context, repo AccountReposi
 }
 
 func (s *OpenAIGatewayService) getRaccoonAccessToken(ctx context.Context, account *Account, rejected string) (string, error) {
+	_, token, err := s.raccoonDispatchCredential(ctx, account, rejected)
+	return token, err
+}
+
+// raccoonDispatchCredential returns the exact credential/proxy generation used
+// on the wire, including after refresh. A later 200109 must not cool a newer login.
+func (s *OpenAIGatewayService) raccoonDispatchCredential(ctx context.Context, account *Account, rejected string) (*Account, string, error) {
 	if !account.IsRaccoon() || account.Type != AccountTypeOAuth {
-		return "", errors.New("raccoon requires OAuth credentials")
+		return nil, "", errors.New("raccoon requires OAuth credentials")
 	}
 	selected := snapshotOAuthRefreshAccount(account)
 	current := account
@@ -183,32 +201,35 @@ func (s *OpenAIGatewayService) getRaccoonAccessToken(ctx context.Context, accoun
 		var err error
 		current, err = s.accountRepo.GetByID(ctx, account.ID)
 		if err != nil || current == nil {
-			return "", errors.New("raccoon account unavailable")
+			return nil, "", errors.New("raccoon account unavailable")
 		}
 		if !current.IsRaccoon() || current.Type != AccountTypeOAuth || !current.IsActive() || !current.Schedulable {
-			return "", errors.New("raccoon account no longer schedulable")
+			return nil, "", errors.New("raccoon account no longer schedulable")
 		}
 		if !raccoonSameSelection(selected, current) {
-			return "", errors.New("raccoon proxy changed; retry account selection")
+			return nil, "", errors.New("raccoon proxy changed; retry account selection")
 		}
+	}
+	if raccoonRestrictionPending(current) && current.IsRateLimited() {
+		return nil, "", raccoonoauth.ErrAccountRestricted
 	}
 	c, err := raccoonoauth.ParseCredentials(current.GetCredential("access_token"), current.GetCredential("refresh_token"), time.Unix(0, 0))
 	if err != nil {
-		return "", raccoonoauth.ErrLoginRequired
+		return nil, "", raccoonoauth.ErrLoginRequired
 	}
 	pending := raccoonValidationPending(current)
 	needs := pending || c.NeedsRefresh(time.Now()) || (rejected != "" && rejected == c.AccessToken)
 	if !needs {
-		return c.AccessToken, nil
+		return snapshotOAuthRefreshAccount(current), c.AccessToken, nil
 	}
 	if !pending && (c.IAM || c.RefreshToken == "") {
-		return "", raccoonoauth.ErrLoginRequired
+		return nil, "", raccoonoauth.ErrLoginRequired
 	}
 	if s.accountRepo == nil {
-		return "", errors.New("raccoon refresh repository unavailable")
+		return nil, "", errors.New("raccoon refresh repository unavailable")
 	}
 	if _, ok := s.accountRepo.(RaccoonOAuthRefreshSuccessRepository); !ok {
-		return "", errors.New("raccoon refresh CAS repository unavailable")
+		return nil, "", errors.New("raccoon refresh CAS repository unavailable")
 	}
 	s.raccoonRefreshOnce.Do(func() {
 		var cache GeminiTokenCache
@@ -219,38 +240,41 @@ func (s *OpenAIGatewayService) getRaccoonAccessToken(ctx context.Context, accoun
 	})
 	// RefreshIfNeeded provides the existing local/distributed lock, reread and
 	// double-check. Raccoon adds an exact-credential CAS + scheduler outbox save.
-	result, err := s.raccoonRefreshAPI.RefreshIfNeeded(withOAuthRefreshRequestPath(ctx), current, &RaccoonTokenRefresher{upstream: s.httpUpstream, rejected: rejected}, 5*time.Minute)
+	result, err := s.raccoonRefreshAPI.RefreshIfNeeded(withOAuthRefreshRequestPath(ctx), current, &RaccoonTokenRefresher{upstream: s.httpUpstream, rejected: rejected, gateway: s}, 5*time.Minute)
 	if err != nil {
-		return "", err
+		return nil, "", err
 	}
 	if result.LockHeld {
-		return "", errors.New("raccoon credentials are being refreshed")
+		return nil, "", errors.New("raccoon credentials are being refreshed")
 	}
 	if result.Account == nil || !result.Account.IsRaccoon() || result.Account.Type != AccountTypeOAuth || !result.Account.IsActive() || !result.Account.Schedulable {
-		return "", errors.New("raccoon account changed during refresh")
+		return nil, "", errors.New("raccoon account changed during refresh")
+	}
+	if raccoonRestrictionPending(result.Account) {
+		return nil, "", raccoonoauth.ErrAccountRestricted
 	}
 	if !raccoonSameSelection(selected, result.Account) {
-		return "", errors.New("raccoon proxy changed during refresh")
+		return nil, "", errors.New("raccoon proxy changed during refresh")
 	}
 	updated, err := raccoonoauth.ParseCredentials(result.Account.GetCredential("access_token"), result.Account.GetCredential("refresh_token"), time.Now())
 	if err != nil {
-		return "", raccoonoauth.ErrLoginRequired
+		return nil, "", raccoonoauth.ErrLoginRequired
 	}
-	return updated.AccessToken, nil
+	return snapshotOAuthRefreshAccount(result.Account), updated.AccessToken, nil
 }
 
 func (s *AccountTestService) testRaccoonAccountConnection(c *gin.Context, a *Account, model, prompt string) error {
 	if s.openaiGatewayService == nil {
 		return s.sendErrorAndEnd(c, "Raccoon gateway unavailable")
 	}
-	token, err := s.openaiGatewayService.getRaccoonAccessToken(c.Request.Context(), a, "")
+	attempt, token, err := s.openaiGatewayService.raccoonDispatchCredential(c.Request.Context(), a, "")
 	if err != nil {
 		return s.sendErrorAndEnd(c, err.Error())
 	}
 	if strings.TrimSpace(model) == "" {
 		model = RaccoonDefaultModel
 	}
-	return s.testOpenAIChatCompletionsConnection(c, a, a.GetMappedModel(model), prompt, RaccoonBaseURL, token)
+	return s.testOpenAIChatCompletionsConnection(c, attempt, a.GetMappedModel(model), prompt, RaccoonBaseURL, token)
 }
 
 // PrepareRaccoonCredentials exchanges a native callback or validates an explicit
@@ -297,7 +321,13 @@ func (s *AccountTestService) RefreshRaccoonAccount(ctx context.Context, a *Accou
 
 func raccoonValidationPending(a *Account) bool {
 	pending, _ := a.Credentials["raccoon_validation_pending"].(bool)
-	return pending
+	return pending || raccoonRestrictionPending(a)
+}
+
+const raccoonRestrictionKey = "raccoon_200109_pending"
+
+func raccoonRestrictionPending(a *Account) bool {
+	return a.IsRaccoon() && a.GetCredential(raccoonRestrictionKey) != ""
 }
 
 // Subject decoding is only a race guard, never authentication or signature verification.
@@ -334,13 +364,13 @@ func (s *OpenAIGatewayService) setRaccoonRefreshAPI(api *OAuthRefreshAPI) {
 	s.raccoonRefreshOnce.Do(func() { s.raccoonRefreshAPI = api })
 }
 
-func (s *TokenRefreshService) registerRaccoon(upstream HTTPUpstream) {
+func (s *TokenRefreshService) registerRaccoon(gateway *OpenAIGatewayService) {
 	for _, registration := range s.registrations {
 		if registration.platform == PlatformRaccoon {
 			return
 		}
 	}
-	r := &RaccoonTokenRefresher{upstream: upstream}
+	r := &RaccoonTokenRefresher{upstream: gateway.httpUpstream, gateway: gateway}
 	s.registrations = append(s.registrations, tokenRefreshRegistration{platform: PlatformRaccoon, refresher: r, executor: r})
 }
 
@@ -351,18 +381,31 @@ type raccoonRefreshFailure struct {
 }
 
 // RaccoonRestrictionMessage deliberately excludes the upstream body and tokens.
-const RaccoonRestrictionMessage = "Raccoon account restricted by upstream (200109). Wait for the official service to restore access, then explicitly re-enable; do not automatically retry."
+const RaccoonRestrictionMessage = "Raccoon upstream rate limited this account (200109); scheduling resumes only after cooldown and successful credential validation."
 
 type RaccoonOAuthRestrictionRepository interface {
-	SetRaccoonOAuthRestrictionIfUnchanged(context.Context, int64, map[string]any, *int64, string) (bool, error)
+	SetRaccoonOAuthRestrictionIfUnchanged(context.Context, int64, map[string]any, *int64, time.Time) (bool, error)
 }
 
-func (s *OpenAIGatewayService) quarantineRaccoonRestriction(ctx context.Context, attempted *Account) (bool, error) {
+func (s *OpenAIGatewayService) cooldownRaccoonRestriction(ctx context.Context, attempted *Account, headers http.Header) (bool, error) {
 	repo, ok := s.accountRepo.(RaccoonOAuthRestrictionRepository)
 	if !ok {
 		return false, errors.New("raccoon restriction CAS repository unavailable")
 	}
 	stateCtx, cancel := openAIAccountStateContext(ctx)
 	defer cancel()
-	return repo.SetRaccoonOAuthRestrictionIfUnchanged(stateCtx, attempted.ID, attempted.Credentials, attempted.ProxyID, RaccoonRestrictionMessage)
+	now := time.Now()
+	reset := now
+	if at := parseRetryAfterResetTime(headers, now); at != nil && at.After(now) {
+		reset = *at
+	} else {
+		limits := s.rateLimitService
+		if limits == nil {
+			limits = &RateLimitService{settingService: s.settingService}
+		}
+		if wait, enabled := limits.get429FallbackCooldown(stateCtx, attempted); enabled {
+			reset = now.Add(wait)
+		}
+	}
+	return repo.SetRaccoonOAuthRestrictionIfUnchanged(stateCtx, attempted.ID, attempted.Credentials, attempted.ProxyID, reset)
 }

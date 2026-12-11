@@ -6,6 +6,10 @@
       <span class="text-[11px] text-gray-400 dark:text-gray-500">{{ rateLimitResumeText }}</span>
     </div>
 
+    <span v-else-if="isRaccoonVerificationPending" class="badge text-xs badge-warning">
+      {{ t('admin.accounts.status.raccoonVerifying') }}
+    </span>
+
     <!-- Overload Display (529) - Two-line layout -->
     <div v-else-if="isOverloaded" class="flex flex-col items-center gap-1">
       <span class="badge text-xs badge-danger">{{ t('admin.accounts.status.overloaded') }}</span>
@@ -175,7 +179,11 @@ const emit = defineEmits<{
   (e: 'show-temp-unsched', account: Account): void
 }>()
 
-// Computed: is rate limited (429)
+const isRaccoonVerificationPending = computed(() =>
+  props.account.platform === 'raccoon' && props.account.status === 'active' &&
+  props.account.schedulable && Boolean(props.account.credentials?.raccoon_200109_pending)
+)
+
 const isRateLimited = computed(() => {
   if (!props.account.rate_limit_reset_at) return false
   return new Date(props.account.rate_limit_reset_at) > new Date()
@@ -303,7 +311,8 @@ const rateLimitCountdown = computed(() => {
 
 const rateLimitResumeText = computed(() => {
   if (!rateLimitCountdown.value) return ''
-  return t('admin.accounts.status.rateLimitedAutoResume', { time: rateLimitCountdown.value })
+  const label = isRaccoonVerificationPending.value ? 'admin.accounts.status.raccoonVerificationIn' : 'admin.accounts.status.rateLimitedAutoResume'
+  return t(label, { time: rateLimitCountdown.value })
 })
 
 // Computed: countdown text for overload (529)

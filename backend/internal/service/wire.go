@@ -145,7 +145,7 @@ func ProvideTokenRefreshService(
 	// 注入统一 OAuth 刷新 API（消除 TokenRefreshService 与 TokenProvider 之间的竞争条件）
 	svc.SetRefreshAPI(refreshAPI)
 	if gateway, ok := runtimeBlocker.(*OpenAIGatewayService); ok {
-		svc.registerRaccoon(gateway.httpUpstream)
+		svc.registerRaccoon(gateway)
 		gateway.setRaccoonRefreshAPI(refreshAPI)
 	}
 	// 调用侧显式注入后台刷新策略，避免策略漂移

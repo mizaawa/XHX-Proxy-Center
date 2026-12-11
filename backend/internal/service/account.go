@@ -212,6 +212,9 @@ func (a *Account) EffectiveLoadFactor() int {
 }
 
 func (a *Account) IsSchedulable() bool {
+	if raccoonRestrictionPending(a) {
+		return false
+	}
 	if a.IsRaccoon() && a.GetCredential("refresh_token") == "" {
 		if expires := a.GetCredentialAsTime("expires_at"); expires != nil && !time.Now().Before(*expires) {
 			return false

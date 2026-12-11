@@ -2262,7 +2262,7 @@ func (s *AccountTestService) testOpenAIChatCompletionsConnection(
 				if s.openaiGatewayService == nil {
 					return s.sendErrorAndEnd(c, "Raccoon restriction could not be persisted; stop testing this account")
 				}
-				if _, err := s.openaiGatewayService.quarantineRaccoonRestriction(ctx, account); err != nil {
+				if _, err := s.openaiGatewayService.cooldownRaccoonRestriction(ctx, account, resp.Header); err != nil {
 					return s.sendErrorAndEnd(c, "Raccoon restriction could not be persisted; stop testing this account")
 				}
 				return s.sendErrorAndEnd(c, RaccoonRestrictionMessage)

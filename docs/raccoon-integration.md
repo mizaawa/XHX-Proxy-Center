@@ -29,7 +29,7 @@
 - IAM：解析 issuer/sub/exp 只用于格式和过期判断，不代表已验证签名；实际会话由官方服务校验。没有 refresh token 不能调用 legacy 刷新。
 - 轮换结果比较原凭证和代理后条件更新，并写 scheduler outbox。若 legacy 已迁移 IAM 而后续校验失败，保留新凭证为待校验，不能再使用已消费的旧 grant。
 - 请求内、后台和管理员刷新复用 OAuthRefreshAPI；429 尊重 Retry-After，并按凭证版本冷却。账号、组织或代理改变时防止旧请求使用新的身份。
-- HTTP 429 且结构化业务码 `200109` 表示上游对异常/非官方客户端的账号限制，不是普通瞬时限流。请求停止同账号重试和换账号重试；原凭证/代理仍匹配时将账号设为错误、暂停调度并原子写出 outbox。等待官方恢复后由管理员明确处理，不使用指纹轮换规避限制。
+- HTTP 429 且结构化业务码 `200109` 表示上游对异常/非官方客户端的账号限制，不是普通瞬时限流。请求停止同账号重试和换账号重试；按实际发送的凭证和代理进入 429 冷却并通知调度器，验证恢复后才重新调度。
 - 原客户端文件只读，不写入仓库、构建产物或公开日志。不制造验证码、服务端 token、设备证明，也不换指纹规避额度。
 
 ## 协议和附件边界
@@ -65,7 +65,7 @@ go test -tags unit -count=1 ./internal/service -run 'TestRaccoon|TestFrontendBui
 
 多行文件只在浏览器内存中解析，必须明确选中一条后才能保存；不会自动轮询、批量创建或上传整份文件。导入只保留原生认证字段，不把密码和交付元数据发送给服务端。关闭表单、切换导入方式或读取新文件时清除旧输入，文件读取失败不会继续使用旧凭证。
 
-账号服务返回结构化 `200109` 限制时与普通 `429` 区分：导入校验明确拒绝，管理员连接测试和实际代理均暂停对应凭证版本的账号调度，不自动重试或切换账号。普通限流继续保留 `Retry-After` 语义。需要换凭证时，由管理员确认原凭证已不能继续测试，再显式导入下一条。
+小浣熊返回 HTTP 429 且错误码为 `200109` 时，结束本次请求，不重试或切换账号。调度暂停但不写永久错误；优先遵守 `Retry-After`，缺失时使用后台「429 默认回避」设置。冷却到期只允许验证同一凭证，验证通过才重新调度；验证再次被限流则重新冷却。后台凭证刷新或到期后的管理员刷新都可完成验证，无需发送合成聊天请求。关闭默认回避仅取消本地兜底延迟，不会跳过上游等待时间或验证。升级会将带有旧版完整自动隔离原因的账号转为待验证，不会批量恢复其他错误账号。
 
 真实验收必须分别记录 Chat Completions、Responses、Anthropic Messages 的流式与非流式结果，以及工具调用和附件能力。一个模型或账号通过不代表所有模型都有图片、PDF 或工具权限；服务器返回 200 也不能代替内容和终止事件校验。
 
@@ -120,7 +120,7 @@ but do not invent a percentage. Buckets are not summed because chargeability may
 
 Successful snapshots are retained in-process and refreshed every five minutes.
 Concurrent refreshes are coalesced per account/identity; manual refresh bypasses successful entries. Failures have a one-minute backoff,
-including forced refresh. A 200109 restriction uses the existing conditional quarantine
+including forced refresh. A 200109 restriction uses a credential-scoped, verified 429 cooldown
 without retries or alternate accounts. No daily claim, grant, user-info mutation or chat
 request is issued by the usage reader.
 
@@ -136,13 +136,17 @@ Do not commit credential files or HAR/CSV exports.
 
 凭证卡片只保留一条已用百分比进度条。下方两行分别是已用／剩余积分、累计输出／缓存 Token。已用积分来自完整账单窗口；账单缺失时不把未知用量显示为零。Token 来自本站该账号 ID 尚保留的调用日志，不是上游跨客户端总量。缓存 Token 为日志记录的读取与写入之和；悬停可看精确值和读写明细。
 
-服务启动后及每五分钟刷新活跃、可调度的小浣熊 OAuth 账号，最多四个并行，上一轮未结束不会重叠。成功快照缓存在服务进程中；重启重新预热。普通查询先读快照，不要求页面保持打开。限流、读账单失败或本地统计失败时保留同一凭证最近可用的数据，未观测到的数值显示为「—」。手工暂停或上游 `200109` 隔离不会抹掉同一凭证的上次积分、积分时间与 Token 快照。暂停时点刷新也不会访问上游；只有管理员明确恢复后，普通读取才重新获取。凭证或代理变更不复用旧身份的快照。
+服务启动后及每五分钟刷新活跃、可调度的小浣熊 OAuth 账号，最多四个并行，上一轮未结束不会重叠。成功快照缓存在服务进程中；重启重新预热。普通查询先读快照，不要求页面保持打开。限流、读账单失败或本地统计失败时保留同一凭证最近可用的数据，未观测到的数值显示为「—」。手工暂停或上游 `200109` 冷却不会抹掉同一凭证的上次积分、积分时间与 Token 快照。暂停或冷却期间不访问上游查积分；手工恢复或冷却到期且验证通过后才重新拉取。凭证或代理变更不复用旧身份的快照。
 
 「系统设置 → 缓存模拟」仅改变符合条件的**对外响应**中的用量，不改变实际计费、上游积分或本站账号 Token 总数。启用且实际应用时响应带有 `X-Sub2API-Usage-Mode: simulated`。
 
 ### 首字慢和 0 Token 的排查
 
-连接测试指定一个账号；正式流式 API 使用内置 OpenAI 兼容调度器，在小浣熊候选范围内执行优先级、排队及故障处理。用同一模型、同一代理、相同输入长度及思考参数对比。首 Token 从转发开始计时，**不含选号和等槽时间**。调度器继续使用首个有效模型增量（可能是思考或工具）；直转 Chat 和把 Chat 转成 Responses / Messages 的有正文请求，在用量表中显示首个可见文本事件完成本地 flush 的时间。只有工具等非文本响应仍用模型首 Token。心跳、空角色和单纯的 usage 帧不算正文。没有输出也没有实际用量的普通空完成作为上游错误，不生成成功的 0/0 记录；已经收到的部分用量仍可入账。转换时保留各客户端协议的失败终态，不把流内错误转成 `response.completed` 或 `message_stop`。长流中传输心跳按现有间隔发出，不计入首字或积分。
+连接测试指定一个账号；正式流式 API 使用内置 OpenAI 兼容调度器，在小浣熊候选范围内执行优先级、排队及故障处理。用同一模型、同一代理、相同输入长度及思考参数对比。首 Token 从转发开始计时，**不含选号和等槽时间**。从 v0.2.39 起，Chat、Responses、Messages 的用量表 `first_token_ms` 与调度器使用同一口径：上游首次可观测的思考或其他有效输出（包括工具），不是首段正文刷出的时间。使用本项目 API Key 再转发一跳也不会用正文时间覆盖它。历史记录不回填。
+
+有推理文本时立即按对应协议传出。如果上游 Chat 增量明确标记开始思考（`delta.type` 为 `thinking_start` / `reasoning_start`，或 `delta.thinking` 为 `true`）但没有文本，只在推理字段发一次空格；不改答案、工具参数或上游用量。上游没有提供开始信号时，网关无法观测其内部起点，只在首个实际输出到达时计时。响应头、角色、空占位、心跳、usage 和结束帧均不算首字。
+
+没有输出也没有实际用量的普通空完成作为上游错误，不生成成功的 0/0 记录；已经收到的部分用量仍可入账。转换时保留各客户端协议的失败终态，不把流内错误转成 `response.completed` 或 `message_stop`。长流中传输心跳按现有间隔发出，不计入首字或积分。
 
 查服务日志 `raccoon.stream_timing`（到首段正文 flush 至少 5 秒时也会记录；没有正文观测则用首模型增量或结束时间）。可用 `python tools/raccoon_slow_trace.py --min-ms 25000 --limit 5` 从标准输入筛出慢请求，只输出数值与布尔标记。`selection_ms`、`account_slot_ms` 分别为本次选号与取得账号槽的耗时；`pre_forward_ms` 包括准入、两者及此前尝试。`upstream_headers_ms` 是发起上游请求到收到响应头的时间；`forward_first_token_ms` 是本次转发开始到模型首个有效增量的时间，二者有重叠，不能相加。只有收到有效输出才记录首 Token 值。无 prompt、凭证或响应正文写入此日志。
 
@@ -160,7 +164,7 @@ Do not commit credential files or HAR/CSV exports.
 | `forward_first_token_ms` | 本次转发开始到首个真实文本、思考、工具或拒答增量 |
 | `forward_first_output_flush_ms` | 本次转发开始到网关 flush 包含该增量的完整事件；不是客户端收到时间 |
 
-`forward_first_text_flush_ms` 是本次直转开始到首个非空白正文或拒答文本事件完整 flush（没有正文则省略）。首 `data:`、首模型输出 flush 与首正文 flush 均只用于 Chat 直转。各时钟有重叠，不相加；`cache_read_tokens` 是网关观察到的上游用量，不是响应模拟的命中值。首 Token 与首 flush 相近但客户端晚很多时，再查下游反向代理和客户端解析。如果主要时间花在请求写完到上游响应头之间，先比较相同输入长度、模型、思考设置、缓存命中和账号代理，不能仅凭耗时修改调度权重。
+`forward_first_text_flush_ms` 是本次转发开始到首个非空白正文事件完整 flush（直转 Chat 也识别拒答；没有正文则省略）。首 `data:` 和首模型输出 flush 仅用于 Chat 直转；首正文 flush 在三个协议均独立记录，不覆盖首 Token。各时钟有重叠，不相加；`cache_read_tokens` 是网关观察到的上游用量，不是响应模拟的命中值。首 Token 与首 flush 相近但客户端晚很多时，再查下游反向代理和客户端解析。如果主要时间花在请求写完到上游响应头之间，先比较相同输入长度、模型、思考设置、缓存命中和账号代理，不能仅凭耗时修改调度权重。
 
 验证使用临时 PostgreSQL/Redis、同一模型和一份授权凭证。两把新建的分组 Key 分别用于外部客户端及其 API Key 账号的出站；内层分组只有小浣熊账号，外层分组只有 OpenAI API Key 账号，不会递归选号。作为发布前对照，v0.2.34 的 15 Token 短请求经两层转发，客户端 1.37 秒收到正文、2.13 秒结束；140,032 Token 的未命中长请求为 16.37 / 17.34 秒，内层选号 45 毫秒、账号槽 0 毫秒、上游响应头 15.98 秒。这是单次样本，不是延迟保证，也不能由此判断生产截图中每一行的根因。
 
