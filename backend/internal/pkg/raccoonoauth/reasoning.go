@@ -58,7 +58,7 @@ func normalizeChatReasoning(raw []byte, fields map[string]json.RawMessage) ([]by
 
 	var extra map[string]json.RawMessage
 	if present(fields["extra_body"]) && json.Unmarshal(fields["extra_body"], &extra) != nil {
-		return nil, fmt.Errorf("Raccoon extra_body must be an object")
+		return nil, fmt.Errorf("invalid Raccoon extra_body: expected an object")
 	}
 	if extra == nil {
 		extra = make(map[string]json.RawMessage)
@@ -75,7 +75,7 @@ func normalizeChatReasoning(raw []byte, fields map[string]json.RawMessage) ([]by
 		}
 		var s string
 		if json.Unmarshal(v, &s) != nil {
-			return fmt.Errorf("Raccoon reasoning effort must be a string")
+			return fmt.Errorf("invalid Raccoon reasoning effort: expected a string")
 		}
 		s = strings.ToLower(strings.TrimSpace(s))
 		switch s {
