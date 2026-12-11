@@ -439,7 +439,8 @@ func (h *OpenAIGatewayHandler) ChatCompletions(c *gin.Context) {
 						)
 						return
 					}
-					if service.OpenAICompactKeepaliveAdjustedWrittenSize(c) != writerSizeBeforeForward && !(account.IsRaccoon() && failoverErr.Reason == service.RaccoonEmptyOutputReason && failoverErr.SafeToFailoverAfterWrite) {
+					resumableRaccoonMarker := account.IsRaccoon() && failoverErr.Reason == service.RaccoonEmptyOutputReason && failoverErr.SafeToFailoverAfterWrite
+					if service.OpenAICompactKeepaliveAdjustedWrittenSize(c) != writerSizeBeforeForward && !resumableRaccoonMarker {
 						h.gatewayService.ObserveOpenAIAccountHealthFailure(c.Request.Context(), account, err)
 						h.handleFailoverExhausted(c, failoverErr, true)
 						return
