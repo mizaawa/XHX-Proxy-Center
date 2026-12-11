@@ -139,7 +139,7 @@ func TestRawChatFlushesFirstVisibleTextAfterThinkingBurst(t *testing.T) {
 			s := OpenAIGatewayService{cfg: rawChatCompletionsTestConfig()}
 			r, err := s.streamRawChatCompletions(c, racoonSSE(reason+space+text+firstDeliveryTail), a, "m", "m", "m", nil, nil, time.Now(), 1)
 			require.NoError(t, err)
-			require.Equal(t, reason+space+text, w.firstOutputFlush)
+			require.Equal(t, reason+space+text, withoutRaccoonLead(t, a, w.firstOutputFlush))
 			require.NotNil(t, r.RawChatFirstTextFlushMs)
 		})
 	}
@@ -247,7 +247,7 @@ func TestRawChatHeartbeatRespectsEventBoundary(t *testing.T) {
 					if open {
 						beat = ": keepalive\n"
 					}
-					require.Equal(t, line+beat+beat, rec.Body.String())
+					require.Equal(t, line+beat+beat, withoutRaccoonLead(t, account, rec.Body.String()))
 					tail := `data: {"choices":[{"index":0,"delta":{"content":"hello"},"finish_reason":"stop"}],"usage":{"prompt_tokens":9,"completion_tokens":1}}` + "\n\ndata: [DONE]\n\n"
 					if open {
 						tail = "\n" + tail
@@ -257,7 +257,7 @@ func TestRawChatHeartbeatRespectsEventBoundary(t *testing.T) {
 					<-finished
 					require.NoError(t, err)
 					require.Equal(t, 1, got.Usage.OutputTokens)
-					require.Equal(t, line+beat+beat+tail, rec.Body.String())
+					require.Equal(t, line+beat+beat+tail, withoutRaccoonLead(t, account, rec.Body.String()))
 					require.Zero(t, *got.FirstTokenMs, "scheduler still sees the first thinking token")
 					require.NotNil(t, got.RawChatFirstTextFlushMs)
 					require.Equal(t, 11000, *got.RawChatFirstTextFlushMs, "text is visible only after the gap")
@@ -298,14 +298,14 @@ func TestRawChatDeferredStopStaysLive(t *testing.T) {
 				_, err := io.WriteString(w, thought+stop)
 				require.NoError(t, err)
 				synctest.Wait()
-				require.Equal(t, thought, rec.Body.String())
+				require.Equal(t, thought, withoutRaccoonLead(t, account, rec.Body.String()))
 				for range 12 {
 					time.Sleep(time.Second)
 					_, err = io.WriteString(w, ": provider active\n\n")
 					require.NoError(t, err)
 					synctest.Wait()
 				}
-				require.Equal(t, thought+strings.Repeat(": keepalive\n\n", 2), rec.Body.String())
+				require.Equal(t, thought+strings.Repeat(": keepalive\n\n", 2), withoutRaccoonLead(t, account, rec.Body.String()))
 				_, err = io.WriteString(w, positive+"data: [DONE]\n\n")
 				require.NoError(t, err)
 				<-finished
@@ -313,7 +313,12 @@ func TestRawChatDeferredStopStaysLive(t *testing.T) {
 				require.Equal(t, 9, r.Usage.InputTokens)
 				require.Equal(t, 1, r.Usage.OutputTokens)
 				require.Nil(t, r.RawChatFirstTextFlushMs)
-				require.Equal(t, thought+strings.Repeat(": keepalive\n\n", 2)+stop+strings.Repeat(": provider active\n\n", 12)+positive+"data: [DONE]\n\n", rec.Body.String())
+				if account.IsRaccoon() {
+					wantStop := strings.Replace(stop, `}]}`, `}],"usage":{"prompt_tokens":9,"completion_tokens":1}}`, 1)
+					require.Equal(t, thought+strings.Repeat(": keepalive\n\n", 2)+wantStop+positive+"data: [DONE]\n\n", withoutRaccoonLead(t, account, rec.Body.String()))
+				} else {
+					require.Equal(t, thought+strings.Repeat(": keepalive\n\n", 2)+stop+strings.Repeat(": provider active\n\n", 12)+positive+"data: [DONE]\n\n", rec.Body.String())
+				}
 			})
 		})
 	}

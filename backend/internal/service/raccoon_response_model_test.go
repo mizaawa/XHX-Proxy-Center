@@ -71,6 +71,9 @@ func TestRaccoonRawChatResponseModel(t *testing.T) {
 					require.NotNil(t, res.FirstTokenMs)
 					require.Equal(t, strings.ReplaceAll(first, "MODEL_FIELD", tc.want), w.firstOutputFlush)
 				}
+				if streaming && a.IsRaccoon() {
+					template = strings.Replace(template, `"finish_reason":"tool_calls"}]}`, `"finish_reason":"tool_calls"}],"usage":`+usage+`}`, 1)
+				}
 				require.Equal(t, strings.ReplaceAll(template, "MODEL_FIELD", tc.want), w.Body.String())
 			})
 		}

@@ -392,6 +392,7 @@ func (s *OpenAIGatewayService) sendCCUpstreamRequest(
 
 // ccStreamScanState 是 scanCCStream 返回的读取状态快照。
 type ccStreamScanState struct {
+	RaccoonOutputCommitted bool
 	// Usage 为 include_usage chunk 中最近一次出现的用量（上游可能重复发送，
 	// 总是保留最新值）；终态事件中的用量由调用方在 finalize 阶段自行覆盖。
 	Usage OpenAIUsage
@@ -424,6 +425,11 @@ func (s *OpenAIGatewayService) scanCCStream(
 	var st ccStreamScanState
 	var raccoonValidation raccoonStreamValidator
 	native := account.IsRaccoon()
+	var nativeMeter raccoonStreamMeter
+	var prelude *raccoonClientStream
+	if native {
+		prelude = raccoonClientState(c)
+	}
 	checkOutcome := native || account.IsOpenAIApiKey()
 	terminal := openAIRawStreamTerminalState{requireUsageTrailer: checkOutcome}
 	var sawReply, sawZeroMeter bool
@@ -460,6 +466,10 @@ func (s *OpenAIGatewayService) scanCCStream(
 		line = applyRawChatCompletionsReasoningCompatSSELine(account, upstreamModel, line)
 		payload, ok := extractOpenAISSEDataLine(line)
 		if !ok {
+			if native && strings.HasPrefix(strings.TrimSpace(line), "{") {
+				st.Err = errRawChatErrorEvent
+				break
+			}
 			// A cascaded gateway may keep the upstream socket active with SSE
 			// comments alone. A local read-idle timer then never fires. Forward
 			// only a rate-limited, constant transport comment, not provider text.
@@ -480,11 +490,11 @@ func (s *OpenAIGatewayService) scanCCStream(
 			}
 		}
 		if native {
-			payload = normalizeRaccoonThinking(payload, st.FirstTokenMs == nil)
 			if err := raccoonValidation.observe(payload); err != nil {
 				st.Err = err
 				break
 			}
+			payload = nativeMeter.merge(normalizeRaccoonThinking(payload))
 		}
 		if payload == "[DONE]" {
 			st.SawDone = true
@@ -534,6 +544,30 @@ func (s *OpenAIGatewayService) scanCCStream(
 				sawReply = raccoonValidation.sawReply
 			} else {
 				_, sawReply = chatPayloadReply(payload)
+			}
+		}
+		if native {
+			st.RaccoonOutputCommitted = raccoonValidation.sawOutput || raccoonValidation.meteredOutput || raccoonValidation.explicitNonStop
+			if st.FirstTokenMs == nil {
+				if lead := prelude.lead(payload, upstreamModel); lead != nil {
+					ms := int(time.Since(startTime).Milliseconds())
+					st.FirstTokenMs = &ms
+					emit(lead)
+				}
+			}
+			// A role/usage-only chunk would otherwise start a Responses/Anthropic
+			// envelope from a failed account. Only the generated text marker is resumable.
+			if !st.RaccoonOutputCommitted {
+				continue
+			}
+			if prelude.id != "" {
+				chunk.ID = prelude.id
+			}
+			if chunk.Usage == nil && nativeMeter.raw != "" {
+				var u apicompat.ChatUsage
+				if json.Unmarshal([]byte(nativeMeter.raw), &u) == nil {
+					chunk.Usage = &u
+				}
 			}
 		}
 		if st.FirstTokenMs == nil && !isOpenAIChatUsageOnlyStreamChunk(payload) {
@@ -610,10 +644,12 @@ func convertedChatHeartbeat(c *gin.Context, headers func(), disconnected *bool) 
 			return
 		}
 		headers()
-		if _, err := c.Writer.WriteString(": keepalive\n\n"); err != nil {
+		n, err := c.Writer.WriteString(": keepalive\n\n")
+		if err != nil {
 			*disconnected = true
 			return
 		}
+		recordOpenAIStreamKeepaliveBytes(c, n)
 		c.Writer.Flush()
 	}
 }
@@ -665,6 +701,9 @@ func (s *OpenAIGatewayService) readCCUpstreamJSONResponse(
 
 	if account.IsRaccoon() {
 		if err := validateRaccoonJSONResponse(respBody); err != nil {
+			if retry := raccoonEmptyFailover(c, account, resp.Header.Get("x-request-id"), err, false, false); retry != nil {
+				return nil, OpenAIUsage{}, retry
+			}
 			writeError(c, http.StatusBadGateway, "api_error", err.Error())
 			return nil, OpenAIUsage{}, err
 		}

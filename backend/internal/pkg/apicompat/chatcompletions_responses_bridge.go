@@ -2246,11 +2246,20 @@ func closeChatToolItems(state *ChatCompletionsToResponsesStreamState) []Response
 }
 
 func (state *ChatCompletionsToResponsesStreamState) chatOutput() []ResponsesOutput {
-	var outputs []ResponsesOutput
+	// Use the same indices and item IDs clients have already received. A
+	// thinking-start text marker can open the message before the reasoning item.
+	outputs := make([]ResponsesOutput, state.nextOutputIndex)
+	put := func(idx int, v ResponsesOutput) {
+		if idx >= 0 && idx < len(outputs) {
+			outputs[idx] = v
+		} else {
+			outputs = append(outputs, v)
+		}
+	}
 	if state.Reasoning.Len() > 0 {
-		outputs = append(outputs, ResponsesOutput{
+		put(state.ReasoningIndex, ResponsesOutput{
 			Type: "reasoning",
-			ID:   generateItemID(),
+			ID:   state.ReasoningItemID,
 			Summary: []ResponsesSummary{{
 				Type: "summary_text",
 				Text: state.Reasoning.String(),
@@ -2258,7 +2267,11 @@ func (state *ChatCompletionsToResponsesStreamState) chatOutput() []ResponsesOutp
 		})
 	}
 	if state.MessageItemID != "" || len(state.ToolCalls) == 0 {
-		outputs = append(outputs, ResponsesOutput{
+		idx := state.MessageIndex
+		if state.MessageItemID == "" {
+			idx = state.nextOutputIndex
+		} // no streamed item; append the legacy empty fallback message
+		put(idx, ResponsesOutput{
 			Type: "message",
 			ID:   nonEmpty(state.MessageItemID, generateItemID()),
 			Role: "assistant",
@@ -2269,9 +2282,8 @@ func (state *ChatCompletionsToResponsesStreamState) chatOutput() []ResponsesOutp
 			Status: "completed",
 		})
 	}
-	for i := 0; i < len(state.ToolCalls); i++ {
-		toolCall, ok := state.ToolCalls[i]
-		if !ok || toolCall == nil {
+	for i, toolCall := range state.ToolCalls {
+		if toolCall == nil {
 			continue
 		}
 		arguments := toolCall.Function.Arguments
@@ -2279,9 +2291,9 @@ func (state *ChatCompletionsToResponsesStreamState) chatOutput() []ResponsesOutp
 			arguments = "{}"
 		}
 		if state.toolIsCustom[i] {
-			outputs = append(outputs, ResponsesOutput{
+			put(state.ToolOutputIndex[i], ResponsesOutput{
 				Type:   "custom_tool_call",
-				ID:     generateItemID(),
+				ID:     state.ToolItemIDs[i],
 				CallID: toolCall.ID,
 				Name:   customNameForStreamTool(state, toolCall.Function.Name),
 				Input:  extractCustomToolCallInput(arguments),
@@ -2290,9 +2302,9 @@ func (state *ChatCompletionsToResponsesStreamState) chatOutput() []ResponsesOutp
 			continue
 		}
 		if state.toolIsToolSearch[i] {
-			outputs = append(outputs, ResponsesOutput{
+			put(state.ToolOutputIndex[i], ResponsesOutput{
 				Type:      "tool_search_call",
-				ID:        generateItemID(),
+				ID:        state.ToolItemIDs[i],
 				CallID:    toolCall.ID,
 				Arguments: arguments,
 				Status:    "completed",
@@ -2303,9 +2315,9 @@ func (state *ChatCompletionsToResponsesStreamState) chatOutput() []ResponsesOutp
 		if ns, ok := state.toolNamespace[i]; ok {
 			name, namespace = ns.Name, ns.Namespace
 		}
-		outputs = append(outputs, ResponsesOutput{
+		put(state.ToolOutputIndex[i], ResponsesOutput{
 			Type:      "function_call",
-			ID:        generateItemID(),
+			ID:        state.ToolItemIDs[i],
 			CallID:    toolCall.ID,
 			Name:      name,
 			Namespace: namespace,

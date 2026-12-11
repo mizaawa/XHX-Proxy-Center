@@ -26,7 +26,7 @@ func TestRaccoonRawSemanticFirstToken(t *testing.T) {
 	}{
 		{"role only", `{"role":"assistant","content":""}`, `{"prompt_tokens":0,"completion_tokens":0}`, false, true},
 		{"empty reasoning", `{"reasoning_content":""}`, `{"prompt_tokens":0}`, false, true},
-		{"input accounted only", `{"role":"assistant"}`, `{"prompt_tokens":11,"completion_tokens":0}`, false, false},
+		{"input accounted only", `{"role":"assistant"}`, `{"prompt_tokens":11,"completion_tokens":0}`, false, true},
 		{"reasoning", `{"reasoning_content":"thinking"}`, `{"prompt_tokens":11,"completion_tokens":2}`, true, false},
 		{"visible answer", `{"content":"OK"}`, `{"prompt_tokens":11,"completion_tokens":1}`, true, false},
 		{"refusal", `{"refusal":"unavailable"}`, `{"prompt_tokens":11,"completion_tokens":1}`, true, false},

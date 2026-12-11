@@ -2,6 +2,7 @@ package service
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -343,9 +344,17 @@ func (s *OpenAIGatewayService) streamRawChatCompletions(
 	refusalDetector := newOpenAIChatSilentRefusalDetector(requestBodyLen)
 	var lastWireUsage string
 	var raccoonValidation raccoonStreamValidator
+	var nativeMeter raccoonStreamMeter
+	var stops raccoonPendingStops
+	var trailingUsage string
+	var prelude *raccoonClientStream
+	skipSeparator := false
 	var streamErr error
 	pendingBytes := 0
 	isRaccoon := account.IsRaccoon()
+	if isRaccoon {
+		prelude = raccoonClientState(c)
+	}
 	clientModel := chatClientResponseModel(c, account, originalModel)
 	semanticStream := isRaccoon || account.IsOpenAIApiKey()
 	terminal := openAIRawStreamTerminalState{requireUsageTrailer: semanticStream}
@@ -424,7 +433,11 @@ func (s *OpenAIGatewayService) streamRawChatCompletions(
 		if semanticStream {
 			canRelease = firstTokenMs != nil || usage != (OpenAIUsage{}) || terminal.permitsEmpty
 		}
-		if holdUnconfirmedStop || (!clientOutputStarted && !canRelease) {
+		deferMetadata := !clientOutputStarted && !canRelease
+		if isRaccoon {
+			deferMetadata = !raccoonValidation.sawOutput && !terminal.sawDone && !terminal.permitsEmpty
+		}
+		if holdUnconfirmedStop || deferMetadata {
 			pendingBytes += len(line) + 1
 			if semanticStream && (pendingBytes > 64<<10 || len(pendingLines) >= 1024) {
 				streamErr = errors.New("unconfirmed chat stream metadata exceeds limit")
@@ -445,15 +458,35 @@ func (s *OpenAIGatewayService) streamRawChatCompletions(
 
 	for streamErr == nil && scanner.Scan() {
 		line := scanner.Text()
+		if skipSeparator {
+			skipSeparator = false
+			if line == "" {
+				continue
+			}
+		}
+		if isRaccoon && len(stops.frames) > 0 && strings.HasPrefix(line, ":") {
+			if pingInterval > 0 && time.Since(lastTransportPing) >= pingInterval {
+				ping()
+			}
+			skipSeparator = true
+			continue
+		}
 		if event, ok := extractOpenAISSEEventLine(line); semanticStream && ok && strings.TrimSpace(event) == "error" {
 			streamErr = errRawChatErrorEvent
 			break
 		}
+		if isRaccoon && strings.HasPrefix(strings.TrimSpace(line), "{") {
+			streamErr = errRawChatErrorEvent
+			break
+		} // Bare JSON is not an empty SSE response.
 		refusalDetector.ObserveSSELine(line)
 		if payload, ok := extractOpenAISSEDataLine(line); ok {
 			trimmedPayload := strings.TrimSpace(payload)
 			if isRaccoon {
-				if normalized := normalizeRaccoonThinking(payload, firstTokenMs == nil); normalized != payload {
+				if streamErr = raccoonValidation.observe(trimmedPayload); streamErr != nil {
+					break
+				}
+				if normalized := nativeMeter.merge(normalizeRaccoonThinking(payload)); normalized != payload {
 					line = line[:len(line)-len(payload)] + normalized
 					payload, trimmedPayload = normalized, strings.TrimSpace(normalized)
 				}
@@ -461,8 +494,24 @@ func (s *OpenAIGatewayService) streamRawChatCompletions(
 					elapsed := int(time.Since(startTime).Milliseconds())
 					firstDataMs = &elapsed
 				}
-				if streamErr = raccoonValidation.observe(trimmedPayload); streamErr != nil {
-					break
+				if firstTokenMs == nil && trimmedPayload != "[DONE]" {
+					if lead := prelude.lead(payload, clientModel); lead != nil {
+						raw, e := json.Marshal(lead)
+						if e != nil {
+							streamErr = e
+							break
+						}
+						ms := int(time.Since(startTime).Milliseconds())
+						firstTokenMs = &ms
+						writeNow("data: " + string(raw))
+						writeNow("")
+						flushToClient()
+						if !clientDisconnected {
+							elapsed := int(time.Since(startTime).Milliseconds())
+							firstOutputFlushMs = &elapsed
+							flushFirstEvent = false
+						}
+					}
 				}
 			}
 			terminal.ObserveDataLine(trimmedPayload)
@@ -507,7 +556,7 @@ func (s *OpenAIGatewayService) streamRawChatCompletions(
 				// An eager client may treat finish_reason as final and never see a later
 				// error. Forward thinking live; hold only the uncertain stop / zero
 				// trailer until an answer, metering or the protocol boundary decides it.
-				if semanticStream && !holdUnconfirmedStop && !sawReply && !terminal.permitsEmpty && usage == (OpenAIUsage{}) &&
+				if !isRaccoon && semanticStream && !holdUnconfirmedStop && !sawReply && !terminal.permitsEmpty && usage == (OpenAIUsage{}) &&
 					(terminal.sawFinishReason || (usageOnlyChunk && sawZeroMeter)) {
 					holdUnconfirmedStop = true
 					lastTransportPing = time.Now()
@@ -530,6 +579,51 @@ func (s *OpenAIGatewayService) streamRawChatCompletions(
 
 		if isRaccoon {
 			line = rewriteRaccoonChatChunkModel(line, clientModel)
+			if p, ok := extractOpenAISSEDataLine(line); ok {
+				if p == "[DONE]" { // Validator accepted the entire attempt. Publish at most one metering trailer.
+					for _, stop := range stops.frames {
+						if nativeMeter.raw != "" {
+							stop, _ = sjson.SetRaw(stop, "usage", nativeMeter.raw)
+						}
+						writeLine("data: " + stop)
+						writeLine("")
+					}
+					if trailingUsage != "" {
+						writeLine(trailingUsage)
+						writeLine("")
+					}
+				} else {
+					if id := gjson.Get(p, "id").Str; prelude.id != "" && id != "" && id != prelude.id {
+						fixed, _ := sjson.Set(p, "id", prelude.id)
+						line = line[:len(line)-len(p)] + fixed
+						p = fixed
+					}
+					if terminal.sawFinishReason && (!gjson.Get(p, "usage").IsObject() || usage.OutputTokens <= 0) {
+						wasPending := len(stops.frames) > 0
+						live, e := stops.hold(p)
+						if e != nil {
+							streamErr = e
+							break
+						}
+						if !wasPending && len(stops.frames) > 0 {
+							lastTransportPing = time.Now()
+						}
+						if live == "" {
+							skipSeparator = true
+							continue
+						}
+						if live != p {
+							line = line[:len(line)-len(p)] + live
+							p = live
+						}
+					}
+					if isOpenAIChatUsageOnlyStreamChunk(p) && len(stops.frames) > 0 {
+						trailingUsage = line
+						skipSeparator = true
+						continue
+					}
+				}
+			}
 		} else {
 			line = s.replaceModelInSSELine(line, upstreamModel, originalModel)
 		}
@@ -604,6 +698,9 @@ func (s *OpenAIGatewayService) streamRawChatCompletions(
 		}
 	}
 	if streamErr != nil {
+		if retry := raccoonEmptyFailover(c, account, requestID, streamErr, raccoonValidation.sawOutput || raccoonValidation.meteredOutput || raccoonValidation.explicitNonStop, clientAborted); retry != nil {
+			return nil, retry
+		}
 		if errors.Is(streamErr, errRawChatEmptyStream) && !clientOutputStarted && refusalDetector.IsSilentRefusal() {
 			return nil, newOpenAISilentRefusalFailoverError(c, account, requestID)
 		}
@@ -742,6 +839,9 @@ func (s *OpenAIGatewayService) bufferRawChatCompletions(
 	}
 	if account.IsRaccoon() {
 		if err := validateRaccoonJSONResponse(respBody); err != nil {
+			if retry := raccoonEmptyFailover(c, account, requestID, err, false, false); retry != nil {
+				return nil, retry
+			}
 			writeChatCompletionsError(c, http.StatusBadGateway, "api_error", err.Error())
 			return nil, err
 		}

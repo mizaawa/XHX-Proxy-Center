@@ -222,6 +222,14 @@ func (s *OpenAIGatewayService) streamChatCompletionsAsAnthropic(
 
 	clientModel := chatClientResponseModel(c, account, compositeClientModel(c.Request.Context(), originalModel))
 	anthropicState := apicompat.NewChatCompletionsToAnthropicStreamState(clientModel)
+	if account.IsRaccoon() {
+		p := raccoonClientState(c)
+		if p.id != "" && p.messages != nil {
+			anthropicState = p.messages
+		} else {
+			p.messages = anthropicState
+		}
+	}
 	clientDisconnected := false
 	checkOutcome := account.IsRaccoon() || account.IsOpenAIApiKey()
 	var firstTextFlushMs *int
@@ -282,6 +290,9 @@ func (s *OpenAIGatewayService) streamChatCompletionsAsAnthropic(
 	if scan.Err != nil {
 		if !checkOutcome {
 			return result(), fmt.Errorf("stream usage incomplete: %w", scan.Err)
+		}
+		if retry := raccoonEmptyFailover(c, account, requestID, scan.Err, scan.RaccoonOutputCommitted, clientDisconnected); retry != nil {
+			return nil, retry
 		}
 		err := failConvertedChatStream(c, account, requestID, scan.Err, clientDisconnected, func(_, message string) {
 			writeAnthropicError(c, http.StatusBadGateway, "api_error", message)

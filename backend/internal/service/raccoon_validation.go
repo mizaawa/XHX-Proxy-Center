@@ -88,51 +88,27 @@ func chatPayloadHasOutput(payload string) bool {
 	return false
 }
 
-// normalizeRaccoonThinking bridges the native Chat stream to the reasoning
-// field understood by all three client protocols. Only an explicit upstream
-// start can supply a one-space reasoning delta; role, headers, usage, and an
-// empty reasoning placeholder are not evidence that generation has begun.
-func normalizeRaccoonThinking(payload string, beforeFirstOutput bool) string {
-	if !strings.Contains(payload, `"thinking"`) && !strings.Contains(payload, `"reasoning"`) &&
-		!strings.Contains(payload, `"reasoning_summary"`) && !strings.Contains(payload, `"thinking_start"`) && !strings.Contains(payload, `"reasoning_start"`) {
+// Preserve provider reasoning, but do not manufacture a reasoning token for a
+// start notification. Its client-visible text marker is emitted separately.
+func normalizeRaccoonThinking(payload string) string {
+	if !strings.Contains(payload, `"thinking"`) && !strings.Contains(payload, `"reasoning"`) && !strings.Contains(payload, `"reasoning_summary"`) {
 		return payload
 	}
 	for i, choice := range gjson.Get(payload, "choices").Array() {
-		delta := choice.Get("delta")
-		canonical := delta.Get("reasoning_content")
-		if !delta.IsObject() || (canonical.Type != gjson.Null && (canonical.Type != gjson.String || canonical.Str != "")) {
+		d := choice.Get("delta")
+		if !d.IsObject() || d.Get("reasoning_content").Str != "" {
 			continue
 		}
-		var text string
 		for _, key := range []string{"reasoning", "thinking", "reasoning_summary"} {
-			if v := delta.Get(key); v.Type == gjson.String && v.Str != "" {
-				text = v.Str
+			if v := d.Get(key); v.Type == gjson.String && v.Str != "" {
+				if fixed, e := sjson.Set(payload, "choices."+strconv.Itoa(i)+".delta.reasoning_content", v.Str); e == nil {
+					payload = fixed
+				}
 				break
-			}
-		}
-		if text == "" && beforeFirstOutput && choice.Get("finish_reason").String() == "" && !chatMessageHasOutput(delta) {
-			kind := delta.Get("type").Str
-			if kind == "thinking_start" || kind == "reasoning_start" || delta.Get("thinking").Type == gjson.True {
-				text = " " // never inject into answer text or tool arguments
-				beforeFirstOutput = false
-			}
-		}
-		if text != "" && gjson.Valid(payload) {
-			if fixed, err := sjson.Set(payload, "choices."+strconv.Itoa(i)+".delta.reasoning_content", text); err == nil {
-				payload = fixed
 			}
 		}
 	}
 	return payload
-}
-
-func raccoonHasUsage(u *apicompat.ChatUsage) bool {
-	return u != nil && (u.PromptTokens > 0 || u.CompletionTokens > 0 || u.TotalTokens > 0)
-}
-
-func hasReportedChatUsage(raw gjson.Result) bool {
-	u, ok := openAIUsageFromGJSON(raw)
-	return ok && (u.InputTokens > 0 || u.OutputTokens > 0 || u.CacheReadInputTokens > 0 || u.CacheCreationInputTokens > 0)
 }
 
 type raccoonToolParts struct {
@@ -140,11 +116,11 @@ type raccoonToolParts struct {
 	args     strings.Builder
 }
 type raccoonStreamValidator struct {
-	tools                                map[[2]int]*raccoonToolParts
-	finished                             map[int]bool
-	bytes                                int
-	sawOutput, sawUsage, explicitNonStop bool
-	sawReply, sawVisibleText             bool
+	tools                                     map[[2]int]*raccoonToolParts
+	finished                                  map[int]bool
+	bytes                                     int
+	sawOutput, meteredOutput, explicitNonStop bool
+	sawReply, sawVisibleText                  bool
 }
 
 func raccoonValidToolArguments(raw string) bool {
@@ -169,15 +145,16 @@ func (v *raccoonStreamValidator) observe(payload string) error {
 	if json.Unmarshal([]byte(payload), &chunk) != nil || chunk == nil {
 		return errors.New("invalid Raccoon stream chunk")
 	}
-	if (len(chunk.Error) != 0 && string(chunk.Error) != "null") || chunk.Type == "error" {
+	if (len(chunk.Error) != 0 && string(chunk.Error) != "null") || chunk.Type == "error" || gjson.Get(payload, "code").Int() != 0 {
 		return errRawChatErrorEvent
 	}
 	if v.tools == nil {
 		v.tools = make(map[[2]int]*raccoonToolParts)
 		v.finished = make(map[int]bool)
 	}
-	if !v.sawUsage && chunk.Usage != nil {
-		v.sawUsage = raccoonHasUsage(chunk.Usage) || hasReportedChatUsage(gjson.Get(payload, "usage"))
+	if !v.meteredOutput && chunk.Usage != nil {
+		u, _ := openAIUsageFromGJSON(gjson.Get(payload, "usage"))
+		v.meteredOutput = u.OutputTokens > 0
 	}
 	if !v.sawVisibleText {
 		text, reply := chatPayloadReply(payload)
@@ -185,7 +162,14 @@ func (v *raccoonStreamValidator) observe(payload string) error {
 		v.sawReply = v.sawReply || reply
 	}
 	if !v.sawOutput {
-		v.sawOutput = v.sawReply || chatPayloadHasOutput(payload)
+		v.sawOutput = v.sawReply
+		for _, c := range gjson.Get(payload, "choices").Array() {
+			for _, k := range []string{"reasoning_content", "reasoning", "thinking", "reasoning_summary"} {
+				if strings.TrimSpace(c.Get("delta").Get(k).Str) != "" {
+					v.sawOutput = true
+				}
+			}
+		}
 	}
 	for _, choice := range chunk.Choices {
 		if _, ok := v.finished[choice.Index]; !ok {
@@ -233,27 +217,36 @@ func (v *raccoonStreamValidator) validateTools(choice int) error {
 }
 func (v *raccoonStreamValidator) finish() error {
 	if len(v.finished) == 0 {
-		return errors.New("received a Raccoon stream with no choices")
+		return errRaccoonEmptyCompletion
 	}
 	for choice, done := range v.finished {
 		if !done {
+			if !v.sawOutput && !v.meteredOutput && len(v.tools) == 0 {
+				return errRaccoonEmptyCompletion
+			}
 			return errors.New("incomplete Raccoon stream: missing finish_reason")
 		}
 		if err := v.validateTools(choice); err != nil {
 			return err
 		}
 	}
-	if !v.sawReply && !v.sawUsage && !v.explicitNonStop {
+	if !v.sawReply && !v.meteredOutput && !v.explicitNonStop {
 		return errRaccoonEmptyCompletion
 	}
 	return nil
 }
 func validateRaccoonJSONResponse(raw []byte) error {
 	var response apicompat.ChatCompletionsResponse
-	if json.Unmarshal(raw, &response) != nil || len(response.Choices) == 0 {
+	if json.Unmarshal(raw, &response) != nil || gjson.GetBytes(raw, "error").Type != gjson.Null || gjson.GetBytes(raw, "code").Int() != 0 {
 		return errors.New("invalid Raccoon response")
 	}
-	if !raccoonHasUsage(response.Usage) && !hasReportedChatUsage(gjson.GetBytes(raw, "usage")) {
+	if len(response.Choices) == 0 {
+		if u, _ := openAIUsageFromGJSON(gjson.GetBytes(raw, "usage")); u.OutputTokens <= 0 && gjson.GetBytes(raw, "choices").IsArray() {
+			return errRaccoonEmptyCompletion
+		}
+		return errors.New("invalid Raccoon response: missing choices")
+	}
+	if u, _ := openAIUsageFromGJSON(gjson.GetBytes(raw, "usage")); u.OutputTokens <= 0 {
 		meaningful := false
 		for _, choice := range gjson.GetBytes(raw, "choices").Array() {
 			reason := choice.Get("finish_reason").String()

@@ -172,11 +172,26 @@ func TestRaccoonThinkingFirstTokenInUsageLog(t *testing.T) {
 					delta := func(d string) string { return `data: {"choices":[{"index":0,"delta":` + d + `}]}` + "\n\n" }
 					time.Sleep(time.Second)
 					write(": ping\n\n" + delta(`{"role":"assistant","reasoning_content":null}`) + "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":1}}\n\n")
+					clientText := func() string {
+						var out strings.Builder
+						for line := range strings.SplitSeq(w.Body.String(), "\n") {
+							if p, ok := extractOpenAISSEDataLine(line); ok {
+								out.WriteString(fixtureClientText(route, p))
+							}
+						}
+						return out.String()
+					}
+					require.Empty(t, clientText(), "no marker on role/usage/keepalive alone")
 					time.Sleep(time.Second)
 					write(delta(tc.delta))
 					if tc.reasoning == " " {
 						write(delta(tc.delta))
 					} // repeat notifications aren't extra output
+					if a.IsRaccoon() && tc.reasoning != "" {
+						require.Equal(t, " ", clientText())
+					} else {
+						require.Empty(t, clientText())
+					}
 					var early []string
 					for line := range strings.SplitSeq(w.Body.String(), "\n") {
 						p, ok := extractOpenAISSEDataLine(line)
@@ -200,7 +215,7 @@ func TestRaccoonThinkingFirstTokenInUsageLog(t *testing.T) {
 							early = append(early, v.Str)
 						}
 					}
-					if tc.reasoning != "" {
+					if tc.reasoning != "" && tc.reasoning != " " {
 						require.Equal(t, []string{tc.reasoning}, early)
 						require.True(t, w.Flushed)
 					} else {

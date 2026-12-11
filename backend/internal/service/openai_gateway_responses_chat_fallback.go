@@ -234,6 +234,14 @@ func (s *OpenAIGatewayService) streamChatCompletionsAsResponses(
 	writeStreamHeaders := s.newStreamHeaderWriter(c, resp.Header)
 
 	state := apicompat.NewChatCompletionsToResponsesStreamState(chatClientResponseModel(c, account, originalModel))
+	if account.IsRaccoon() {
+		p := raccoonClientState(c)
+		if p.id != "" && p.responses != nil {
+			state = p.responses
+		} else {
+			p.responses = state
+		}
+	}
 	state.CustomTools = customTools
 	state.FunctionTools = functionTools
 	state.ToolSearchDeclared = toolSearch
@@ -306,6 +314,9 @@ func (s *OpenAIGatewayService) streamChatCompletionsAsResponses(
 	if scan.Err != nil {
 		if !checkOutcome {
 			return result(), fmt.Errorf("stream usage incomplete: %w", scan.Err)
+		}
+		if retry := raccoonEmptyFailover(c, account, requestID, scan.Err, scan.RaccoonOutputCommitted, clientDisconnected); retry != nil {
+			return nil, retry
 		}
 		err := failConvertedChatStream(c, account, requestID, scan.Err, clientDisconnected, func(code, message string) {
 			if !c.Writer.Written() {

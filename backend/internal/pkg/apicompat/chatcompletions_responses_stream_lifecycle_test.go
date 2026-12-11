@@ -314,3 +314,25 @@ func TestStream_SSEWireComplete(t *testing.T) {
 	require.True(t, strings.Contains(addedLine, `"arguments":""`), "added line missing arguments: %s", addedLine)
 	require.Contains(t, addedLine, `"call_id":"call_a"`)
 }
+
+// A visible start marker opens output[0] before provider reasoning. Never
+// renumber these items or mint different IDs in the terminal snapshot.
+func TestStream_TextLeadKeepsOutputIndicesAndIDs(t *testing.T) {
+	state := NewChatCompletionsToResponsesStreamState("fixture")
+	lead, thought, answer := " ", "thinking", "answer"
+	var ids []string
+	for _, d := range []ChatDelta{{Content: &lead}, {ReasoningContent: &thought}, {Content: &answer}} {
+		for _, e := range ChatCompletionsChunkToResponsesEvents(&ChatCompletionsChunk{Choices: []ChatChunkChoice{{Delta: d}}}, state) {
+			if e.Type == "response.output_item.added" {
+				require.Equal(t, len(ids), e.OutputIndex)
+				ids = append(ids, e.Item.ID)
+			}
+		}
+	}
+	events := FinalizeChatCompletionsResponsesStream(state)
+	final := events[len(events)-1].Response.Output
+	require.Len(t, final, 2)
+	require.Equal(t, ids, []string{final[0].ID, final[1].ID})
+	require.Equal(t, " answer", final[0].Content[0].Text)
+	require.Equal(t, thought, final[1].Summary[0].Text)
+}
