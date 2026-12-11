@@ -227,3 +227,5 @@ Chat 的 `thinking.budget_tokens` 直接映射：≤1024 → `level_2`，≤4096
 **3. 首帧不再注入空格。** `raccoonClientStream` 的首个客户端事件改为标准 `role=assistant`、无内容的 Chat 增量；随后按协议下发上游真实的 `reasoning_content`、`response.reasoning_summary_text.delta` 或 `thinking_delta`，正文严格等于模型输出。只读正文的客户端仍会等正文，网关不伪造思考进度；工具调用、计量和停止帧行为不变。
 
 回归覆盖：`go test ./internal/pkg/raccoonoauth` 校验档位、原生别名、冲突错误和未知模型原样透传；`raccoon_session_test.go` 校验会话稳定、账号/凭证/首条消息隔离、显式头、Codex metadata、工具结果不改变轮次以及 dispatch 实际出站头；`TestRaccoonClientReasoningBeforeAnswer` 和 `TestRaccoonNativeReasoningBeforeAnswer` 校验三个协议都先收到真实推理再放行正文，且正文没有前导空格。以上均为本机 HTTP 模拟，不衡量商汤模型速度。
+
+v0.2.45 只修正 CI 的静态检查（十六进制判断的 De Morgan 写法）和一个仍期待前导空格的旧测试断言；运行行为与 v0.2.44 相同，以 v0.2.45 作为发布版本。

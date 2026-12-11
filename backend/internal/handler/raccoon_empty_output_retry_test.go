@@ -161,7 +161,7 @@ func TestRaccoonEmptyRetryScheduleSevenOfTen(t *testing.T) {
 				if route != "chat/completions" {
 					require.Equal(t, 1, starts)
 				}
-				require.Equal(t, " answer", text)
+				require.Equal(t, "answer", text, "the role-only opener must not inject a leading space")
 				require.Equal(t, 1, ends)
 				require.EqualValues(t, 4, output)
 				require.Len(t, ledger.logs, request+1)

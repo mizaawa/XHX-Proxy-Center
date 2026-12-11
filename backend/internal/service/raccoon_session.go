@@ -106,7 +106,7 @@ func raccoonMetadataUserSession(metadata json.RawMessage) string {
 	}
 	for i := 0; i < len(device); i++ {
 		c := device[i]
-		if !(c >= '0' && c <= '9' || c >= 'a' && c <= 'f' || c >= 'A' && c <= 'F') {
+		if (c < '0' || c > '9') && (c < 'a' || c > 'f') && (c < 'A' || c > 'F') {
 			return ""
 		}
 	}
