@@ -1549,6 +1549,7 @@ export interface RaccoonTokenUsage {
 export interface AccountUsageInfo {
   raccoon_token_usage?: RaccoonTokenUsage
   raccoon_stale?: boolean
+  raccoon_points_cached?: boolean
   raccoon_points?: RaccoonPointsBalance
 
   source?: 'passive' | 'active'

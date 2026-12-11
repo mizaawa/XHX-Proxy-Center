@@ -19,6 +19,9 @@
       <div class="h-full rounded-full transition-[width]" :class="progress.percent >= 80 ? 'bg-amber-500' : 'bg-emerald-500'" :style="{ width: progress.percent + '%' }"></div>
     </div>
     <div v-else role="status" class="truncate text-[10px] text-amber-600 dark:text-amber-400" :title="statusText">{{ statusText }}</div>
+    <div v-if="points && (usage?.raccoon_points_cached || error)" class="text-[10px] leading-4 text-amber-600 dark:text-amber-400" data-testid="cached-points">
+      {{ t('admin.accounts.usageWindow.raccoonCachedPoints') }}<template v-if="usage?.updated_at"> · <time :datetime="usage.updated_at">{{ formatDateTime(usage.updated_at) }}</time></template>
+    </div>
     <dl class="grid grid-cols-2 gap-x-3 gap-y-1.5" data-testid="raccoon-metrics">
       <div class="min-w-0" :title="pointsHint">
         <dt class="text-[10px] leading-4 text-gray-400">{{ t('admin.accounts.usageWindow.raccoonUsedPoints') }}</dt>
@@ -85,6 +88,16 @@ const warnings = computed(() => [
 ].filter(Boolean).join(' · '))
 const pointsHint = computed(() => {
   const lines = [`${t('admin.accounts.usageWindow.raccoonUsedPoints')}: ${number(progress.value?.used)} · ${t('admin.accounts.usageWindow.raccoonRemainingPoints')}: ${number(points.value?.available_points)}`, t('admin.accounts.usageWindow.raccoonFormula'), t('admin.accounts.usageWindow.raccoonBalanceHint')]
+  const balance = points.value
+  if (balance) {
+    for (const [label, value] of [
+      ['raccoonDaily', balance.daily_points], ['raccoonMonthly', balance.monthly_points],
+      ['raccoonReward', balance.reward_points], ['raccoonTopup', balance.topup_points],
+      ['raccoonEnterprise', balance.enterprise_topup_points], ['raccoonChargeable', balance.total_chargeable_points]
+    ] as const) {
+      if (valid(value)) lines.push(`${t('admin.accounts.usageWindow.' + label)}: ${number(value)}`)
+    }
+  }
   if (props.usage?.updated_at) lines.push(formatDateTime(props.usage.updated_at))
   if (points.value?.usage_window_start && points.value.usage_window_end) lines.push(`${formatDateTime(points.value.usage_window_start)} — ${formatDateTime(points.value.usage_window_end)}`)
   return lines.join('\n')

@@ -37,9 +37,6 @@ func (s *AccountUsageService) getRaccoonUsage(ctx context.Context, a *Account, f
 	if a.Type != AccountTypeOAuth || a.ID <= 0 {
 		return nil, fmt.Errorf("raccoon usage requires a saved OAuth account")
 	}
-	if s.raccoonGateway == nil {
-		return nil, fmt.Errorf("raccoon usage service unavailable")
-	}
 	// Status changes invalidate freshness, not the identity that owns the last balance.
 	unavailable := raccoonUsageUnavailableCode(a)
 	raw, err := json.Marshal([]any{a.Credentials, a.ProxyID, a.Proxy})
@@ -47,6 +44,7 @@ func (s *AccountUsageService) getRaccoonUsage(ctx context.Context, a *Account, f
 		return nil, fmt.Errorf("invalid Raccoon usage identity")
 	}
 	key := sha256.Sum256(raw)
+	scope := raccoonPointsScope(a, a.GetCredential("access_token"))
 	load := func() *raccoonUsageCacheEntry {
 		if s.cache != nil {
 			if value, ok := s.cache.raccoonCache.Load(a.ID); ok {
@@ -73,7 +71,10 @@ func (s *AccountUsageService) getRaccoonUsage(ctx context.Context, a *Account, f
 		}
 		if entry.usage.RaccoonPoints != nil || entry.usage.RaccoonTokenUsage != nil {
 			copy := *entry.usage
-			copy.RaccoonStale = copy.RaccoonStale || time.Since(entry.at) >= raccoonUsageRefreshInterval
+			if time.Since(entry.at) >= raccoonUsageRefreshInterval {
+				copy.RaccoonStale = true
+				copy.RaccoonPointsCached = copy.RaccoonPoints != nil
+			}
 			return &copy
 		}
 		return nil
@@ -81,32 +82,41 @@ func (s *AccountUsageService) getRaccoonUsage(ctx context.Context, a *Account, f
 	if value := cached(); value != nil {
 		return value, nil
 	}
+	// A cold card can show the durable snapshot while the startup worker is
+	// probing. Do not put this read into the error backoff or block a manual refresh.
+	if !force && unavailable == "" && load() == nil {
+		if disk := s.loadRaccoonPoints(ctx, a.ID, scope); disk != nil {
+			info := &UsageInfo{Source: "passive"}
+			disk.applyCached(info)
+			s.attachRaccoonTokenUsage(ctx, a.ID, info, nil)
+			return info, nil
+		}
+	}
 	fetch := func() (*UsageInfo, error) {
 		if value := cached(); value != nil {
 			return value, nil
 		}
 		previous := load()
-		usage := s.fetchRaccoonUsage(ctx, a)
-		if previous != nil && previous.usage.RaccoonPoints != nil && (usage.RaccoonPoints == nil || (!usage.RaccoonPoints.UsageComplete && previous.usage.RaccoonPoints.UsageComplete)) {
-			// Keep the complete used/remaining pair from one observation; never
-			// combine a fresh remaining balance with an old used-points total.
-			usage.RaccoonPoints = previous.usage.RaccoonPoints
-			usage.UpdatedAt = previous.usage.UpdatedAt
-			usage.RaccoonStale = true
-		}
-		if s.usageLogRepo != nil {
-			statsCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
-			now := time.Now().UTC()
-			stats, statsErr := s.usageLogRepo.GetAccountStatsAggregated(statsCtx, a.ID, time.Time{}, now)
-			cancel()
-			if statsErr == nil && stats != nil && stats.TotalOutputTokens >= 0 && stats.TotalCacheCreationTokens >= 0 && stats.TotalCacheReadTokens >= 0 {
-				usage.RaccoonTokenUsage = &RaccoonTokenUsage{OutputTokens: stats.TotalOutputTokens, CacheCreationTokens: stats.TotalCacheCreationTokens, CacheReadTokens: stats.TotalCacheReadTokens, Source: "local_usage_logs", UpdatedAt: now}
-			} else if previous != nil && previous.usage.RaccoonTokenUsage != nil {
-				usage.RaccoonTokenUsage = previous.usage.RaccoonTokenUsage
-				usage.RaccoonStale = true
+		usage, observedScope := s.fetchRaccoonUsage(ctx, a)
+		live := raccoonSnapshotOf(usage)
+		best := live
+		if live == nil || !live.Points.UsageComplete {
+			if previous != nil && observedScope == scope {
+				if old := raccoonSnapshotOf(previous.usage); old.preferredTo(best) {
+					best = old
+				}
+			}
+			if disk := s.loadRaccoonPoints(ctx, a.ID, observedScope); disk.preferredTo(best) {
+				best = disk
 			}
 		}
-		if s.cache != nil {
+		if best != live {
+			best.applyCached(usage)
+		} else if live != nil {
+			s.saveRaccoonPoints(ctx, a.ID, observedScope, live)
+		}
+		s.attachRaccoonTokenUsage(ctx, a.ID, usage, previous)
+		if s.cache != nil && observedScope == scope {
 			s.cache.raccoonCache.Store(a.ID, &raccoonUsageCacheEntry{key: key, usage: usage, at: time.Now(), unavailable: unavailable})
 		}
 		return usage, nil
@@ -124,6 +134,21 @@ func (s *AccountUsageService) getRaccoonUsage(ctx context.Context, a *Account, f
 	}
 	copy := *usage
 	return &copy, nil
+}
+
+func (s *AccountUsageService) attachRaccoonTokenUsage(ctx context.Context, id int64, usage *UsageInfo, previous *raccoonUsageCacheEntry) {
+	if s.usageLogRepo != nil {
+		statsCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+		now := time.Now().UTC()
+		stats, statsErr := s.usageLogRepo.GetAccountStatsAggregated(statsCtx, id, time.Time{}, now)
+		cancel()
+		if statsErr == nil && stats != nil && stats.TotalOutputTokens >= 0 && stats.TotalCacheCreationTokens >= 0 && stats.TotalCacheReadTokens >= 0 {
+			usage.RaccoonTokenUsage = &RaccoonTokenUsage{OutputTokens: stats.TotalOutputTokens, CacheCreationTokens: stats.TotalCacheCreationTokens, CacheReadTokens: stats.TotalCacheReadTokens, Source: "local_usage_logs", UpdatedAt: now}
+		} else if previous != nil && previous.usage.RaccoonTokenUsage != nil {
+			usage.RaccoonTokenUsage = previous.usage.RaccoonTokenUsage
+			usage.RaccoonStale = true
+		}
+	}
 }
 
 func raccoonUsageFailure(code, message string) *UsageInfo {
@@ -186,19 +211,29 @@ func raccoonUsageUnavailableCode(a *Account) string {
 	return "account_unavailable"
 }
 
-func (s *AccountUsageService) fetchRaccoonUsage(ctx context.Context, a *Account) *UsageInfo {
+func (s *AccountUsageService) fetchRaccoonUsage(ctx context.Context, a *Account) (*UsageInfo, [sha256.Size]byte) {
+	scope := raccoonPointsScope(a, a.GetCredential("access_token"))
 	if code := raccoonUsageUnavailableCode(a); code != "" {
 		if code == "account_restricted" {
-			return raccoonUsageFailure(code, RaccoonRestrictionMessage)
+			return raccoonUsageFailure(code, RaccoonRestrictionMessage), scope
 		}
-		return raccoonUsageFailure(code, "Raccoon account is paused or unavailable")
+		return raccoonUsageFailure(code, "Raccoon account is paused or unavailable"), scope
 	}
-	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	if s.raccoonGateway == nil {
+		return raccoonUsageFailure("configuration_error", "Raccoon usage service unavailable"), scope
+	}
+	// Leave time within the admin client's 30s timeout for the local fallback and token stats.
+	ctx, cancel := context.WithTimeout(ctx, 20*time.Second)
 	defer cancel()
 	token, err := s.raccoonGateway.getRaccoonAccessToken(ctx, a, "")
 	if err != nil {
-		return raccoonUsageFailure("unauthenticated", "Raccoon credentials unavailable; check the account login state")
+		return raccoonUsageFailure("unauthenticated", "Raccoon credentials unavailable; check the account login state"), scope
 	}
+	// A successful OAuth refresh may have selected a new bearer while probing.
+	return s.fetchRaccoonPoints(ctx, a, token), raccoonPointsScope(a, token)
+}
+
+func (s *AccountUsageService) fetchRaccoonPoints(ctx context.Context, a *Account, token string) *UsageInfo {
 	body, failure := s.readRaccoonPoints(ctx, a, token, raccoonoauth.PointsBalanceURL)
 	if failure != nil {
 		return failure
@@ -207,7 +242,7 @@ func (s *AccountUsageService) fetchRaccoonUsage(ctx context.Context, a *Account)
 	if err != nil {
 		return raccoonUsageFailure("invalid_response", "Raccoon returned an invalid or unsuccessful balance")
 	}
-	now := time.Now()
+	now := time.Now().UTC()
 	info := &UsageInfo{Source: "active", UpdatedAt: &now, RaccoonPoints: balance}
 	// Sum negative points over the complete upstream bill window. Positive grants
 	// are not usage; grouped bills are counted once. Never infer a lifetime quota.
@@ -222,10 +257,10 @@ func (s *AccountUsageService) fetchRaccoonUsage(ctx context.Context, a *Account)
 		}
 		body, failure = s.readRaccoonPoints(ctx, a, token, raccoonoauth.PointsBillsURL+"?"+query.Encode())
 		if failure != nil {
-			if failure.ErrorCode == "account_restricted" || failure.ErrorCode == "unauthenticated" || failure.ErrorCode == "forbidden" {
-				return failure
-			}
-			return info // valid balance, incomplete history: the UI must not show a fake 0%.
+			// The balance was observed; the bills weren't. Keep the real balance
+			// and the failure reason unless a complete local pair can be restored.
+			info.ErrorCode, info.Error, info.NeedsReauth = failure.ErrorCode, failure.Error, failure.NeedsReauth
+			return info
 		}
 		bills, err := raccoonoauth.ParsePointsBills(body)
 		if err != nil {

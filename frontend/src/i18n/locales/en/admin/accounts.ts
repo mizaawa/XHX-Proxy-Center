@@ -1778,6 +1778,7 @@ export default {
         raccoonRemainingPoints: "Points left",
         raccoonOutputTokens: "Output tokens",
         raccoonCacheTokens: "Cached tokens",
+        raccoonCachedPoints: "Cached points",
         raccoonCachedSnapshot: "Showing the last successful usage snapshot",
         raccoonTokenScope: "Totals from retained local logs for this account. Cache = recorded reads + writes, excluding outbound simulated usage.",
         raccoonCacheDetail: "Cache reads: {read}; cache writes: {write}",

@@ -141,3 +141,20 @@ it('keeps the full quota card after provider quarantine and explains the stale w
  expect(w.get('[aria-label*="raccoonCachedSnapshot"]').attributes('title')).toContain('raccoonRestricted')
  expect(w.html()).not.toContain('private upstream detail')
 })
+
+it('labels local points with their original observation time and clears the label on recovery', async () => {
+  const updated_at = '2026-12-10T01:02:03Z'
+  const snapshot = { ...usage({ available_points: 90, used_points: 10, usage_complete: true, daily_points: 0, reward_points: 90 }), updated_at }
+  const w = mount(RaccoonUsagePanel, { props: { usage: { ...snapshot, raccoon_stale: true, raccoon_points_cached: true }, loading: false, error: null } })
+  expect(w.get('[data-testid="cached-points"] time').attributes('datetime')).toBe(updated_at)
+  expect(w.get('[data-testid="available-points"]').text()).toBe('90')
+  expect(w.get('[data-testid="used-points"]').text()).toBe('10')
+  expect(w.get('[role="progressbar"]').attributes('title')).toContain('raccoonDaily: 0')
+  expect(w.get('[role="progressbar"]').attributes('title')).not.toContain('raccoonMonthly')
+  await w.setProps({ usage: { ...snapshot, raccoon_stale: true } }) // Only local token stats are stale.
+  expect(w.find('[data-testid="cached-points"]').exists()).toBe(false)
+  await w.setProps({ error: 'network error' }) // Client still has the last successful response.
+  expect(w.find('[data-testid="cached-points"]').exists()).toBe(true)
+  await w.setProps({ usage: snapshot, error: null })
+  expect(w.find('[data-testid="cached-points"]').exists()).toBe(false)
+})

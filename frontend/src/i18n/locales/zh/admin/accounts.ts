@@ -546,6 +546,7 @@ export default {
         raccoonRemainingPoints: "剩余积分",
         raccoonOutputTokens: "累计输出 Token",
         raccoonCacheTokens: "累计缓存 Token",
+        raccoonCachedPoints: "本地积分快照",
         raccoonCachedSnapshot: "显示上次成功查询的用量",
         raccoonTokenScope: "仅统计此账号在本站保留的调用日志；缓存为实际记录的读取＋写入，不含对外模拟的用量。",
         raccoonCacheDetail: "缓存读取：{read}；缓存写入：{write}",
