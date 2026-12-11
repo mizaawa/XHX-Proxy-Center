@@ -27,14 +27,17 @@ export function longChat(rows = 1150) {
 // Consume complete SSE events, not TCP reads or the first response byte. Keep
 // only counts and timings. In particular report the *last* usage the client saw.
 export async function observe(body, elapsed, onBytes = () => {}) {
-  const m = { first_text_ms: null, last_text_ms: null, first_reason_ms: null, first_comment_ms: null,
-    done_ms: null, text_events: 0, text_chars: 0, delivery_windows: 0, usage: null, finish: null, error: false };
-  let rest = '', event = '', data = [], lastWindow = -1;
+  const m = { first_text_ms: null, last_text_ms: null, first_reason_ms: null, first_reason_or_text_ms: null, first_comment_ms: null,
+    done_ms: null, reason_events: 0, text_events: 0, text_chars: 0, delivery_windows: 0, usage: null, finish: null, error: false };
+  let rest = '', event = '', data = [], lastWindow = -1, skipLF = false;
   const decoder = new TextDecoder();
   for await (const bytes of body) {
     onBytes(); rest += decoder.decode(bytes, { stream: true });
-    for (let nl; (nl = rest.indexOf('\n')) >= 0;) {
-      const line = rest.slice(0, nl).replace(/\r$/, ''); rest = rest.slice(nl + 1);
+    if (skipLF && rest.length) { if (rest[0] === '\n') rest = rest.slice(1); skipLF = false; }
+    for (let nl; (nl = rest.search(/[\r\n]/)) >= 0;) {
+      const line = rest.slice(0, nl), cr = rest[nl] === '\r'; rest = rest.slice(nl + 1);
+      if (cr && rest.startsWith('\n')) rest = rest.slice(1);
+      else if (cr && !rest.length) skipLF = true;
       if (line.startsWith(':')) { m.first_comment_ms ??= elapsed(); continue; }
       if (line.startsWith('data:')) { data.push(line.slice(5).replace(/^ /, '')); continue; }
       if (line.startsWith('event:')) { event = line.slice(6).trim(); continue; }
@@ -47,9 +50,12 @@ export async function observe(body, elapsed, onBytes = () => {}) {
       if (x.error || x.type === 'error') { m.error = true; return m; }
       for (const choice of x.choices ?? []) {
         const delta = choice.delta ?? {};
-        if (delta.reasoning_content || delta.reasoning || delta.thinking) m.first_reason_ms ??= now;
+        if ([delta.reasoning_content, delta.reasoning, delta.thinking, delta.reasoning_summary]
+          .some(v => typeof v === 'string' && v.trim().length > 0)) {
+          m.first_reason_ms ??= now; m.first_reason_or_text_ms ??= now; m.reason_events++;
+        }
         if (typeof delta.content === 'string' && delta.content.trim().length) {
-          m.first_text_ms ??= now; m.last_text_ms = now; m.text_events++; m.text_chars += delta.content.length;
+          m.first_text_ms ??= now; m.first_reason_or_text_ms ??= now; m.last_text_ms = now; m.text_events++; m.text_chars += delta.content.length;
           const window = Math.floor(now / 250); if (window !== lastWindow) { m.delivery_windows++; lastWindow = window; }
         }
         if (choice.finish_reason) m.finish = choice.finish_reason;
@@ -77,7 +83,7 @@ export function evaluate(m) {
 async function run(label, url, key, request, extraHeaders = {}) {
   const start = performance.now(), elapsed = () => Math.round(performance.now() - start);
   const ctl = new AbortController(), total = setTimeout(() => ctl.abort(), 180000); let idle;
-  const resetIdle = () => { clearTimeout(idle); idle = setTimeout(() => ctl.abort(), 30000); };
+  const resetIdle = () => { clearTimeout(idle); idle = setTimeout(() => ctl.abort(), 60000); };
   try {
     resetIdle(); const r = await fetch(url, { method: 'POST', redirect: 'error', signal: ctl.signal,
       headers: { 'Content-Type': 'application/json', Accept: 'text/event-stream', 'Accept-Encoding': 'identity', Authorization: `Bearer ${key}`, ...extraHeaders }, body: JSON.stringify(request) });
@@ -93,10 +99,10 @@ async function run(label, url, key, request, extraHeaders = {}) {
 
 async function main() {
   const mode = process.argv[2], tier = process.argv[3] ?? '102k';
-  if (!['official', 'gateway', 'both'].includes(mode) || !['102k','155k'].includes(tier)) {
-    console.error('Usage: node tools/raccoon_long_stream_probe.mjs official|gateway|both [102k|155k]\nOfficial: RACCOON_CHAT_CREDENTIAL_FILE (single-account export). Gateway: SUB2API_PROBE_URL (full chat endpoint), SUB2API_PROBE_KEY; optional SUB2API_PROBE_MODEL. Paid calls; both makes two requests.'); return false;
+  if (!['official', 'gateway', 'both'].includes(mode) || !['102k','155k','200k'].includes(tier)) {
+    console.error('Usage: node tools/raccoon_long_stream_probe.mjs official|gateway|both [102k|155k|200k]\nOfficial: RACCOON_CHAT_CREDENTIAL_FILE (single-account export). Gateway: SUB2API_PROBE_URL (full chat endpoint), SUB2API_PROBE_KEY; optional SUB2API_PROBE_MODEL. Paid calls; both makes two requests.'); return false;
   }
-  const request = longChat(tier === '155k' ? 1730 : 1150), targets = [];
+  const request = longChat({ '102k': 1150, '155k': 1730, '200k': 2250 }[tier]), targets = [];
   if (mode !== 'gateway') {
     const data = JSON.parse((await readFile(process.env.RACCOON_CHAT_CREDENTIAL_FILE, 'utf8')).replace(/^\uFEFF/, ''));
     const a = data.accounts?.[0];

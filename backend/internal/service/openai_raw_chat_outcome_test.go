@@ -127,6 +127,22 @@ func TestRawChatReasoningThenNormalStopWithZeroMeter(t *testing.T) {
 	}
 }
 
+// The compatibility space and the actual first reasoning event each need a flush:
+// a complete answer may already be sitting behind both in one upstream read.
+func TestRaccoonReasoningFlushInsideBufferedBurst(t *testing.T) {
+	const reason = `data: {"choices":[{"index":0,"delta":{"reasoning_content":"fixture-first"}}]}` + "\n\n"
+	const answer = `data: {"choices":[{"index":0,"delta":{"content":"answer"}}]}` + "\n\n"
+	w := &firstDeliveryRecorder{ResponseRecorder: httptest.NewRecorder()}
+	c, _ := gin.CreateTestContext(w)
+	c.Request = httptest.NewRequest("POST", "/v1/chat/completions", nil)
+	a := raccoonTestAccount()
+	s := OpenAIGatewayService{cfg: rawChatCompletionsTestConfig()}
+	r, err := s.streamRawChatCompletions(c, racoonSSE(reason+answer+firstDeliveryTail), a, "m", "m", "m", nil, nil, time.Now(), 1)
+	require.NoError(t, err)
+	require.Equal(t, reason, withoutRaccoonLead(t, a, w.firstOutputFlush))
+	require.NotNil(t, r.RawChatFirstOutputFlushMs)
+}
+
 func TestRawChatFlushesFirstVisibleTextAfterThinkingBurst(t *testing.T) {
 	const reason = `data: {"choices":[{"index":0,"delta":{"reasoning_content":"thinking"}}]}` + "\n\n"
 	const space = `data: {"choices":[{"index":0,"delta":{"content":" "}}]}` + "\n\n"
@@ -244,20 +260,27 @@ func TestRawChatHeartbeatRespectsEventBoundary(t *testing.T) {
 					time.Sleep(11 * time.Second)
 					synctest.Wait()
 					beat := ": keepalive\n\n"
-					if open {
+					wirePrefix := line
+					if open && account.IsRaccoon() {
+						wirePrefix += "\n" // a complete native reasoning object is already dispatched
+					} else if open {
 						beat = ": keepalive\n"
 					}
-					require.Equal(t, line+beat+beat, withoutRaccoonLead(t, account, rec.Body.String()))
+					require.Equal(t, wirePrefix+beat+beat, withoutRaccoonLead(t, account, rec.Body.String()))
 					tail := `data: {"choices":[{"index":0,"delta":{"content":"hello"},"finish_reason":"stop"}],"usage":{"prompt_tokens":9,"completion_tokens":1}}` + "\n\ndata: [DONE]\n\n"
 					if open {
 						tail = "\n" + tail
+					}
+					wireTail := tail
+					if open && account.IsRaccoon() {
+						wireTail = strings.TrimPrefix(tail, "\n") // delayed original separator is consumed
 					}
 					_, writeErr = io.WriteString(w, tail)
 					require.NoError(t, writeErr)
 					<-finished
 					require.NoError(t, err)
 					require.Equal(t, 1, got.Usage.OutputTokens)
-					require.Equal(t, line+beat+beat+tail, withoutRaccoonLead(t, account, rec.Body.String()))
+					require.Equal(t, wirePrefix+beat+beat+wireTail, withoutRaccoonLead(t, account, rec.Body.String()))
 					require.Zero(t, *got.FirstTokenMs, "scheduler still sees the first thinking token")
 					require.NotNil(t, got.RawChatFirstTextFlushMs)
 					require.Equal(t, 11000, *got.RawChatFirstTextFlushMs, "text is visible only after the gap")

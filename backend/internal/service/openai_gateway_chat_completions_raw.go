@@ -510,11 +510,8 @@ func (s *OpenAIGatewayService) streamRawChatCompletions(
 						writeNow("data: " + string(raw))
 						writeNow("")
 						flushToClient()
-						if !clientDisconnected {
-							elapsed := int(time.Since(startTime).Milliseconds())
-							firstOutputFlushMs = &elapsed
-							flushFirstEvent = false
-						}
+						// A compatibility marker is not the provider's first output. Keep
+						// its flush armed even if more events are already buffered.
 					}
 				}
 			}

@@ -34,3 +34,19 @@ test('large multi-turn payload and long-output gate are distinct from latency SL
   assert.equal(evaluate({...metrics,first_text_ms:null}).first_text_within_2s,false);
   assert.equal(completeLongStream({...metrics,last_text_ms:3005}),false); assert.equal(completeLongStream({...metrics,usage:{input:120000,output:23}}),false);
 });
+
+test('only dispatched reasoning text signals progress, including CR and fragmented CRLF', async () => {
+  let at = 0;
+  async function* stream() {
+    at = 5; yield encode('data: {"choices":[{"delta":{"thinking":true,"reasoning_content":" "}}]}\r\r');
+    at = 10; yield encode('data: {"choices":[\r');
+    at = 20; yield encode('\ndata: {"delta":{"reasoning_summary":"sample"}}]}\r');
+    at = 25; yield encode('\n\r'); // CR is already a complete blank line
+    at = 34300; yield encode('\ndata: {"choices":[{"delta":{"content":"answer"}}]}\r\r');
+    at = 34800; yield encode('data: [DONE]\r\r');
+  }
+  const m = await observe(stream(), () => at);
+  assert.equal(m.reason_events, 1); assert.equal(m.first_reason_ms, 25); assert.equal(m.first_reason_or_text_ms, 25);
+  assert.equal(m.first_text_ms, 34300); assert.equal(m.done_ms, 34800);
+  assert.equal(evaluate(m).first_text_within_2s, false);
+});

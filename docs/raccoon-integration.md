@@ -186,3 +186,17 @@ Do not commit credential files or HAR/CSV exports.
 - **出站请求**：对照[已确认的模型规则](https://github.com/ProvidersPlugin/Agent2Providers/blob/06f39dd8b81ffddc7bb4892c68c6e7eda00cdd4e/wasm/raccoon/src/reasoning.rs)，按映射后的原生模型处理。Flash 1017 的 `max` 与 `xhigh` 是不同档位；Chat 的顶层或嵌套档位、Responses 的 `reasoning.effort`、Messages 的 `output_config.effort` 最终使用原生 `reasoning_effort`。Messages 不再无条件注入 `medium`；只在显式启用或自适应思考、又未给档位时按预算映射。对已确认支持开关的 DeepSeek／豆包系列，显式关闭使用 `extra_body.thinking.type=disabled`；不把这些规则套给未知模型。
 - **客户端首字**：按完整事件读取 LF、CRLF 或 CR 结尾的上游流，即使一个 JSON 横跨多行 `data:` 也不丢首段推理；如果一行已是完整的推理 JSON，则不等迟到的空行再发首字。保留已有约定：出现真实推理或明确的思考开始信号才发一个普通文本空格；心跳、角色声明不触发。Chat 接收 `delta.reasoning_content`，Responses 接收 `response.reasoning_summary_text.delta`，Messages 接收 `thinking_delta`。空格不生成用量。上游若直到正文才给出可识别信号，网关不能提前知道它在思考。
 - **本机验证**：`TestRaccoonNativeReasoningBeforeAnswer` 使用 HTTP 模拟上游、网关和客户端，验证实际出站模型、档位及 `include_usage`；客户端必须先读到空格和推理增量，上游才放行正文。三个协议 × 三种换行均通过。`TestRaccoonEmptyRetryScheduleSevenOfTen` 每个协议模拟 10 个请求，其中 7 个首次零输出，检查按现有调度换号后的正文和用量。本次为可复现的本机验证，不是生产账号的延迟测量。
+
+### v0.2.43：下游能在正文前读到完整的推理事件
+
+小浣熊已经给出完整、非空的推理 JSON，但迟发 SSE 分隔空行时，旧版 Chat 可以写出 `data:` 行，按事件读取的客户端却仍在等。现在网关在单行或多行 JSON 完整后立即补齐下游事件边界；上游原分隔符到达时不会重复发送推理。Chat 在兼容空格之后仍会单独 flush 首个真实增量，即使推理和正文已在同一次读取中到达。不完整 JSON 不会被心跳当作完整事件，角色、空占位、用量和停止帧不作为推理输出。
+
+| 调用入口 | 下游据此显示“正在思考” |
+| --- | --- |
+| Chat Completions | `choices[].delta.reasoning_content` 含有推理文本 |
+| Responses | `response.reasoning_summary_text.delta` 的 `delta` 字段 |
+| Messages | `content_block_delta` 中的 `delta.type=thinking_delta` 和 `delta.thinking` |
+
+本地 HTTP 回归使用约 83 万字节合成输入：模拟上游在客户端读到第一段推理前不放行原分隔符和正文，还单独覆盖再接一层 Sub2API OpenAI Key 渠道。它验证实时分派，不衡量商汤模型速度。仅监听正文的客户端仍会等到模型给出正文；没有上游推理时不会伪造进度。
+
+部署后可用 `node tools/raccoon_long_stream_probe.mjs gateway 200k` 对照 `first_reason_ms`（首段推理）、`first_text_ms`（首段非空白正文）和 `done_ms`（结束事件）。显示“有响应”可用 `first_reason_or_text_ms`，不包含心跳、开始通知和兼容空格。`200k` 是合成输入档位，不是实测 Token 数；以成功响应的上游 `usage` 为准。

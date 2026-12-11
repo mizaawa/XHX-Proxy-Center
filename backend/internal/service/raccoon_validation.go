@@ -88,6 +88,20 @@ func chatPayloadHasOutput(payload string) bool {
 	return false
 }
 
+// A progress notification, whitespace placeholder or usage detail is not a
+// model reasoning delta. Share the same predicate for validation and dispatch.
+func raccoonPayloadHasReasoning(payload string) bool {
+	for _, choice := range gjson.Get(payload, "choices").Array() {
+		delta := choice.Get("delta")
+		for _, key := range []string{"reasoning_content", "reasoning", "thinking", "reasoning_summary"} {
+			if v := delta.Get(key); v.Type == gjson.String && strings.TrimSpace(v.Str) != "" {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 // Preserve provider reasoning, but do not manufacture a reasoning token for a
 // start notification. Its client-visible text marker is emitted separately.
 func normalizeRaccoonThinking(payload string) string {
@@ -162,14 +176,7 @@ func (v *raccoonStreamValidator) observe(payload string) error {
 		v.sawReply = v.sawReply || reply
 	}
 	if !v.sawOutput {
-		v.sawOutput = v.sawReply
-		for _, c := range gjson.Get(payload, "choices").Array() {
-			for _, k := range []string{"reasoning_content", "reasoning", "thinking", "reasoning_summary"} {
-				if strings.TrimSpace(c.Get("delta").Get(k).Str) != "" {
-					v.sawOutput = true
-				}
-			}
-		}
+		v.sawOutput = v.sawReply || raccoonPayloadHasReasoning(payload)
 	}
 	for _, choice := range chunk.Choices {
 		if _, ok := v.finished[choice.Index]; !ok {
