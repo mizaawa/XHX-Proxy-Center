@@ -41,18 +41,131 @@ func present(v json.RawMessage) bool {
 	return len(v) > 0 && !bytes.Equal(bytes.TrimSpace(v), []byte("null"))
 }
 
+// Raccoon's native client controls thinking with raccoon_thinking_level. The
+// generic OpenAI reasoning_effort/thinking fields are accepted by the endpoint
+// but ignored by DeepSeek, so relaying them alone silently disables reasoning.
+// Only model families with a verified native contract are rewritten; unknown
+// models keep their bytes untouched.
+func raccoonManagedThinkingModel(model string) bool {
+	for _, prefix := range []string{
+		"sn-deepseek-", "deepseek-",
+		"sn-doubao-", "doubao-",
+		"sn-glm-", "glm-",
+		"sn-kimi-", "kimi-",
+		"sn-minimax-", "minimax-",
+		"sn-qwen", "qwen",
+		"sn-sensenova-", "sensenova-",
+		"raccoon-",
+	} {
+		if strings.HasPrefix(model, prefix) {
+			return true
+		}
+	}
+	return false
+}
+
+// nativeLevelForEffort maps the OpenAI/Anthropic effort vocabulary onto the
+// five levels exposed by the official Raccoon client.
+func nativeLevelForEffort(effort string) (string, bool) {
+	switch strings.ToLower(strings.TrimSpace(effort)) {
+	case "off", "none", "disabled", "level_0", "0":
+		return "off", true
+	case "minimal", "level_1", "1":
+		return "level_1", true
+	case "low", "level_2", "2":
+		return "level_2", true
+	case "medium", "level_3", "3":
+		return "level_3", true
+	case "high", "level_4", "4":
+		return "level_4", true
+	case "xhigh", "max", "ultra", "level_5", "5":
+		return "level_5", true
+	default:
+		return "", false
+	}
+}
+
+func parseNativeThinkingLevel(v json.RawMessage) (string, bool, error) {
+	if !present(v) {
+		return "", false, nil
+	}
+	var s string
+	if json.Unmarshal(v, &s) == nil {
+		level, ok := nativeLevelForEffort(s)
+		if !ok {
+			return "", false, fmt.Errorf("unsupported Raccoon thinking level")
+		}
+		return level, true, nil
+	}
+	var n int
+	if json.Unmarshal(v, &n) == nil && n >= 0 && n <= 5 {
+		if n == 0 {
+			return "off", true, nil
+		}
+		return fmt.Sprintf("level_%d", n), true, nil
+	}
+	return "", false, fmt.Errorf("invalid Raccoon thinking level: expected a string or integer 0-5")
+}
+
+type raccoonThinkingSpec struct {
+	level    string
+	enabled  bool
+	disabled bool
+}
+
+func parseThinkingSpec(v json.RawMessage) (raccoonThinkingSpec, error) {
+	var spec raccoonThinkingSpec
+	if !present(v) {
+		return spec, nil
+	}
+	var enabled bool
+	if json.Unmarshal(v, &enabled) == nil {
+		spec.enabled = enabled
+		spec.disabled = !enabled
+		if !enabled {
+			spec.level = "off"
+		}
+		return spec, nil
+	}
+	var mode struct {
+		Type         string `json:"type"`
+		BudgetTokens int    `json:"budget_tokens"`
+	}
+	if err := json.Unmarshal(v, &mode); err != nil {
+		return spec, fmt.Errorf("invalid Raccoon thinking: expected an object")
+	}
+	switch strings.ToLower(strings.TrimSpace(mode.Type)) {
+	case "disabled", "off":
+		spec.disabled = true
+		spec.level = "off"
+	case "enabled", "adaptive":
+		spec.enabled = true
+		switch n := mode.BudgetTokens; {
+		case n <= 0:
+			// A bare switch keeps whichever explicit level the client sent.
+		case n <= 1024:
+			spec.level = "level_2"
+		case n <= 4096:
+			spec.level = "level_3"
+		case n <= 10240:
+			spec.level = "level_4"
+		default:
+			spec.level = "level_5"
+		}
+	}
+	return spec, nil
+}
+
 // Normalize only models with a known native wire contract. RawMessage keeps
 // unrelated tools, vendor extensions and large integer values lossless.
 func normalizeChatReasoning(raw []byte, fields map[string]json.RawMessage) ([]byte, error) {
-	if fields["reasoning_effort"] == nil && fields["reasoningEffort"] == nil && fields["thinking"] == nil && fields["extra_body"] == nil {
+	if fields["reasoning_effort"] == nil && fields["reasoningEffort"] == nil && fields["thinking"] == nil && fields["extra_body"] == nil && fields["raccoon_thinking_level"] == nil {
 		return raw, nil
 	}
 	var model string
 	_ = json.Unmarshal(fields["model"], &model)
 	model = strings.ToLower(strings.TrimSpace(model[strings.LastIndexByte(model, '/')+1:]))
-	named := model == "sn-deepseek-v4-1-flash-1017"
-	toggle := strings.HasPrefix(model, "sn-deepseek-") || strings.HasPrefix(model, "deepseek-") || strings.HasPrefix(model, "sn-doubao-") || strings.HasPrefix(model, "doubao-")
-	if !named && !toggle {
+	if !raccoonManagedThinkingModel(model) {
 		return raw, nil
 	}
 
@@ -63,88 +176,101 @@ func normalizeChatReasoning(raw []byte, fields map[string]json.RawMessage) ([]by
 	if extra == nil {
 		extra = make(map[string]json.RawMessage)
 	}
-	thinking := extra["thinking"]
-	if !present(thinking) {
-		thinking = fields["thinking"]
-	}
 
 	var level string
-	collect := func(v json.RawMessage) error {
-		if !present(v) {
+	setLevel := func(v string) error {
+		if v == "" {
 			return nil
 		}
-		var s string
-		if json.Unmarshal(v, &s) != nil {
-			return fmt.Errorf("invalid Raccoon reasoning effort: expected a string")
+		if level != "" && level != v {
+			return fmt.Errorf("conflicting Raccoon reasoning fields")
 		}
-		s = strings.ToLower(strings.TrimSpace(s))
-		switch s {
-		case "off", "none":
-			s = "off"
-		case "minimal", "low", "medium", "high", "xhigh", "max", "ultra":
-		default:
-			if named {
-				return fmt.Errorf("unsupported Raccoon reasoning effort")
-			}
-		}
-		if level != "" && level != s {
-			return fmt.Errorf("conflicting Raccoon reasoning effort fields")
-		}
-		level = s
+		level = v
 		return nil
 	}
-	for _, k := range []string{"reasoning_effort", "reasoningEffort"} {
-		if err := collect(fields[k]); err != nil {
-			return nil, err
+	for _, container := range []map[string]json.RawMessage{fields, extra} {
+		for _, key := range []string{"raccoon_thinking_level"} {
+			v, ok, err := parseNativeThinkingLevel(container[key])
+			if err != nil {
+				return nil, err
+			}
+			if ok {
+				if err := setLevel(v); err != nil {
+					return nil, err
+				}
+			}
 		}
-		if named {
-			if err := collect(extra[k]); err != nil {
+	}
+
+	var enabled, disabled bool
+	for _, container := range []map[string]json.RawMessage{fields, extra} {
+		for _, key := range []string{"reasoning_effort", "reasoningEffort"} {
+			if !present(container[key]) {
+				continue
+			}
+			var effort string
+			if json.Unmarshal(container[key], &effort) != nil {
+				return nil, fmt.Errorf("invalid Raccoon reasoning effort: expected a string")
+			}
+			mapped, ok := nativeLevelForEffort(effort)
+			if !ok {
+				return nil, fmt.Errorf("unsupported Raccoon reasoning effort")
+			}
+			if err := setLevel(mapped); err != nil {
 				return nil, err
 			}
 		}
+		spec, err := parseThinkingSpec(container["thinking"])
+		if err != nil {
+			return nil, err
+		}
+		if spec.enabled {
+			enabled = true
+		}
+		if spec.disabled {
+			disabled = true
+		}
+		if err := setLevel(spec.level); err != nil {
+			return nil, err
+		}
 	}
-	var mode struct {
-		Type string `json:"type"`
+	if enabled && disabled {
+		return nil, fmt.Errorf("conflicting Raccoon thinking switches")
 	}
-	_ = json.Unmarshal(thinking, &mode)
-	if (level == "off" && mode.Type == "enabled") || (level != "" && level != "off" && mode.Type == "disabled") {
+	if disabled && level != "off" {
 		return nil, fmt.Errorf("conflicting Raccoon thinking switch and effort")
+	}
+	if enabled && level == "off" {
+		return nil, fmt.Errorf("conflicting Raccoon thinking switch and effort")
+	}
+	if level == "" {
+		if enabled {
+			level = "level_3"
+		} else if disabled {
+			level = "off"
+		}
 	}
 
 	changed, extraChanged := false, false
-	if fields["reasoningEffort"] != nil {
-		delete(fields, "reasoningEffort")
-		changed = true
-	}
-	if named {
-		for _, k := range []string{"reasoning_effort", "reasoningEffort"} {
-			if extra[k] != nil {
-				delete(extra, k)
+	if level != "" {
+		for _, key := range []string{"reasoning_effort", "reasoningEffort", "thinking"} {
+			if fields[key] != nil {
+				delete(fields, key)
+				changed = true
+			}
+			if extra[key] != nil {
+				delete(extra, key)
 				extraChanged = true
 			}
 		}
-	}
-	if level == "off" {
-		if !present(thinking) {
-			thinking = json.RawMessage(`{"type":"disabled"}`)
-		}
-		delete(fields, "reasoning_effort")
-		changed = true
-	} else if level != "" {
 		value, _ := json.Marshal(level)
-		if !bytes.Equal(fields["reasoning_effort"], value) {
-			fields["reasoning_effort"] = value
+		if !bytes.Equal(fields["raccoon_thinking_level"], value) {
+			fields["raccoon_thinking_level"] = value
 			changed = true
 		}
-	}
-	if present(thinking) {
-		if !bytes.Equal(extra["thinking"], thinking) {
-			extra["thinking"] = thinking
+		if extra["raccoon_thinking_level"] != nil {
+			delete(extra, "raccoon_thinking_level")
 			extraChanged = true
-		}
-		if fields["thinking"] != nil {
-			delete(fields, "thinking")
-			changed = true
 		}
 	}
 	if extraChanged {

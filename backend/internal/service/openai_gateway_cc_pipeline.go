@@ -339,6 +339,14 @@ func (s *OpenAIGatewayService) sendCCUpstreamRequest(
 		if err := applyRaccoonHeaders(upstreamReq, account); err != nil {
 			return nil, nil, err
 		}
+		// The native client pins conversation affinity so the upstream prefix
+		// cache survives every turn. Without these headers a 200k-token history
+		// is re-prefilled on each request, which is what makes TTFT ≈ total time.
+		var inbound http.Header
+		if c != nil && c.Request != nil {
+			inbound = c.Request.Header
+		}
+		applyRaccoonConversationHeaders(upstreamReq, account, inbound, body)
 	}
 	// The outer API-key hop may traverse a compressing reverse proxy too.
 	// Negotiate uncompressed SSE at both hops, not just at the native endpoint.

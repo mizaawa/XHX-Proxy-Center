@@ -200,7 +200,7 @@ func TestRaccoonNativeReasoningBeforeAnswer(t *testing.T) {
 						}
 					}
 					frame = ""
-					if reason == "sample" && text == " " {
+					if reason == "sample" {
 						release()
 					}
 				}
@@ -209,12 +209,13 @@ func TestRaccoonNativeReasoningBeforeAnswer(t *testing.T) {
 					require.NoError(t, <-relayResult)
 				}
 				require.Equal(t, "sample second", reason)
-				require.Equal(t, " answer", text)
+				require.Equal(t, "answer", text)
 				require.NoError(t, <-result)
 				wire := gjson.ParseBytes(<-sent)
 				require.Equal(t, RaccoonDefaultModel, wire.Get("model").Str)
 				require.True(t, prompt == wire.Get("messages.0.content").Str, "gateway must forward the full prompt")
-				require.Equal(t, "max", wire.Get("reasoning_effort").Str)
+				require.Equal(t, "level_5", wire.Get("raccoon_thinking_level").Str)
+				require.False(t, wire.Get("reasoning_effort").Exists())
 				require.True(t, wire.Get("stream_options.include_usage").Bool())
 				require.False(t, wire.Get("extra_body.reasoningEffort").Exists())
 			})

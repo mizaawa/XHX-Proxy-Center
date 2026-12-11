@@ -42,18 +42,21 @@ func fixtureClientText(route, p string) string {
 	return ""
 }
 
-// Two loopback HTTP connections. Release the provider's answer ONLY after
-// a client that ignores reasoning, roles and comments has read a text delta.
-func TestRaccoonClientSpaceBeforeAnswer(t *testing.T) {
+// Reasoning must reach the client before the answer, and the gateway must not
+// inject a synthetic text token to fake the first byte.
+func TestRaccoonClientReasoningBeforeAnswer(t *testing.T) {
 	for _, route := range []string{"chat/completions", "responses", "messages"} {
-		for _, signal := range []string{`{"reasoning_content":"step"}`, `{"type":"thinking_start"}`} {
-			t.Run(route+"/"+signal, func(t *testing.T) {
+		for name, signals := range map[string][]string{
+			"reasoning":      {`{"reasoning_content":"step"}`},
+			"thinking-start": {`{"type":"thinking_start"}`, `{"reasoning_content":"step"}`},
+		} {
+			t.Run(route+"/"+name, func(t *testing.T) {
 				gate := make(chan struct{})
 				release := sync.OnceFunc(func() { close(gate) })
 				provider := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 					w.Header().Set("Content-Type", "text/event-stream")
 					_, _ = io.WriteString(w, ": ping\n\ndata: {\"choices\":[{\"delta\":{\"role\":\"assistant\",\"reasoning_content\":\"\"}}]}\n\n")
-					for i := 0; i < 2; i++ {
+					for _, signal := range signals {
 						_, _ = io.WriteString(w, `data: {"id":"fixture","choices":[{"index":0,"delta":`+signal+`}]}`+"\n\n")
 					}
 					w.(http.Flusher).Flush()
@@ -78,13 +81,13 @@ func TestRaccoonClientSpaceBeforeAnswer(t *testing.T) {
 				defer release()
 				ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 				defer cancel()
-				req, e := http.NewRequestWithContext(ctx, http.MethodPost, proxy.URL+"/v1/"+route, nil)
+				req, e := http.NewRequestWithContext(ctx, http.MethodGet, proxy.URL+"/v1/"+route, nil)
 				require.NoError(t, e)
 				res, e := proxy.Client().Do(req)
 				require.NoError(t, e)
 				defer func() { _ = res.Body.Close() }()
 				scan := bufio.NewScanner(res.Body)
-				var frame, text, first string
+				var frame, text, reason string
 				for scan.Scan() {
 					line := scan.Text()
 					if p, ok := extractOpenAISSEDataLine(line); ok {
@@ -93,20 +96,27 @@ func TestRaccoonClientSpaceBeforeAnswer(t *testing.T) {
 					if line != "" {
 						continue
 					}
-					delta := fixtureClientText(route, frame)
-					frame = ""
-					if delta == "" {
-						continue
+					text += fixtureClientText(route, frame)
+					switch route {
+					case "chat/completions":
+						reason += gjson.Get(frame, "choices.0.delta.reasoning_content").Str
+					case "responses":
+						if gjson.Get(frame, "type").Str == "response.reasoning_summary_text.delta" {
+							reason += gjson.Get(frame, "delta").Str
+						}
+					case "messages":
+						if gjson.Get(frame, "delta.type").Str == "thinking_delta" {
+							reason += gjson.Get(frame, "delta.thinking").Str
+						}
 					}
-					if first == "" {
-						first = delta
+					frame = ""
+					if reason == "step" {
 						release()
 					}
-					text += delta
 				}
-				require.Equal(t, " ", first, "no ordinary-text frame arrived before the withheld answer")
 				require.NoError(t, scan.Err())
-				require.Equal(t, " answer", text)
+				require.Equal(t, "step", reason)
+				require.Equal(t, "answer", text)
 				require.NoError(t, <-result)
 			})
 		}
@@ -169,7 +179,7 @@ func TestRaccoonClientSplitMeter(t *testing.T) {
 }
 
 // Preserve the old byte-level framing assertions after independently checking
-// the newly required leading client text chunk. Other providers are unchanged.
+// the role-only opener. It must not inject synthetic text.
 func withoutRaccoonLead(t *testing.T, a *Account, wire string) string {
 	t.Helper()
 	if !a.IsRaccoon() {
@@ -179,7 +189,8 @@ func withoutRaccoonLead(t *testing.T, a *Account, wire string) string {
 	require.True(t, ok)
 	p, ok := extractOpenAISSEDataLine(first)
 	require.True(t, ok)
-	require.Equal(t, " ", gjson.Get(p, "choices.0.delta.content").Str)
+	require.Equal(t, "assistant", gjson.Get(p, "choices.0.delta.role").Str)
+	require.False(t, gjson.Get(p, "choices.0.delta.content").Exists())
 	require.False(t, gjson.Get(p, "usage").Exists())
 	return rest
 }

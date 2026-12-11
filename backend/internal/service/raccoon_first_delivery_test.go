@@ -187,11 +187,7 @@ func TestRaccoonThinkingFirstTokenInUsageLog(t *testing.T) {
 					if tc.reasoning == " " {
 						write(delta(tc.delta))
 					} // repeat notifications aren't extra output
-					if a.IsRaccoon() && tc.reasoning != "" {
-						require.Equal(t, " ", clientText())
-					} else {
-						require.Empty(t, clientText())
-					}
+					require.Empty(t, clientText(), "reasoning is not a synthetic text token")
 					var early []string
 					for line := range strings.SplitSeq(w.Body.String(), "\n") {
 						p, ok := extractOpenAISSEDataLine(line)

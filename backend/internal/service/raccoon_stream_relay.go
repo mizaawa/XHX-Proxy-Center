@@ -52,8 +52,10 @@ func (p *raccoonClientStream) lead(payload, model string) *apicompat.ChatComplet
 		if p.id == "" {
 			p.id = "chatcmpl-" + uuid.NewString()
 		}
-		space := " "
-		return &apicompat.ChatCompletionsChunk{ID: p.id, Object: "chat.completion.chunk", Created: gjson.Get(payload, "created").Int(), Model: model, Choices: []apicompat.ChatChunkChoice{{Index: int(ch.Get("index").Int()), Delta: apicompat.ChatDelta{Role: "assistant", Content: &space}}}}
+		// A standard role-only opener. It is a real protocol frame, not a
+		// synthetic text token, so reasoning clients still see thinking first
+		// and plain text clients do not receive a leading space.
+		return &apicompat.ChatCompletionsChunk{ID: p.id, Object: "chat.completion.chunk", Created: gjson.Get(payload, "created").Int(), Model: model, Choices: []apicompat.ChatChunkChoice{{Index: int(ch.Get("index").Int()), Delta: apicompat.ChatDelta{Role: "assistant"}}}}
 	}
 	return nil
 }

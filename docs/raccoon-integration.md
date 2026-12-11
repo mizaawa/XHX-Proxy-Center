@@ -144,7 +144,7 @@ Do not commit credential files or HAR/CSV exports.
 
 连接测试指定一个账号；正式流式 API 使用内置 OpenAI 兼容调度器，在小浣熊候选范围内执行优先级、排队及故障处理。用同一模型、同一代理、相同输入长度及思考参数对比。首 Token 从转发开始计时，**不含选号和等槽时间**。从 v0.2.39 起，Chat、Responses、Messages 的用量表 `first_token_ms` 与调度器使用同一口径：上游首次可观测的思考或其他有效输出（包括工具），不是首段正文刷出的时间。使用本项目 API Key 再转发一跳也不会用正文时间覆盖它。历史记录不回填。
 
-从 v0.2.40 开始，上游首次送来非空推理文本或明确的开始思考信号（`delta.type` 为 `thinking_start` / `reasoning_start`，或 `delta.thinking` 为 `true`），而正文还未到时，网关先向调用方 flush 一个普通文本空格，再透传上游实际提供的推理和回答。三个入口分别使用 `choices[].delta.content`、`response.output_text.delta`、`content_block_delta/text_delta`。客户端拼接正文时会得到这个前导空格。空格不计费、不改工具参数；上游一开始就给正文则直接发送正文。上游没有提供开始信号时，网关无法观测其内部起点，只在首个实际输出到达时计时。响应头、角色、空占位、心跳、usage 和结束帧均不算首字。
+从 v0.2.40 开始，上游首次送来非空推理文本或明确的开始思考信号（`delta.type` 为 `thinking_start` / `reasoning_start`，或 `delta.thinking` 为 `true`），而正文还未到时，网关先向调用方 flush 一个普通文本空格，再透传上游实际提供的推理和回答。三个入口分别使用 `choices[].delta.content`、`response.output_text.delta`、`content_block_delta/text_delta`。客户端拼接正文时会得到这个前导空格。空格不计费、不改工具参数；上游一开始就给正文则直接发送正文。上游没有提供开始信号时，网关无法观测其内部起点，只在首个实际输出到达时计时。响应头、角色、空占位、心跳、usage 和结束帧均不算首字。**v0.2.44 起不再注入这个空格**：网关只发送标准 `role=assistant` 空增量首帧，真实推理和正文原样下发，见文末。
 
 没有输出也没有实际用量的普通空完成作为上游错误，不生成成功的 0/0 记录；已经收到的部分用量仍可入账。转换时保留各客户端协议的失败终态，不把流内错误转成 `response.completed` 或 `message_stop`。长流中传输心跳按现有间隔发出，不计入首字或积分。
 
@@ -173,7 +173,7 @@ Do not commit credential files or HAR/CSV exports.
 
 ### 普通停止帧和实际计量
 
-普通停止且没有可交付内容、输出 Token 为零或缺失，不是成功，即使上游已报告输入或缓存 Token。流式和非流式请求都交给已有的 Sub2API 调度器按预算重选健康账号。小浣熊分组只发出网关空格时仍能接续同一个客户端响应，不重复发送空格、开启第二条消息或计入失败尝试的用量。客户端取消、已经发出真实内容（含推理、工具调用）、明确过滤／限长、上游账号限制不会作为空响应重放。混合供应商池在已经打开协议响应后不跨供应商拼流。
+普通停止且没有可交付内容、输出 Token 为零或缺失，不是成功，即使上游已报告输入或缓存 Token。流式和非流式请求都交给已有的 Sub2API 调度器按预算重选健康账号。小浣熊分组只发出网关首帧（v0.2.44 起是 `role=assistant`，不含文本空格）时仍能接续同一个客户端响应，不重复发送首帧、开启第二条消息或计入失败尝试的用量。客户端取消、已经发出真实内容（含推理、工具调用）、明确过滤／限长、上游账号限制不会作为空响应重放。混合供应商池在已经打开协议响应后不跨供应商拼流。
 
 上游拆开报告输入、缓存和输出时按累计值合并；`0/0` 尾帧不会清除已知计量，不按字符估算 Token。Chat 保留最后的正文／工具增量，仅推迟未带输出计量的停止信息；只看到 `finish_reason` 就退出的客户端也能拿到已收到的计量。Responses／Messages 的终态和本站记录使用同一计量。
 
@@ -184,12 +184,12 @@ Do not commit credential files or HAR/CSV exports.
 对照 [Agent2API 的流式计时器](https://github.com/aimod-cc/Agent2API/blob/3facdfe417cf34159dd7824da669229f02099a60/desktop-tauri/src-tauri/server/src/server/core/upstream/stream_timing.rs) 和实际的 [小浣熊插件](https://github.com/ProvidersPlugin/Agent2Providers/blob/06f39dd8b81ffddc7bb4892c68c6e7eda00cdd4e/wasm/raccoon/src/chat.rs)：插件通过 `/api/web/llm/v2/chat/completions` 请求流式 Chat 和上游用量，[按 SSE 事件拼接多行 data](https://github.com/ProvidersPlugin/Agent2Providers/blob/06f39dd8b81ffddc7bb4892c68c6e7eda00cdd4e/wasm/sdk/src/sse.rs)，随后转发原生增量。它没有另开推理端点，也没有向调用方提前写正文空格。主机把首个推理和首个正文分别计时；这些读数不能替代在客户端读流。
 
 - **出站请求**：对照[已确认的模型规则](https://github.com/ProvidersPlugin/Agent2Providers/blob/06f39dd8b81ffddc7bb4892c68c6e7eda00cdd4e/wasm/raccoon/src/reasoning.rs)，按映射后的原生模型处理。Flash 1017 的 `max` 与 `xhigh` 是不同档位；Chat 的顶层或嵌套档位、Responses 的 `reasoning.effort`、Messages 的 `output_config.effort` 最终使用原生 `reasoning_effort`。Messages 不再无条件注入 `medium`；只在显式启用或自适应思考、又未给档位时按预算映射。对已确认支持开关的 DeepSeek／豆包系列，显式关闭使用 `extra_body.thinking.type=disabled`；不把这些规则套给未知模型。
-- **客户端首字**：按完整事件读取 LF、CRLF 或 CR 结尾的上游流，即使一个 JSON 横跨多行 `data:` 也不丢首段推理；如果一行已是完整的推理 JSON，则不等迟到的空行再发首字。保留已有约定：出现真实推理或明确的思考开始信号才发一个普通文本空格；心跳、角色声明不触发。Chat 接收 `delta.reasoning_content`，Responses 接收 `response.reasoning_summary_text.delta`，Messages 接收 `thinking_delta`。空格不生成用量。上游若直到正文才给出可识别信号，网关不能提前知道它在思考。
-- **本机验证**：`TestRaccoonNativeReasoningBeforeAnswer` 使用 HTTP 模拟上游、网关和客户端，验证实际出站模型、档位及 `include_usage`；客户端必须先读到空格和推理增量，上游才放行正文。三个协议 × 三种换行均通过。`TestRaccoonEmptyRetryScheduleSevenOfTen` 每个协议模拟 10 个请求，其中 7 个首次零输出，检查按现有调度换号后的正文和用量。本次为可复现的本机验证，不是生产账号的延迟测量。
+- **客户端首字**：按完整事件读取 LF、CRLF 或 CR 结尾的上游流，即使一个 JSON 横跨多行 `data:` 也不丢首段推理；如果一行已是完整的推理 JSON，则不等迟到的空行再发首字。保留已有约定：出现真实推理或明确的思考开始信号才发一个普通文本空格；心跳、角色声明不触发（v0.2.44 起改为只发 `role=assistant` 首帧，不再注入空格）。Chat 接收 `delta.reasoning_content`，Responses 接收 `response.reasoning_summary_text.delta`，Messages 接收 `thinking_delta`。空格不生成用量。上游若直到正文才给出可识别信号，网关不能提前知道它在思考。
+- **本机验证**：`TestRaccoonNativeReasoningBeforeAnswer` 使用 HTTP 模拟上游、网关和客户端，验证实际出站模型、档位及 `include_usage`；客户端必须先读到推理增量（v0.2.44 起不再要求前导空格），上游才放行正文。三个协议 × 三种换行均通过。`TestRaccoonEmptyRetryScheduleSevenOfTen` 每个协议模拟 10 个请求，其中 7 个首次零输出，检查按现有调度换号后的正文和用量。本次为可复现的本机验证，不是生产账号的延迟测量。
 
 ### v0.2.43：下游能在正文前读到完整的推理事件
 
-小浣熊已经给出完整、非空的推理 JSON，但迟发 SSE 分隔空行时，旧版 Chat 可以写出 `data:` 行，按事件读取的客户端却仍在等。现在网关在单行或多行 JSON 完整后立即补齐下游事件边界；上游原分隔符到达时不会重复发送推理。Chat 在兼容空格之后仍会单独 flush 首个真实增量，即使推理和正文已在同一次读取中到达。不完整 JSON 不会被心跳当作完整事件，角色、空占位、用量和停止帧不作为推理输出。
+小浣熊已经给出完整、非空的推理 JSON，但迟发 SSE 分隔空行时，旧版 Chat 可以写出 `data:` 行，按事件读取的客户端却仍在等。现在网关在单行或多行 JSON 完整后立即补齐下游事件边界；上游原分隔符到达时不会重复发送推理。Chat 在兼容空格之后仍会单独 flush 首个真实增量，即使推理和正文已在同一次读取中到达（v0.2.44 起兼容空格已改为 `role=assistant` 首帧）。不完整 JSON 不会被心跳当作完整事件，角色、空占位、用量和停止帧不作为推理输出。
 
 | 调用入口 | 下游据此显示“正在思考” |
 | --- | --- |
@@ -200,3 +200,30 @@ Do not commit credential files or HAR/CSV exports.
 本地 HTTP 回归使用约 83 万字节合成输入：模拟上游在客户端读到第一段推理前不放行原分隔符和正文，还单独覆盖再接一层 Sub2API OpenAI Key 渠道。它验证实时分派，不衡量商汤模型速度。仅监听正文的客户端仍会等到模型给出正文；没有上游推理时不会伪造进度。
 
 部署后可用 `node tools/raccoon_long_stream_probe.mjs gateway 200k` 对照 `first_reason_ms`（首段推理）、`first_text_ms`（首段非空白正文）和 `done_ms`（结束事件）。显示“有响应”可用 `first_reason_or_text_ms`，不包含心跳、开始通知和兼容空格。`200k` 是合成输入档位，不是实测 Token 数；以成功响应的上游 `usage` 为准。
+
+### v0.2.44：原生思考级别、会话亲和与真实推理首帧
+
+长上下文流式出现“首字约等于总耗时”，通常不是单点延迟，而是三件事叠加：上游默认没有开启思考（通用 `reasoning_effort` / `thinking` 被 DeepSeek 忽略，`reasoning_tokens=0`）；请求没有会话和轮次标识，上游前缀缓存在每一轮都不命中，20 万 Token 的历史被重新预填充；网关在首个真实输出前没有可下发的文本。v0.2.44 分别处理这三层。
+
+**1. 思考级别改写为原生字段。** 对已确认的模型家族，Chat 顶层或 `extra_body` 的 `reasoning_effort`、`reasoningEffort`、`thinking`，Responses 的 `reasoning.effort`，Messages 的 `output_config.effort` / `thinking`，统一改写为原生 `raccoon_thinking_level`，并移除上游不采用的通用字段。匹配前缀：`sn-deepseek-` / `deepseek-`、`sn-doubao-` / `doubao-`、`sn-glm-` / `glm-`、`sn-kimi-` / `kimi-`、`sn-minimax-` / `minimax-`、`sn-qwen` / `qwen`、`sn-sensenova-` / `sensenova-`、`raccoon-`。未知模型保持原字节，不加字段也不删字段。
+
+| 客户端档位 | 原生级别 |
+| --- | --- |
+| `off` / `none` / `disabled` / `level_0` / `0` | `off` |
+| `minimal` / `level_1` / `1` | `level_1` |
+| `low` / `level_2` / `2` | `level_2` |
+| `medium` / `level_3` / `3`，以及只写 `thinking: {type: enabled}` 无预算 | `level_3` |
+| `high` / `level_4` / `4` | `level_4` |
+| `xhigh` / `max` / `ultra` / `level_5` / `5` | `level_5` |
+
+Chat 的 `thinking.budget_tokens` 直接映射：≤1024 → `level_2`，≤4096 → `level_3`，≤10240 → `level_4`，更大 → `level_5`；Messages 先按既有 Messages 规则换算档位，再落表。显式级别与档位不一致、`enabled` 配 `off`、`disabled` 配非 `off`、两个来源互相冲突时返回 400，不猜一个值继续发。
+
+同一账号的实测（单次样本，不代表稳定额度）：DeepSeek Flash 1017 在 `reasoning_effort=max` 或 `extra_body.thinking.type=enabled` 时 `reasoning_tokens=0`；改为 `raccoon_thinking_level` 后 `off` 为 0，`level_1`…`level_5` 分别约 111 / 96 / 178 / 256 / 298 个推理 Token，首个推理增量约 0.6–3 秒到达。GLM、Kimi、SenseNova、Qwen、MiniMax 同样接受该字段。
+
+**2. 会话和轮次亲和。** 原生请求现在携带 `X-RACCOON-Session-ID` 和 `X-RACCOON-Turn-ID`，值是由派生材料生成的稳定 UUID。显式来源优先：`X-RACCOON-Session-ID`、`X-Conversation-ID`、`Ah-Thread-Id`、`X-OpenCode-Session`、`X-Session-ID`、`X-Session-Affinity`、`Session-ID`、`X-Codex-Turn-Metadata` 中的 `session_id`、body `session_id` / `conversation_id`、`metadata` 中的同名字段、`metadata.user_id`、`prompt_cache_key`；轮次同理读取显式 Turn 头或 Codex `turn_id`。没有显式值时，会话哈希包含供应商、账号、组织身份、入站 API 凭证、body `user`、客户端 UA 和首条 user 消息，因此网关重启后仍命中同一会话；轮次哈希包含到最后一条 user 消息为止的历史，最后一条 user 之后追加的工具结果不会改变轮次。
+
+6061 Token 提示的单账号实测：新会话 `cached_tokens=0`；同会话新轮次 `cached_tokens=6016`；完全不带会话头时上游返回空的 `prompt_tokens_details`。缓存命中只降低重复预填充，会话首个请求仍需完整预填充；命中率和保留时间由上游决定，不是本站保证。上游静默期间仍由既有 SSE keepalive 维持连接，注释心跳不计首字。
+
+**3. 首帧不再注入空格。** `raccoonClientStream` 的首个客户端事件改为标准 `role=assistant`、无内容的 Chat 增量；随后按协议下发上游真实的 `reasoning_content`、`response.reasoning_summary_text.delta` 或 `thinking_delta`，正文严格等于模型输出。只读正文的客户端仍会等正文，网关不伪造思考进度；工具调用、计量和停止帧行为不变。
+
+回归覆盖：`go test ./internal/pkg/raccoonoauth` 校验档位、原生别名、冲突错误和未知模型原样透传；`raccoon_session_test.go` 校验会话稳定、账号/凭证/首条消息隔离、显式头、Codex metadata、工具结果不改变轮次以及 dispatch 实际出站头；`TestRaccoonClientReasoningBeforeAnswer` 和 `TestRaccoonNativeReasoningBeforeAnswer` 校验三个协议都先收到真实推理再放行正文，且正文没有前导空格。以上均为本机 HTTP 模拟，不衡量商汤模型速度。
