@@ -181,7 +181,8 @@ func (s *OpenAIGatewayService) bufferChatCompletionsAsAnthropic(
 	if err != nil {
 		return nil, err
 	}
-	anthropicResp := apicompat.ChatCompletionsResponseToAnthropic(ccResp, compositeClientModel(c.Request.Context(), originalModel))
+	clientModel := chatClientResponseModel(c, account, compositeClientModel(c.Request.Context(), originalModel))
+	anthropicResp := apicompat.ChatCompletionsResponseToAnthropic(ccResp, clientModel)
 
 	if s.responseHeaderFilter != nil {
 		responseheaders.WriteFilteredHeaders(c.Writer.Header(), resp.Header, s.responseHeaderFilter)
@@ -219,7 +220,8 @@ func (s *OpenAIGatewayService) streamChatCompletionsAsAnthropic(
 	requestID := resp.Header.Get("x-request-id")
 	writeStreamHeaders := s.newStreamHeaderWriter(c, resp.Header)
 
-	anthropicState := apicompat.NewChatCompletionsToAnthropicStreamState(compositeClientModel(c.Request.Context(), originalModel))
+	clientModel := chatClientResponseModel(c, account, compositeClientModel(c.Request.Context(), originalModel))
+	anthropicState := apicompat.NewChatCompletionsToAnthropicStreamState(clientModel)
 	clientDisconnected := false
 	checkOutcome := account.IsRaccoon() || account.IsOpenAIApiKey()
 	var firstTextFlushMs *int

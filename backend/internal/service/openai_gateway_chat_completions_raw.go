@@ -341,6 +341,7 @@ func (s *OpenAIGatewayService) streamRawChatCompletions(
 	var streamErr error
 	pendingBytes := 0
 	isRaccoon := account.IsRaccoon()
+	clientModel := chatClientResponseModel(c, account, originalModel)
 	semanticStream := isRaccoon || account.IsOpenAIApiKey()
 	terminal := openAIRawStreamTerminalState{requireUsageTrailer: semanticStream}
 	flushFirstEvent := semanticStream
@@ -518,7 +519,11 @@ func (s *OpenAIGatewayService) streamRawChatCompletions(
 		line = applyRawChatCompletionsReasoningCompatSSELine(account, upstreamModel, line)
 		line = stripEmptyChatToolCallIdentityFromSSELine(line)
 
-		line = s.replaceModelInSSELine(line, upstreamModel, originalModel)
+		if isRaccoon {
+			line = rewriteRaccoonChatChunkModel(line, clientModel)
+		} else {
+			line = s.replaceModelInSSELine(line, upstreamModel, originalModel)
+		}
 		if holdUnconfirmedStop && (sawReply || usage != (OpenAIUsage{}) || terminal.permitsEmpty || terminal.sawDone) {
 			holdUnconfirmedStop = false
 		}
@@ -744,7 +749,11 @@ func (s *OpenAIGatewayService) bufferRawChatCompletions(
 		return nil, newGrokMissingUsageFailoverError(c, account, upstreamRequestID)
 	}
 	respBody = applyRawChatCompletionsReasoningCompatResponse(account, upstreamModel, respBody)
-	respBody = s.replaceModelInResponseBody(respBody, upstreamModel, originalModel)
+	rewriteFrom := upstreamModel
+	if account.IsRaccoon() {
+		rewriteFrom = responseModel
+	}
+	respBody = s.replaceModelInResponseBody(respBody, rewriteFrom, chatClientResponseModel(c, account, originalModel))
 
 	if s.responseHeaderFilter != nil {
 		responseheaders.WriteFilteredHeaders(c.Writer.Header(), resp.Header, s.responseHeaderFilter)
