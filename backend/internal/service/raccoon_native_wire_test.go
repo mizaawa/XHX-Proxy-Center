@@ -158,3 +158,27 @@ func TestRaccoonSSEEventBounds(t *testing.T) {
 		}
 	}
 }
+
+// Once a complete JSON line has been delivered eagerly, whitespace-only data
+// is harmless, but a second object must not become a second model event.
+func TestRaccoonCompleteLineWithContinuation(t *testing.T) {
+	s := new(OpenAIGatewayService)
+	const first = `data: {"choices":[]}`
+	for _, tc := range []struct {
+		tail string
+		good bool
+	}{{"data: \n\n", true}, {"data: {}\n\n", false}} {
+		r := s.chatEventLines(strings.NewReader(first+"\n"+tc.tail), true)
+		require.True(t, r.Scan())
+		require.Equal(t, first, r.Text())
+		if tc.good {
+			require.True(t, r.Scan())
+			require.Empty(t, r.Text())
+			require.False(t, r.Scan())
+			require.NoError(t, r.Err())
+		} else {
+			require.False(t, r.Scan())
+			require.Error(t, r.Err())
+		}
+	}
+}

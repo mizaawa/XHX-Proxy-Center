@@ -58,11 +58,11 @@ func raccoonSSESplit() bufio.SplitFunc {
 // Only the native provider needs event reassembly. Keep a normal one-line event
 // byte-for-byte; the shared bounded scanner caps multiline data before joining.
 type raccoonEventLines struct {
-	lines       *bufio.Scanner
-	first, line string
-	rest        strings.Builder
-	blank       bool
-	err         error
+	lines        *bufio.Scanner
+	first, line  string
+	rest         strings.Builder
+	blank, eager bool
+	err          error
 }
 
 func (r *raccoonEventLines) Scan() bool {
@@ -82,12 +82,34 @@ func (r *raccoonEventLines) Scan() bool {
 				r.err = errors.New("invalid UTF-8 in Raccoon SSE data")
 				return false
 			}
+			data := strings.TrimSpace(line[len("data:"):])
+			if r.eager {
+				// Appending another non-whitespace value to a complete JSON
+				// object cannot yield a valid single SSE payload.
+				if data != "" {
+					r.err = errors.New("unexpected data after complete Raccoon SSE object")
+					return false
+				}
+				continue
+			}
 			if r.first == "" {
+				// Some upstreams pause *after* a complete JSON line, before
+				// its blank delimiter. Deliver the thinking marker now, but
+				// keep the raw event open so idle pings cannot dispatch it.
+				if strings.HasPrefix(data, "{") && strings.HasSuffix(data, "}") && json.Valid([]byte(data)) {
+					r.eager = true
+					r.line = line
+					return true
+				}
 				r.first = line
 			} else {
 				_ = r.rest.WriteByte('\n')
 				_, _ = r.rest.WriteString(strings.TrimPrefix(strings.TrimPrefix(line, "data:"), " "))
 			}
+		case line == "" && r.eager:
+			r.eager = false
+			r.line = ""
+			return true
 		case line == "" && r.first != "":
 			return r.finishEvent()
 		default:
