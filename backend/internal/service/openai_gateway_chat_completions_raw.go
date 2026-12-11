@@ -216,6 +216,10 @@ func (s *OpenAIGatewayService) forwardAsRawChatCompletionsWithStartTime(
 	if customUA == "" && account.IsGrokOAuth() {
 		customUA = defaultGrokUpstreamUserAgent()
 	}
+	upstreamBody, err = prepareCCProviderBody(c, account, upstreamBody, writeChatCompletionsError)
+	if err != nil {
+		return nil, err
+	}
 	// Record the final provider-normalized effort, so usage and pricing match
 	// the outbound request (for example GLM xhigh is forwarded as max).
 	reasoningEffort := extractOpenAIReasoningEffortFromBody(upstreamBody, upstreamModel, billingModel, originalModel)
@@ -399,7 +403,7 @@ func (s *OpenAIGatewayService) streamRawChatCompletions(
 			body = watched
 		}
 	}
-	scanner := s.newUpstreamSSEScanner(&flushBeforeUpstreamRead{r: body, flush: flushToClient})
+	scanner := s.chatEventLines(&flushBeforeUpstreamRead{r: body, flush: flushToClient}, isRaccoon)
 
 	writeNow := func(line string) {
 		if clientDisconnected {

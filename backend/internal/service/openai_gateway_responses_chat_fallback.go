@@ -131,6 +131,10 @@ func (s *OpenAIGatewayService) forwardResponsesViaRawChatCompletions(
 	// reasoning_content → reasoning）再 clamp max_tokens。
 	chatBody = applyRawChatCompletionsReasoningCompatRequest(account, upstreamModel, chatBody)
 	chatBody = clampOllamaCloudUpstreamMaxTokens(account, chatBody)
+	chatBody, err = prepareCCProviderBody(c, account, chatBody, writeOpenAIResponsesFallbackError)
+	if err != nil {
+		return nil, err
+	}
 	// Keep the final outbound tier for usage-time reconciliation. A policy
 	// filter that removes the field therefore leaves this nil.
 	serviceTier := extractOpenAIServiceTierFromBody(chatBody)

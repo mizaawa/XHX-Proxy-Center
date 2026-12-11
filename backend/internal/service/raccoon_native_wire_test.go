@@ -1,0 +1,160 @@
+//go:build unit
+
+package service
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync"
+	"testing"
+	"testing/iotest"
+	"time"
+
+	"github.com/gin-gonic/gin"
+	"github.com/stretchr/testify/require"
+	"github.com/tidwall/gjson"
+)
+
+// Only the transport destination is substituted; both HTTP bodies traverse the
+// production gateway, including model mapping and native request preparation.
+type raccoonLoopback struct {
+	HTTPUpstream
+	server *httptest.Server
+}
+
+func (u raccoonLoopback) Do(r *http.Request, _ string, _ int64, _ int) (*http.Response, error) {
+	if r.URL.String() != RaccoonChatURL {
+		return nil, fmt.Errorf("unexpected test destination")
+	}
+	out, err := http.NewRequestWithContext(r.Context(), r.Method, u.server.URL+r.URL.Path, r.Body)
+	if err != nil {
+		return nil, err
+	}
+	out.Header.Set("Content-Type", "application/json")
+	return u.server.Client().Do(out)
+}
+
+func TestRaccoonNativeReasoningBeforeAnswer(t *testing.T) {
+	fields := map[string]string{"chat": `"messages":[{"role":"user","content":"hi"}],"extra_body":{"reasoningEffort":"Max"}`, "responses": `"input":"hi","reasoning":{"effort":"max"}`, "messages": `"messages":[{"role":"user","content":"hi"}],"max_tokens":64,"thinking":{"type":"adaptive"},"output_config":{"effort":"max"}`}
+	for _, in := range routingMatrixIngresses() {
+		if _, ok := fields[in.name]; !ok {
+			continue
+		}
+		for _, tc := range []struct{ name, sep string }{{"LF", "\n"}, {"CRLF", "\r\n"}, {"CR", "\r"}} {
+			t.Run(in.name+"/"+tc.name, func(t *testing.T) {
+				gate := make(chan struct{})
+				release := sync.OnceFunc(func() { close(gate) })
+				sent := make(chan []byte, 1)
+				provider := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					b, e := io.ReadAll(r.Body)
+					if e != nil {
+						http.Error(w, "bad test request", 400)
+						return
+					}
+					sent <- b
+					w.Header().Set("Content-Type", "text/event-stream")
+					_, _ = io.WriteString(w, strings.Join([]string{":ping", "", `data: {"choices":[{"delta":{"role":"assistant"}}]}`, "", `data: {"id":"test","choices":[`, `data: {"index":0,"delta":{"reasoning_content":"sample"}}]}`, "", ""}, tc.sep))
+					_ = http.NewResponseController(w).Flush()
+					<-gate
+					_, _ = io.WriteString(w, `data: {"choices":[{"index":0,"delta":{"content":"answer"}}]}`+"\n\n"+firstDeliveryTail)
+				}))
+				defer provider.Close()
+				result := make(chan error, 1)
+				a := raccoonTestAccount()
+				a.Credentials["model_mapping"] = map[string]any{"public": RaccoonDefaultModel}
+				s := &OpenAIGatewayService{cfg: rawChatCompletionsTestConfig(), httpUpstream: raccoonLoopback{server: provider}}
+				gw := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					c, _ := gin.CreateTestContext(w)
+					c.Request = r
+					b, e := io.ReadAll(r.Body)
+					if e == nil {
+						e = in.forward(s, c, a, b)
+					}
+					result <- e
+				}))
+				defer gw.Close()
+				defer release()
+				ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+				defer cancel()
+				body := `{"model":"public","stream":true,` + fields[in.name] + `}`
+				req, e := http.NewRequestWithContext(ctx, http.MethodPost, gw.URL+in.path, strings.NewReader(body))
+				require.NoError(t, e)
+				req.Header.Set("Content-Type", "application/json")
+				res, e := gw.Client().Do(req)
+				require.NoError(t, e)
+				defer func() { _ = res.Body.Close() }()
+				require.Equal(t, 200, res.StatusCode)
+				var text, reason, frame string
+				sc := bufio.NewScanner(res.Body)
+				for sc.Scan() {
+					line := sc.Text()
+					if d, ok := extractOpenAISSEDataLine(line); ok {
+						frame = d
+					}
+					if line != "" {
+						continue
+					}
+					text += fixtureClientText(strings.TrimPrefix(in.path, "/v1/"), frame)
+					switch in.name {
+					case "chat":
+						reason += gjson.Get(frame, "choices.0.delta.reasoning_content").Str
+					case "responses":
+						if gjson.Get(frame, "type").Str == "response.reasoning_summary_text.delta" {
+							reason += gjson.Get(frame, "delta").Str
+						}
+					case "messages":
+						if gjson.Get(frame, "delta.type").Str == "thinking_delta" {
+							reason += gjson.Get(frame, "delta.thinking").Str
+						}
+					}
+					frame = ""
+					if reason == "sample" && text == " " {
+						release()
+					}
+				}
+				require.NoError(t, sc.Err())
+				require.Equal(t, "sample", reason)
+				require.Equal(t, " answer", text)
+				require.NoError(t, <-result)
+				wire := gjson.ParseBytes(<-sent)
+				require.Equal(t, RaccoonDefaultModel, wire.Get("model").Str)
+				require.Equal(t, "max", wire.Get("reasoning_effort").Str)
+				require.True(t, wire.Get("stream_options.include_usage").Bool())
+				require.False(t, wire.Get("extra_body.reasoningEffort").Exists())
+			})
+		}
+	}
+}
+
+func TestRaccoonSSEEventBounds(t *testing.T) {
+	s := &OpenAIGatewayService{cfg: rawChatCompletionsTestConfig()}
+	s.cfg.Gateway.SSEEventMaxLines = 2
+	for _, tc := range []struct {
+		wire string
+		good bool
+	}{
+		{"data: {\r\ndata: }\r\n\r\ndata: [DONE]\r\r", true},
+		{"data: {\ndata: middle\ndata: }\n\n", false},
+		{"data: {\ndata: bad}\n\n", false},
+		{"data: \xff\n\n", false},
+	} {
+		lines := s.chatEventLines(iotest.OneByteReader(bytes.NewBufferString(tc.wire)), true)
+		var got []string
+		for lines.Scan() {
+			got = append(got, lines.Text())
+		}
+		if tc.good {
+			require.NoError(t, lines.Err())
+			require.Equal(t, []string{"data: {}", "", "data: [DONE]", ""}, got)
+		} else {
+			require.Error(t, lines.Err())
+			require.Empty(t, got)
+		}
+	}
+}

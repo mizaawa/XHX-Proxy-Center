@@ -178,3 +178,11 @@ Do not commit credential files or HAR/CSV exports.
 上游拆开报告输入、缓存和输出时按累计值合并；`0/0` 尾帧不会清除已知计量，不按字符估算 Token。Chat 保留最后的正文／工具增量，仅推迟未带输出计量的停止信息；只看到 `finish_reason` 就退出的客户端也能拿到已收到的计量。Responses／Messages 的终态和本站记录使用同一计量。
 
 授权长请求检查：`node tools/raccoon_long_stream_probe.mjs gateway 155k`（由本机环境提供 `SUB2API_PROBE_URL` 和 `SUB2API_PROBE_KEY`）。有意付费运行时，探针分别报告长流完整性和首段正文是否在 2 秒内；不输出凭证、提示词或模型正文。已限制的账号不得用于自动重试。
+
+### v0.2.42：小浣熊推理请求和首个客户端事件
+
+对照 [Agent2API 的流式计时器](https://github.com/aimod-cc/Agent2API/blob/3facdfe417cf34159dd7824da669229f02099a60/desktop-tauri/src-tauri/server/src/server/core/upstream/stream_timing.rs) 和实际的 [小浣熊插件](https://github.com/ProvidersPlugin/Agent2Providers/blob/06f39dd8b81ffddc7bb4892c68c6e7eda00cdd4e/wasm/raccoon/src/chat.rs)：插件通过 `/api/web/llm/v2/chat/completions` 请求流式 Chat 和上游用量，[按 SSE 事件拼接多行 data](https://github.com/ProvidersPlugin/Agent2Providers/blob/06f39dd8b81ffddc7bb4892c68c6e7eda00cdd4e/wasm/sdk/src/sse.rs)，随后转发原生增量。它没有另开推理端点，也没有向调用方提前写正文空格。主机把首个推理和首个正文分别计时；这些读数不能替代在客户端读流。
+
+- **出站请求**：对照[已确认的模型规则](https://github.com/ProvidersPlugin/Agent2Providers/blob/06f39dd8b81ffddc7bb4892c68c6e7eda00cdd4e/wasm/raccoon/src/reasoning.rs)，按映射后的原生模型处理。Flash 1017 的 `max` 与 `xhigh` 是不同档位；Chat 的顶层或嵌套档位、Responses 的 `reasoning.effort`、Messages 的 `output_config.effort` 最终使用原生 `reasoning_effort`。Messages 不再无条件注入 `medium`；只在显式启用或自适应思考、又未给档位时按预算映射。对已确认支持开关的 DeepSeek／豆包系列，显式关闭使用 `extra_body.thinking.type=disabled`；不把这些规则套给未知模型。
+- **客户端首字**：按完整事件读取 LF、CRLF 或 CR 结尾的上游流，即使一个 JSON 横跨多行 `data:` 也不丢首段推理。保留已有约定：出现真实推理或明确的思考开始信号才发一个普通文本空格；心跳、角色声明不触发。Chat 接收 `delta.reasoning_content`，Responses 接收 `response.reasoning_summary_text.delta`，Messages 接收 `thinking_delta`。空格不生成用量。上游若直到正文才给出可识别信号，网关不能提前知道它在思考。
+- **本机验证**：`TestRaccoonNativeReasoningBeforeAnswer` 使用 HTTP 模拟上游、网关和客户端，验证实际出站模型、档位及 `include_usage`；客户端必须先读到空格和推理增量，上游才放行正文。三个协议 × 三种换行均通过。`TestRaccoonEmptyRetryScheduleSevenOfTen` 每个协议模拟 10 个请求，其中 7 个首次零输出，检查按现有调度换号后的正文和用量。本次为可复现的本机验证，不是生产账号的延迟测量。

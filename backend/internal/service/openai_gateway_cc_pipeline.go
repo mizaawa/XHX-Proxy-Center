@@ -54,13 +54,17 @@ func (f *flushBeforeUpstreamRead) Read(p []byte) (int, error) {
 
 // newUpstreamSSEScanner 构造读取上游 SSE 流的行扫描器，按配置放大单行上限。
 func (s *OpenAIGatewayService) newUpstreamSSEScanner(r io.Reader) *bufio.Scanner {
+	return s.newCCLineScanner(r, nil)
+}
+
+func (s *OpenAIGatewayService) newCCLineScanner(r io.Reader, split bufio.SplitFunc) *bufio.Scanner {
 	scanner := bufio.NewScanner(r)
 	maxLineSize := defaultMaxLineSize
 	if s.cfg != nil && s.cfg.Gateway.MaxLineSize > 0 {
 		maxLineSize = s.cfg.Gateway.MaxLineSize
 	}
 	scanner.Buffer(make([]byte, 0, 64*1024), maxLineSize)
-	scanner.Split(newBoundedSSESplit(s.cfg, maxLineSize, nil))
+	scanner.Split(newBoundedSSESplit(s.cfg, maxLineSize, split))
 	return scanner
 }
 
@@ -229,6 +233,19 @@ func (s *OpenAIGatewayService) resolveCCFallbackTarget(account *Account) (apiKey
 	return apiKey, targetURL, nil
 }
 
+// prepareCCProviderBody validates mapped native fields before keepalive or OAuth I/O.
+func prepareCCProviderBody(c *gin.Context, account *Account, body []byte, writeError compatErrorWriter) ([]byte, error) {
+	if !account.IsRaccoon() {
+		return body, nil
+	}
+	prepared, err := raccoonoauth.PrepareRequest("chat", body)
+	if err != nil {
+		writeError(c, http.StatusBadRequest, "invalid_request_error", err.Error())
+		return nil, err
+	}
+	return prepared.Body, nil
+}
+
 // sendCCUpstreamRequest 构建并发送 CC 上游请求：分离的上游 context、OpenAI HTTP
 // profile、标准头（含流式 Accept 切换）、客户端 header 白名单透传、自定义 UA 与
 // 账号级 header 覆写，最后经代理发出。传输层失败（DNS/TCP/TLS，无 HTTP 响应）
@@ -250,15 +267,11 @@ func (s *OpenAIGatewayService) sendCCUpstreamRequest(
 		if targetURL != RaccoonChatURL {
 			return nil, nil, errors.New("refusing to send Raccoon credentials to another origin")
 		}
-		prepared, err := raccoonoauth.PrepareRequest("chat", body)
-		if err != nil {
-			return nil, nil, err
-		}
+		var err error
 		account, bearerToken, err = s.raccoonDispatchCredential(ctx, account, "")
 		if err != nil {
 			return nil, nil, err
 		}
-		body = prepared.Body
 		ctx = WithHTTPUpstreamRedirectsDisabled(ctx)
 	}
 	// DeepSeek thinking mode 要求历史 assistant 回传 reasoning_content。
@@ -454,7 +467,7 @@ func (s *OpenAIGatewayService) scanCCStream(
 			body = r
 		}
 	}
-	scanner := s.newUpstreamSSEScanner(body)
+	scanner := s.chatEventLines(body, native)
 	for scanner.Scan() {
 		line := scanner.Text()
 		if event, ok := extractOpenAISSEEventLine(line); checkOutcome && ok && strings.TrimSpace(event) == "error" {

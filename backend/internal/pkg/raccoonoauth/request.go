@@ -30,7 +30,7 @@ func PrepareRequest(protocol string, raw []byte) (*PreparedRequest, error) {
 	var err error
 	switch protocol {
 	case "chat":
-		out.Body = raw
+		out.Body, err = normalizeChatReasoning(raw, root)
 	case "responses":
 		if v := root["conversation"]; len(v) > 0 && !bytes.Equal(bytes.TrimSpace(v), []byte("null")) {
 			return nil, fmt.Errorf("conversation is unsupported on the stateless Raccoon endpoint; send full input history")
@@ -48,6 +48,9 @@ func PrepareRequest(protocol string, raw []byte) (*PreparedRequest, error) {
 		var request apicompat.AnthropicRequest
 		if err = json.Unmarshal(raw, &request); err == nil {
 			chat, err = apicompat.AnthropicToChatCompletionsRequestWithMinOutputTokens(&request, 1)
+			if err == nil {
+				chat.ReasoningEffort = MessagesReasoningEffort(&request)
+			}
 		}
 		// Anthropic identity/cache metadata is not a Chat auth/device signature.
 		for _, field := range []string{"metadata", "cache_control"} {
@@ -63,6 +66,13 @@ func PrepareRequest(protocol string, raw []byte) (*PreparedRequest, error) {
 	}
 	if chat != nil {
 		out.Body, err = json.Marshal(chat)
+		if err != nil {
+			return nil, err
+		}
+		var fields map[string]json.RawMessage
+		if err = json.Unmarshal(out.Body, &fields); err == nil {
+			out.Body, err = normalizeChatReasoning(out.Body, fields)
+		}
 		if err != nil {
 			return nil, err
 		}
