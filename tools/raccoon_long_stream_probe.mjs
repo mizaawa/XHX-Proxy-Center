@@ -24,14 +24,20 @@ export function longChat(rows = 1150) {
   return { model, messages, stream: true, stream_options: { include_usage: true }, reasoning_effort: 'max', max_tokens: 2304 };
 }
 
+export function hiChat() {
+  return { model, messages: [{ role: 'user', content: 'hi' }], stream: true, stream_options: { include_usage: true } };
+}
+
 // Consume complete SSE events, not TCP reads or the first response byte. Keep
 // only counts and timings. In particular report the *last* usage the client saw.
 export async function observe(body, elapsed, onBytes = () => {}) {
-  const m = { first_text_ms: null, last_text_ms: null, first_reason_ms: null, first_reason_or_text_ms: null, first_comment_ms: null,
+  const m = { first_read_ms: null, first_event_ms: null, data_events: 0, first_usage: null,
+    first_text_ms: null, last_text_ms: null, first_reason_ms: null, first_reason_or_text_ms: null, first_comment_ms: null,
     done_ms: null, reason_events: 0, text_events: 0, text_chars: 0, delivery_windows: 0, usage: null, finish: null, error: false };
   let rest = '', event = '', data = [], lastWindow = -1, skipLF = false;
   const decoder = new TextDecoder();
   for await (const bytes of body) {
+    if (bytes.byteLength) m.first_read_ms ??= elapsed();
     onBytes(); rest += decoder.decode(bytes, { stream: true });
     if (skipLF && rest.length) { if (rest[0] === '\n') rest = rest.slice(1); skipLF = false; }
     for (let nl; (nl = rest.search(/[\r\n]/)) >= 0;) {
@@ -46,6 +52,7 @@ export async function observe(body, elapsed, onBytes = () => {}) {
       event = ''; if (!data.length) continue;
       const payload = data.join('\n'); data = []; const now = elapsed();
       if (payload === '[DONE]') { m.done_ms = now; return m; }
+      m.first_event_ms ??= now; m.data_events++;
       const x = JSON.parse(payload);
       if (x.error || x.type === 'error') { m.error = true; return m; }
       for (const choice of x.choices ?? []) {
@@ -60,7 +67,7 @@ export async function observe(body, elapsed, onBytes = () => {}) {
         }
         if (choice.finish_reason) m.finish = choice.finish_reason;
       }
-      if (x.usage) m.usage = usageOf(x.usage);
+      if (x.usage) { m.usage = usageOf(x.usage); m.first_usage ??= m.usage; }
     }
   }
   return m;
@@ -74,8 +81,9 @@ export function completeLongStream(m) {
 
 // A long stream that finishes correctly can still miss the user-facing latency target.
 // Neither result alone demonstrates an improvement over a matched direct request.
-export function evaluate(m) {
-  const stream_complete = completeLongStream(m);
+export function evaluate(m, short = false) {
+  const stream_complete = short ? !m.error && m.done_ms !== null && m.finish === 'stop' && m.first_text_ms !== null &&
+    m.first_usage?.output > 0 && m.usage?.output > 0 : completeLongStream(m);
   const first_text_within_2s = Number.isFinite(m.first_text_ms) && m.first_text_ms >= 0 && m.first_text_ms <= 2000;
   return { stream_complete, first_text_within_2s, passed: stream_complete && first_text_within_2s };
 }
@@ -92,17 +100,17 @@ async function run(label, url, key, request, extraHeaders = {}) {
       await r.body?.cancel(); console.log(JSON.stringify({ route: label, http: r.status, headers_ms, stream_complete: false, first_text_within_2s: null, passed: false }));
       return { passed: false, limited: r.status === 429 };
     }
-    const m = await observe(r.body, elapsed, resetIdle), gates = evaluate(m);
+    const m = await observe(r.body, elapsed, resetIdle), gates = evaluate(m, request.messages.length === 1);
     console.log(JSON.stringify({ route: label, http: r.status, headers_ms, simulated: r.headers.get('x-sub2api-usage-mode') === 'simulated', ...m, ...gates })); return { passed: gates.passed, limited: false };
   } finally { clearTimeout(idle); clearTimeout(total); }
 }
 
 async function main() {
   const mode = process.argv[2], tier = process.argv[3] ?? '102k';
-  if (!['official', 'gateway', 'both'].includes(mode) || !['102k','155k','200k'].includes(tier)) {
-    console.error('Usage: node tools/raccoon_long_stream_probe.mjs official|gateway|both [102k|155k|200k]\nOfficial: RACCOON_CHAT_CREDENTIAL_FILE (single-account export). Gateway: SUB2API_PROBE_URL (full chat endpoint), SUB2API_PROBE_KEY; optional SUB2API_PROBE_MODEL. Paid calls; both makes two requests.'); return false;
+  if (!['official', 'gateway', 'both'].includes(mode) || !['hi','102k','155k','200k'].includes(tier)) {
+    console.error('Usage: node tools/raccoon_long_stream_probe.mjs official|gateway|both [hi|102k|155k|200k]\nOfficial: RACCOON_CHAT_CREDENTIAL_FILE (single-account export). Gateway: SUB2API_PROBE_URL (full chat endpoint), SUB2API_PROBE_KEY; optional SUB2API_PROBE_MODEL. Paid calls; both makes two requests.'); return false;
   }
-  const request = longChat({ '102k': 1150, '155k': 1730, '200k': 2250 }[tier]), targets = [];
+  const request = tier === 'hi' ? hiChat() : longChat({ '102k': 1150, '155k': 1730, '200k': 2250 }[tier]), targets = [];
   if (mode !== 'gateway') {
     const data = JSON.parse((await readFile(process.env.RACCOON_CHAT_CREDENTIAL_FILE, 'utf8')).replace(/^\uFEFF/, ''));
     const a = data.accounts?.[0];

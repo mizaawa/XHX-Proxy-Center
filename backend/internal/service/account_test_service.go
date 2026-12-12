@@ -2243,7 +2243,14 @@ func (s *AccountTestService) testOpenAIChatCompletionsConnection(
 			return s.sendErrorAndEnd(c, err.Error())
 		}
 		req.Header.Set("Accept-Encoding", "identity")
-		resp, err = s.httpUpstream.Do(req, proxyURL, account.ID, account.Concurrency)
+		do := func(r *http.Request) (*http.Response, error) {
+			return s.httpUpstream.Do(r, proxyURL, account.ID, account.Concurrency)
+		}
+		if timing := raccoonTiming(c); timing != nil {
+			resp, err = timing.dispatch(c, req, do)
+		} else {
+			resp, err = do(req)
+		}
 	} else {
 		resp, err = s.httpUpstream.DoWithTLS(req, proxyURL, account.ID, account.Concurrency, s.tlsFPProfileService.ResolveTLSProfile(account))
 	}
@@ -2996,6 +3003,7 @@ func (s *AccountTestService) processOpenAIChatCompletionsStream(c *gin.Context, 
 
 func (s *AccountTestService) processChatCompletionsTestStream(c *gin.Context, body io.Reader, raccoon *raccoonStreamValidator) error {
 	reader := bufio.NewReader(body)
+	timing := raccoonTiming(c)
 	seenJSON := false
 	seenFinish := false
 
@@ -3025,6 +3033,12 @@ func (s *AccountTestService) processChatCompletionsTestStream(c *gin.Context, bo
 		if raccoon != nil {
 			if err := raccoon.observe(jsonStr); err != nil {
 				return s.sendErrorAndEnd(c, err.Error())
+			}
+			if timing != nil && jsonStr != "" && jsonStr != "[DONE]" {
+				timing.mark(&timing.probeFirstData)
+				if raccoon.sawOutput {
+					timing.mark(&timing.probeFirstOutput)
+				}
 			}
 		}
 		if jsonStr == "[DONE]" {
@@ -3059,6 +3073,9 @@ func (s *AccountTestService) processChatCompletionsTestStream(c *gin.Context, bo
 			if delta, ok := choice["delta"].(map[string]any); ok {
 				if text, ok := delta["content"].(string); ok && text != "" {
 					s.sendEvent(c, TestEvent{Type: "content", Text: text})
+					if timing != nil && strings.TrimSpace(text) != "" {
+						timing.mark(&timing.probeTextFlush)
+					}
 				}
 			}
 			if message, ok := choice["message"].(map[string]any); ok {

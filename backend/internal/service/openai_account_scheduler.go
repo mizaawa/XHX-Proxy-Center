@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"hash/fnv"
 	"log/slog"
+	"maps"
 	"math"
 	"sort"
 	"strconv"
@@ -2219,6 +2220,21 @@ func (s *OpenAIGatewayService) selectAccountWithScheduler(
 	useUpstreamTokenCost bool,
 ) (*AccountSelectionResult, OpenAIAccountScheduleDecision, error) {
 	selection, decision, err := s.selectAccountWithSchedulerBySize(ctx, groupID, previousResponseID, sessionHash, requestedModel, excludedIDs, requiredTransport, requiredCapability, requiredImageCapability, requireCompact, platform, previousResponseCanMove, useUpstreamTokenCost)
+	// A repeated first prompt is a cache hint, not an owner pin. Keep the
+	// existing wait plan unless another eligible account actually grants a slot.
+	if err == nil && selection != nil && selection.WaitPlan != nil && !selection.Acquired &&
+		decision.Layer == openAIAccountScheduleLayerSessionSticky && selection.Account.IsRaccoon() &&
+		previousResponseID == "" && isRaccoonInitialContentAffinity(ctx, sessionHash) {
+		excluded := make(map[int64]struct{}, len(excludedIDs)+1)
+		maps.Copy(excluded, excludedIDs)
+		excluded[selection.Account.ID] = struct{}{}
+		// No session hash: this capacity spillover must not move the original binding.
+		other, alternate, pickErr := s.selectAccountWithSchedulerBySize(ctx, groupID, "", "", requestedModel, excluded, requiredTransport, requiredCapability, requiredImageCapability, requireCompact, platform, previousResponseCanMove, useUpstreamTokenCost)
+		if pickErr == nil && other != nil && other.Acquired {
+			alternate.LatencyMs += decision.LatencyMs
+			return other, alternate, nil
+		}
+	}
 	if err == nil || openAIProxyStreamQuarantineBypassed(ctx) {
 		return selection, decision, err
 	}

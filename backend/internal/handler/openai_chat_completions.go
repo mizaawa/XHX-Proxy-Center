@@ -322,7 +322,7 @@ func (h *OpenAIGatewayHandler) ChatCompletions(c *gin.Context) {
 		service.SetOpsLatencyMs(c, service.OpsRoutingLatencyMsKey, time.Since(routingStart).Milliseconds())
 		forwardStart := time.Now()
 		if account.IsRaccoon() {
-			c.Set(service.OpsUpstreamLatencyMsKey, nil) // never reuse timing from a previous attempt
+			service.BeginRaccoonDispatchTiming(c, forwardStart, reqStream)
 		}
 
 		forwardBody := poolPolicyBody
@@ -356,7 +356,7 @@ func (h *OpenAIGatewayHandler) ChatCompletions(c *gin.Context) {
 		h.recordCyberPolicyIfMarked(c, apiKey, account, subscription, reqModel, err != nil, cyberBlockBodyChat, clientRequestedUsageFields(c, attemptPolicy.Mapping, reqModel, ""), service.HashUsageRequestPayload(body))
 
 		forwardDurationMs := time.Since(forwardStart).Milliseconds()
-		if reqStream && account.IsRaccoon() {
+		if account.IsRaccoon() {
 			logRaccoonStreamTiming(c, reqLog, account.ID, scheduleDecision.Layer, switchCount, len(body), selectionMs, slotMs, forwardStart.Sub(requestStart).Milliseconds(), forwardDurationMs, result)
 		}
 		upstreamLatencyMs, _ := getContextInt64(c, service.OpsUpstreamLatencyMsKey)

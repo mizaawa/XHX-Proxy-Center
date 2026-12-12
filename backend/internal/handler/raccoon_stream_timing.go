@@ -36,6 +36,7 @@ func logRaccoonStreamTiming(c *gin.Context, log *zap.Logger, accountID int64, la
 		zap.Int64("forward_ms", forwardMs),
 		zap.Bool("saw_first_token", first != nil),
 	}
+	fields = append(fields, service.RaccoonDispatchFields(c)...)
 	if ms, ok := getContextInt64(c, service.OpsUpstreamLatencyMsKey); ok {
 		fields = append(fields, zap.Int64("upstream_headers_ms", ms))
 		if afterUpload, seen := getContextInt64(c, service.OpsRaccoonPostUploadHeadersMsKey); seen {

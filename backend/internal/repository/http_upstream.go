@@ -1556,9 +1556,17 @@ func decompressResponseBody(resp *http.Response) {
 	}
 
 	originalBody := resp.Body
+	mediaType, _, _ := strings.Cut(resp.Header.Get("Content-Type"), ";")
+	sse := strings.EqualFold(strings.TrimSpace(mediaType), "text/event-stream")
 	var reader io.Reader
 	switch ce {
 	case "gzip":
+		if sse {
+			// gzip.NewReader reads the header synchronously. Let the stream's
+			// timed Read own that wait, not the response-header path.
+			reader = &sseGzipReader{src: originalBody}
+			break
+		}
 		gr, err := gzip.NewReader(resp.Body)
 		if err != nil {
 			return // 解压失败，保持原样
@@ -1569,6 +1577,17 @@ func decompressResponseBody(resp *http.Response) {
 	case "deflate":
 		reader = flate.NewReader(resp.Body)
 	case "zstd":
+		if sse {
+			// A valid flushed block (e.g. a short SSE comment) can be smaller
+			// than HeaderMaxSize. Decode on demand, without Peek or read-ahead.
+			zr, err := zstd.NewReader(originalBody, zstd.WithDecoderConcurrency(1), zstd.WithDecodeBuffersBelow(0))
+			if err != nil {
+				slog.Warn("zstd_decompress_failed", "error", err)
+				return
+			}
+			reader = &zstdResponseReader{ReadCloser: zr.IOReadCloser()}
+			break
+		}
 		bufferedBody := bufio.NewReader(resp.Body)
 		resp.Body = &decompressedBody{reader: bufferedBody, closer: originalBody}
 
@@ -1593,6 +1612,30 @@ func decompressResponseBody(resp *http.Response) {
 	resp.Header.Del("Content-Encoding")
 	resp.Header.Del("Content-Length") // 解压后长度不确定
 	resp.ContentLength = -1
+	resp.Uncompressed = true
+}
+
+type sseGzipReader struct {
+	src io.Reader
+	zr  *gzip.Reader
+	err error
+}
+
+func (r *sseGzipReader) Read(p []byte) (int, error) {
+	if r.zr == nil && r.err == nil {
+		r.zr, r.err = gzip.NewReader(r.src)
+	}
+	if r.err != nil {
+		return 0, r.err
+	}
+	return r.zr.Read(p)
+}
+
+func (r *sseGzipReader) Close() error {
+	if r.zr == nil {
+		return nil
+	}
+	return r.zr.Close()
 }
 
 type zstdResponseReader struct {

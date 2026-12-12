@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { longChat, observe, completeLongStream, evaluate } from './raccoon_long_stream_probe.mjs';
+import { hiChat, longChat, observe, completeLongStream, evaluate } from './raccoon_long_stream_probe.mjs';
 const encode = s => Buffer.from(s);
 
 test('first complete text event, not comment, role, reasoning or partial TCP read', async () => {
@@ -16,9 +16,25 @@ test('first complete text event, not comment, role, reasoning or partial TCP rea
     at = 1002; yield encode('data: {"choices":[],"usage":{"prompt_tokens":10,"completion_tokens":2,"prompt_tokens_details":{"cached_tokens":4}}}\n\ndata: [DONE]\n\n');
   }
   const m = await observe(stream(), () => at);
+  assert.equal(m.first_read_ms, 5); assert.equal(m.first_event_ms, 5); assert.equal(m.data_events, 6);
   assert.equal(m.first_comment_ms, 5); assert.equal(m.first_reason_ms, 10); assert.equal(m.first_text_ms, 50);
   assert.equal(m.last_text_ms, 1000); assert.equal(m.done_ms, 1002); assert.equal(m.delivery_windows, 2);
   assert.deepEqual(m.usage, { input: 10, output: 2, cache: 4 }); assert.equal(evaluate(m).passed, false);
+});
+test('hi can finish in one event; early zero usage is visible even with a valid trailer', async () => {
+  const req = hiChat();
+  assert.deepEqual(req.messages, [{ role: 'user', content: 'hi' }]);
+  assert.equal(req.stream, true); assert.equal(req.stream_options.include_usage, true);
+  assert.equal(req.reasoning_effort, undefined);
+  const answer = 'data: {"choices":[{"delta":{"content":"hi"},"finish_reason":"stop"}],"usage":{"completion_tokens":4}}\n\ndata: [DONE]\n\n';
+  const zero = 'data: {"choices":[],"usage":{"completion_tokens":0}}\n\n';
+  for (const prefix of ['', zero]) {
+    const m = await observe([encode(prefix + answer)], () => 1000);
+    assert.equal(m.first_usage.output, prefix ? 0 : 4);
+    assert.equal(m.usage.output, 4);
+    assert.equal(evaluate(m, true).passed, !prefix);
+    assert.equal(evaluate(m).passed, false);
+  }
 });
 test('do not hide a zero trailer, truncated response, or stream error', async () => {
   const real = 'data: {"choices":[{"delta":{"content":"hello"}}],"usage":{"prompt_tokens":10,"completion_tokens":2}}\n\n';

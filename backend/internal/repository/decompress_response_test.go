@@ -1,19 +1,96 @@
 package repository
 
 import (
+	"bufio"
 	"bytes"
 	"compress/flate"
 	"compress/gzip"
 	"io"
 	"log/slog"
 	"net/http"
+	"net/http/httptest"
 	"testing"
+	"time"
 
 	"github.com/andybalholm/brotli"
 	"github.com/klauspost/compress/zstd"
 	"github.com/stretchr/testify/require"
 	"github.com/tidwall/gjson"
 )
+
+// Even if an intermediary ignores Accept-Encoding: identity, the response
+// headers must be returned before body I/O so the stream idle timer can start.
+func TestDecompressResponseBodySSEProgress(t *testing.T) {
+	for _, encoding := range []string{"gzip", "zstd", "br", "deflate"} {
+		t.Run(encoding, func(t *testing.T) {
+			var wire bytes.Buffer
+			var enc interface {
+				io.WriteCloser
+				Flush() error
+			}
+			var err error
+			switch encoding {
+			case "gzip":
+				enc = gzip.NewWriter(&wire)
+			case "zstd":
+				enc, err = zstd.NewWriter(&wire)
+			case "br":
+				enc = brotli.NewWriter(&wire)
+			case "deflate":
+				enc, err = flate.NewWriter(&wire, flate.DefaultCompression)
+			}
+			require.NoError(t, err)
+			_, err = io.WriteString(enc, ":\n\n")
+			require.NoError(t, err)
+			require.NoError(t, enc.Flush())
+			boundary := wire.Len()
+			_, err = io.WriteString(enc, "data: [DONE]\n\n")
+			require.NoError(t, err)
+			require.NoError(t, enc.Close())
+			allowBody, allowTail := make(chan struct{}), make(chan struct{})
+			abort := make(chan struct{})
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "text/event-stream; charset=utf-8")
+				w.Header().Set("Content-Encoding", encoding)
+				_ = http.NewResponseController(w).Flush()
+				select {
+				case <-allowBody:
+				case <-abort:
+					return
+				}
+				_, _ = w.Write(wire.Bytes()[:boundary])
+				_ = http.NewResponseController(w).Flush()
+				select {
+				case <-allowTail:
+				case <-abort:
+					return
+				}
+				_, _ = w.Write(wire.Bytes()[boundary:])
+			}))
+			defer srv.Close()
+			defer close(abort)
+			req, err := http.NewRequest(http.MethodGet, srv.URL, nil)
+			require.NoError(t, err)
+			req.Header.Set("Accept-Encoding", "identity")
+			client := srv.Client()
+			client.Timeout = 3 * time.Second
+			resp, err := doUpstreamRequest(client, req)
+			require.NoError(t, err)
+			defer func() { _ = resp.Body.Close() }()
+			require.Empty(t, resp.Header.Get("Content-Encoding"), "decoder tried to read before returning headers")
+			require.True(t, resp.Uncompressed)
+			close(allowBody)
+			reader := bufio.NewReader(resp.Body)
+			line, err := reader.ReadString('\n')
+			require.NoError(t, err, "first %d compressed bytes were held", boundary)
+			require.Equal(t, ":\n", line)
+			close(allowTail)
+			tail, err := io.ReadAll(reader)
+			require.NoError(t, err)
+			require.Equal(t, "\ndata: [DONE]\n\n", string(tail))
+		})
+	}
+}
 
 func TestDecompressResponseBodyZstdUsage(t *testing.T) {
 	payload := []byte(`{"usage":{"input_tokens":123,"output_tokens":45,"cache_read_input_tokens":67}}`)

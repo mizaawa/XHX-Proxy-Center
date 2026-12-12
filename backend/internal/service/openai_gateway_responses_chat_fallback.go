@@ -33,6 +33,7 @@ func (s *OpenAIGatewayService) forwardResponsesViaRawChatCompletions(
 	body []byte,
 	startTime time.Time,
 ) (*OpenAIForwardResult, error) {
+	startTime = raccoonForwardStart(c, account, startTime)
 	if account.IsRaccoon() && gjson.GetBytes(body, "conversation").Type != gjson.Null {
 		err := fmt.Errorf("conversation is unsupported on the stateless Raccoon endpoint; send full input history")
 		writeOpenAIResponsesFallbackError(c, http.StatusBadRequest, "invalid_request_error", err.Error())
@@ -308,6 +309,7 @@ func (s *OpenAIGatewayService) streamChatCompletionsAsResponses(
 			Stream:                        true,
 			Duration:                      time.Since(startTime),
 			FirstTokenMs:                  scan.FirstTokenMs,
+			RawChatFirstDataMs:            scan.FirstDataMs,
 			RawChatFirstTextFlushMs:       firstTextFlushMs,
 			ClientDisconnect:              clientDisconnected,
 		}

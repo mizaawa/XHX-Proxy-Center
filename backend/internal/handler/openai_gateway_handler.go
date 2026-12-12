@@ -972,7 +972,7 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 		service.SetOpsLatencyMs(c, service.OpsRoutingLatencyMsKey, time.Since(routingStart).Milliseconds())
 		forwardStart := time.Now()
 		if account.IsRaccoon() {
-			c.Set(service.OpsUpstreamLatencyMsKey, nil) // never reuse timing from a previous attempt
+			service.BeginRaccoonDispatchTiming(c, forwardStart, reqStream)
 		}
 		// 用扣除非语义心跳字节的口径快照：心跳注释不构成语义响应，
 		// 不能因心跳字节变化而放弃 failover 换号（#3887）。
@@ -1008,7 +1008,7 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 			h.recordCyberPolicyIfMarked(c, apiKey, account, subscription, reqModel, err != nil, sessionHashBody, clientRequestedUsageFields(c, attemptPolicy.Mapping, reqModel, ""), getRequestPayloadHash())
 		}
 		forwardDurationMs := time.Since(forwardStart).Milliseconds()
-		if reqStream && account.IsRaccoon() {
+		if account.IsRaccoon() {
 			logRaccoonStreamTiming(c, reqLog, account.ID, scheduleDecision.Layer, switchCount, len(body), selectionMs, slotMs, forwardStart.Sub(requestStart).Milliseconds(), forwardDurationMs, result)
 		}
 		upstreamLatencyMs, _ := getContextInt64(c, service.OpsUpstreamLatencyMsKey)
@@ -1655,7 +1655,7 @@ func (h *OpenAIGatewayHandler) Messages(c *gin.Context) {
 		service.SetOpsLatencyMs(c, service.OpsRoutingLatencyMsKey, time.Since(routingStart).Milliseconds())
 		forwardStart := time.Now()
 		if account.IsRaccoon() {
-			c.Set(service.OpsUpstreamLatencyMsKey, nil) // never reuse timing from a previous attempt
+			service.BeginRaccoonDispatchTiming(c, forwardStart, reqStream)
 		}
 
 		defaultMappedModel := strings.TrimSpace(effectiveMappedModel)
@@ -1683,7 +1683,7 @@ func (h *OpenAIGatewayHandler) Messages(c *gin.Context) {
 		}
 		h.recordCyberPolicyIfMarked(c, apiKey, account, subscription, reqModel, err != nil, cyberBlockBodyMsg, clientRequestedUsageFields(c, attemptPolicyMsg.Mapping, reqModel, ""), service.HashUsageRequestPayload(body))
 		forwardDurationMs := time.Since(forwardStart).Milliseconds()
-		if reqStream && account.IsRaccoon() {
+		if account.IsRaccoon() {
 			logRaccoonStreamTiming(c, reqLog, account.ID, scheduleDecision.Layer, switchCount, len(body), selectionMs, slotMs, forwardStart.Sub(requestStart).Milliseconds(), forwardDurationMs, result)
 		}
 		upstreamLatencyMs, _ := getContextInt64(c, service.OpsUpstreamLatencyMsKey)

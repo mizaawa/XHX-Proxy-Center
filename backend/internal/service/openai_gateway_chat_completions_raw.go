@@ -74,6 +74,7 @@ func (s *OpenAIGatewayService) forwardAsRawChatCompletionsWithStartTime(
 	defaultMappedModel string,
 	startTime time.Time,
 ) (*OpenAIForwardResult, error) {
+	startTime = raccoonForwardStart(c, account, startTime)
 
 	// 1. Parse minimal fields needed for routing/billing
 	originalModel := gjson.GetBytes(body, "model").String()
@@ -635,6 +636,20 @@ func (s *OpenAIGatewayService) streamRawChatCompletions(
 						trailingUsage = p
 						skipSeparator = true
 						continue
+					}
+					// Some clients latch the first usage object. The meter already
+					// retained this partial snapshot; never delay a live delta for it.
+					if nativeMeter.usage.OutputTokens <= 0 && gjson.Get(p, "usage").IsObject() {
+						if len(gjson.Get(p, "choices").Array()) == 0 {
+							skipSeparator = true
+							continue
+						}
+						live, err := sjson.Delete(p, "usage")
+						if err != nil {
+							streamErr = err
+							break
+						}
+						line = line[:len(line)-len(p)] + live
 					}
 				}
 			}

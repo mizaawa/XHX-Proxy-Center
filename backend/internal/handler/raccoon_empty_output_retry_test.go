@@ -25,9 +25,10 @@ import (
 // selection, dispatch, SSE conversion, failover exclusion and usage recording.
 type raccoonRetryTransport struct {
 	service.HTTPUpstream
-	hits   []int64
-	empty  int
-	signal bool
+	hits      []int64
+	empty     int
+	signal    bool
+	earlyZero bool
 }
 
 func (u *raccoonRetryTransport) Do(req *http.Request, _ string, id int64, _ int) (*http.Response, error) {
@@ -43,11 +44,44 @@ func (u *raccoonRetryTransport) Do(req *http.Request, _ string, id int64, _ int)
 		u.empty--
 		wire += frame(`{}`, `"stop"`, `,"usage":{"prompt_tokens":99,"completion_tokens":0}`)
 	} else {
-		wire += frame(`{"content":"answer"}`, `"stop"`, `,"usage":{"input_tokens":12,"prompt_cache_hit_tokens":3}`)
+		usage := `,"usage":{"input_tokens":12,"prompt_cache_hit_tokens":3}`
+		if u.earlyZero {
+			usage = `,"usage":{"prompt_tokens":12,"completion_tokens":0,"prompt_cache_hit_tokens":3}`
+			wire += `data: {"choices":[],"usage":{"prompt_tokens":12,"completion_tokens":0}}` + "\n\n"
+		}
+		wire += frame(`{"content":"answer"}`, `"stop"`, usage)
 		wire += "data: {\"choices\":[],\"usage\":{\"output_tokens\":4}}\n\ndata: {\"choices\":[],\"usage\":{\"prompt_tokens\":0,\"completion_tokens\":0}}\n\n"
 	}
 	wire += "data: [DONE]\n\n"
 	return &http.Response{StatusCode: 200, Header: http.Header{"Content-Type": []string{"text/event-stream"}}, Body: io.NopCloser(strings.NewReader(wire))}, nil
+}
+
+func TestRaccoonChatFirstUsageIsNotPlaceholder(t *testing.T) {
+	up := &raccoonRetryTransport{earlyZero: true}
+	ledger := new(raccoonRetryLedger)
+	router := newRaccoonRetryRouter(t, up, ledger)
+	rec := httptest.NewRecorder()
+	const body = `{"model":"` + service.RaccoonDefaultModel + `","stream":true,"messages":[{"role":"user","content":"hi"}]}`
+	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(body))
+	req.Header.Set("Content-Type", "application/json")
+	router.ServeHTTP(rec, req)
+	require.Equal(t, http.StatusOK, rec.Code)
+	var outputs []int64
+	var text string
+	for line := range strings.SplitSeq(rec.Body.String(), "\n") {
+		p, ok := strings.CutPrefix(line, "data: ")
+		if !ok {
+			continue
+		}
+		text += gjson.Get(p, "choices.0.delta.content").Str
+		if usage := gjson.Get(p, "usage"); usage.IsObject() {
+			outputs = append(outputs, usage.Get("completion_tokens").Int())
+		}
+	}
+	require.Equal(t, "answer", text)
+	require.Equal(t, []int64{4, 4}, outputs, "first usage and final SDK trailer must agree")
+	require.Len(t, ledger.logs, 1)
+	require.Equal(t, 4, ledger.logs[0].OutputTokens)
 }
 
 type raccoonRetryLedger struct {
@@ -60,7 +94,7 @@ func (l *raccoonRetryLedger) CreateBestEffort(_ context.Context, r *service.Usag
 	return nil
 }
 
-func newRaccoonRetryRouter(t *testing.T, u *raccoonRetryTransport, l *raccoonRetryLedger) *gin.Engine {
+func newRaccoonRetryRouter(t *testing.T, u service.HTTPUpstream, l *raccoonRetryLedger, layers ...gin.HandlerFunc) *gin.Engine {
 	t.Helper()
 	repo := &grokCredentialHandlerRepo{}
 	for i := range 2 {
@@ -69,6 +103,8 @@ func newRaccoonRetryRouter(t *testing.T, u *raccoonRetryTransport, l *raccoonRet
 	}
 	cfg := &config.Config{RunMode: config.RunModeSimple}
 	cfg.Gateway.MaxAccountSwitches = 2
+	cfg.Gateway.StreamKeepaliveInterval = 10
+	cfg.Gateway.StreamDataIntervalTimeout = 90
 	billing := service.NewBillingCacheService(nil, nil, nil, nil, nil, nil, cfg, nil)
 	t.Cleanup(billing.Stop)
 	gateway := service.NewOpenAIGatewayService(repo, l, nil, nil, nil, nil, nil, cfg, nil, nil, service.NewBillingService(cfg, nil), nil, billing, u, &service.DeferredService{}, nil, nil, nil, nil, nil, nil, nil)
@@ -77,6 +113,7 @@ func newRaccoonRetryRouter(t *testing.T, u *raccoonRetryTransport, l *raccoonRet
 	gid := int64(123)
 	key := &service.APIKey{ID: 4, GroupID: &gid, User: &service.User{ID: 3, Status: service.StatusActive}, Group: &service.Group{ID: gid, Platform: service.PlatformRaccoon, Status: service.StatusActive}}
 	r := gin.New()
+	r.Use(layers...)
 	r.Use(func(c *gin.Context) {
 		c.Set(string(middleware.ContextKeyAPIKey), key)
 		c.Set(string(middleware.ContextKeyUser), middleware.AuthSubject{UserID: 3, Concurrency: 1})

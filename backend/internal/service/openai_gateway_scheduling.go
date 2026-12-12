@@ -187,6 +187,7 @@ func (s *OpenAIGatewayService) GenerateSessionHash(c *gin.Context, body []byte) 
 	if currentHash == "" {
 		return ""
 	}
+	currentHash, legacyHash = scopeRaccoonContentAffinity(c, body, currentHash, legacyHash)
 	attachOpenAILegacySessionHashToGin(c, legacyHash)
 	return currentHash
 }

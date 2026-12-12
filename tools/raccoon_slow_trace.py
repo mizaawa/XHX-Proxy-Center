@@ -7,6 +7,8 @@ import sys
 
 FIELDS = (
     'selection_ms', 'account_slot_ms', 'switch_count', 'pre_forward_ms', 'forward_ms',
+    'credential_ms', 'retry_credential_ms', 'dispatch_count', 'dispatch_start_ms',
+    'dispatch_to_conn_ms', 'conn_to_upload_ms', 'response_start_ms', 'headers_at_ms', 'forward_first_read_ms',
     'upstream_headers_ms', 'upstream_post_upload_headers_ms', 'forward_first_data_ms',
     'forward_first_token_ms', 'forward_first_output_flush_ms', 'forward_first_text_flush_ms', 'input_tokens',
     'output_tokens', 'cache_read_tokens', 'request_bytes',
@@ -20,16 +22,22 @@ def summarize(line, minimum):
             event = json.loads(event['log'])
     except (ValueError, TypeError, RecursionError):
         return None
-    if not isinstance(event, dict) or not any(event.get(k) == 'raccoon.stream_timing' for k in ('msg', 'message', 'event')):
+    if not isinstance(event, dict):
+        return None
+    kinds = [event.get(k) for k in ('msg', 'message', 'event')]
+    probe = 'raccoon.probe_timing' in kinds
+    if not probe and 'raccoon.stream_timing' not in kinds:
         return None
     out = {k: event[k] for k in FIELDS if type(event.get(k)) is int and 0 <= event[k] < 2**63}
     first = out.get('forward_first_token_ms')
     observed = out.get('forward_first_text_flush_ms', first if first is not None else out.get('forward_ms'))
     if observed is None or out.get('pre_forward_ms', 0) + observed < minimum:
         return None
-    seen = event.get('saw_first_token')
-    if type(seen) is bool:
-        out['saw_first_token'] = seen
+    if probe:
+        out['account_test'] = True
+    for name in ('saw_first_token', 'connection_reused', 'stream', 'upstream_decompressed'):
+        if type(event.get(name)) is bool:
+            out[name] = event[name]
     flushed = out.get('forward_first_output_flush_ms')
     if first is not None and flushed is not None and flushed >= first:
         out['first_token_to_local_flush_ms'] = flushed - first
@@ -53,7 +61,7 @@ def main():
     for event in last:
         print(json.dumps(event, separators=(',', ':')))
     if not last:
-        print('No matching structured raccoon.stream_timing event was found; this is not evidence that no slow requests occurred.', file=sys.stderr)
+        print('No matching structured Raccoon timing event was found; this is not evidence that no slow requests occurred.', file=sys.stderr)
         return 1
     return 0
 

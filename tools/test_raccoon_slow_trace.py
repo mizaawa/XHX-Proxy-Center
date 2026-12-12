@@ -4,6 +4,20 @@ from raccoon_slow_trace import summarize
 
 
 class SlowTraceTests(unittest.TestCase):
+    def test_probe_and_gateway_comparison(self):
+        safe = dict(credential_ms=10, dispatch_count=1, dispatch_start_ms=15, dispatch_to_conn_ms=100,
+                    conn_to_upload_ms=5, upstream_post_upload_headers_ms=880, headers_at_ms=1000,
+                    connection_reused=False, stream=True, response_start_ms=995, forward_first_read_ms=1020,
+                    forward_first_token_ms=1100, upstream_decompressed=True)
+        for name in ('raccoon.probe_timing', 'raccoon.stream_timing'):
+            raw = dict(safe, msg=name, account_id=77, proxy_url='hidden', request_body='hidden',
+                       retry_credential_ms='not-a-number', api_key='hidden')
+            expected = dict(safe)
+            if name == 'raccoon.probe_timing':
+                expected['account_test'] = True
+            self.assertEqual(summarize(json.dumps(raw), 0), expected)
+            self.assertIsNone(summarize(json.dumps(raw), 5000))
+
     def test_allowlist_and_docker_wrapper(self):
         e = dict(msg='raccoon.stream_timing', pre_forward_ms=10, forward_first_token_ms=30001,
                  forward_first_output_flush_ms=30004, output_tokens=0, account_id=56,

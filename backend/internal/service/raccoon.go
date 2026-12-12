@@ -267,7 +267,12 @@ func (s *AccountTestService) testRaccoonAccountConnection(c *gin.Context, a *Acc
 	if s.openaiGatewayService == nil {
 		return s.sendErrorAndEnd(c, "Raccoon gateway unavailable")
 	}
+	BeginRaccoonDispatchTiming(c, time.Now(), true)
+	timing := raccoonTiming(c)
+	defer timing.logProbe(c, a.ID)
+	started := time.Now()
 	attempt, token, err := s.openaiGatewayService.raccoonDispatchCredential(c.Request.Context(), a, "")
+	timing.credential = time.Since(started)
 	if err != nil {
 		return s.sendErrorAndEnd(c, err.Error())
 	}

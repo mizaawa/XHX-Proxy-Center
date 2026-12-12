@@ -10,9 +10,7 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
-	"net/http/httptrace"
 	"strings"
-	"sync/atomic"
 	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/pkg/apicompat"
@@ -263,12 +261,20 @@ func (s *OpenAIGatewayService) sendCCUpstreamRequest(
 	userAgent string,
 	grokCacheIdentity string,
 ) (*http.Response, *Account, error) {
+	var timing *raccoonDispatchTiming
 	if account.IsRaccoon() {
 		if targetURL != RaccoonChatURL {
 			return nil, nil, errors.New("refusing to send Raccoon credentials to another origin")
 		}
 		var err error
+		timing = raccoonTiming(c)
+		if timing == nil {
+			BeginRaccoonDispatchTiming(c, time.Now(), stream)
+			timing = raccoonTiming(c)
+		}
+		started := time.Now()
 		account, bearerToken, err = s.raccoonDispatchCredential(ctx, account, "")
+		timing.credential = time.Since(started)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -339,9 +345,7 @@ func (s *OpenAIGatewayService) sendCCUpstreamRequest(
 		if err := applyRaccoonHeaders(upstreamReq, account); err != nil {
 			return nil, nil, err
 		}
-		// The native client pins conversation affinity so the upstream prefix
-		// cache survives every turn. Without these headers a 200k-token history
-		// is re-prefilled on each request, which is what makes TTFT ≈ total time.
+		// Keep native conversation affinity independent of local account scheduling.
 		var inbound http.Header
 		if c != nil && c.Request != nil {
 			inbound = c.Request.Header
@@ -362,31 +366,23 @@ func (s *OpenAIGatewayService) sendCCUpstreamRequest(
 	}
 	// Routing/slot latency has already been recorded by the handler. Measure
 	// dispatch through upstream response headers separately from SSE output.
+	do := func(req *http.Request) (*http.Response, error) {
+		return s.doOpenAIUpstream(req, proxyURL, account)
+	}
 	dispatch := func(req *http.Request) (*http.Response, error) {
-		if !stream || !account.IsRaccoon() {
-			return s.doOpenAIUpstream(req, proxyURL, account)
+		if timing == nil {
+			return do(req)
 		}
-		// Keep the credential refresh retry's upload timing separate. A transport
-		// without httptrace support must not report zero as an observed duration.
-		c.Set(OpsRaccoonPostUploadHeadersMsKey, nil)
-		var sent atomic.Pointer[time.Time]
-		trace := &httptrace.ClientTrace{WroteRequest: func(info httptrace.WroteRequestInfo) {
-			if info.Err == nil {
-				now := time.Now()
-				sent.Store(&now)
-			}
-		}}
-		resp, err := s.doOpenAIUpstream(req.WithContext(httptrace.WithClientTrace(req.Context(), trace)), proxyURL, account)
-		if completed := sent.Load(); err == nil && resp != nil && completed != nil {
-			SetOpsLatencyMs(c, OpsRaccoonPostUploadHeadersMsKey, time.Since(*completed).Milliseconds())
-		}
-		return resp, err
+		return timing.dispatch(c, req, do)
 	}
 	headersStart := time.Now()
 	resp, err := dispatch(upstreamReq)
 	if err == nil && account.IsRaccoon() && resp.StatusCode == http.StatusUnauthorized {
 		// Refresh a legacy credential once; IAM requires a new browser login.
-		if next, token, refreshErr := s.raccoonDispatchCredential(ctx, account, bearerToken); refreshErr == nil && token != bearerToken {
+		started := time.Now()
+		next, token, refreshErr := s.raccoonDispatchCredential(ctx, account, bearerToken)
+		timing.retryCredential = time.Since(started)
+		if refreshErr == nil && token != bearerToken {
 			account = next
 			_ = resp.Body.Close()
 			retry := upstreamReq.Clone(upstreamReq.Context())
@@ -414,6 +410,7 @@ func (s *OpenAIGatewayService) sendCCUpstreamRequest(
 // ccStreamScanState 是 scanCCStream 返回的读取状态快照。
 type ccStreamScanState struct {
 	RaccoonOutputCommitted bool
+	FirstDataMs            *int
 	// Usage 为 include_usage chunk 中最近一次出现的用量（上游可能重复发送，
 	// 总是保留最新值）；终态事件中的用量由调用方在 finalize 阶段自行覆盖。
 	Usage OpenAIUsage
@@ -511,6 +508,10 @@ func (s *OpenAIGatewayService) scanCCStream(
 			}
 		}
 		if native {
+			if st.FirstDataMs == nil && payload != "[DONE]" {
+				ms := int(time.Since(startTime).Milliseconds())
+				st.FirstDataMs = &ms
+			}
 			var err error
 			payload, err = nativeMeter.observe(payload, &raccoonValidation)
 			if err != nil {

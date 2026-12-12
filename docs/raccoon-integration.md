@@ -243,3 +243,31 @@ v0.2.45 只修正 CI 的静态检查（十六进制判断的 De Morgan 写法）
 Chat 的停止帧和 `[DONE]` 前的 `choices: []` 用量帧兼容两种客户端读法。Messages 继续把缓存命中与未缓存输入分开列出。空的普通回复、没有完成标记的流或无效工具参数不会因为估算而成功。只读 `completion_tokens`、忽略标记的第三方计费程序需要自行处理估算值。
 
 复现：在 `backend` 下运行 `go test -tags=unit ./internal/service -run 'TestRaccoon(FirstEventBeforeUpstreamCompletion|ClientAndLedgerOutput|NoEstimatedSuccessOnInvalidReply)'`。这些是本地 HTTP 和协议回归，不是商汤线上延迟基准。事件形态对照 [Coding2API 的小浣熊事件](https://github.com/RobbsLuo/Coding2API/blob/fbbfa4e13aa1952c9ee25006838694054b95776a/src/provider/raccoon/events.py)，用量请求对照 [CLIProxyAPI 的 OpenAI 兼容出站](https://github.com/router-for-me/CLIProxyAPI/blob/60c4f9a7395c20c140d244740a766158137efbae/internal/runtime/executor/openai_compat_executor.go)。本次修改不新增小浣熊原生端点或其他 CLI 供应商的登录方式。
+
+### v0.2.47：短请求调度、压缩流预读与首份用量
+
+本地复现：同组、同模型、没有显式会话的 `hi` 以前可跨 API Key 命中同一个内容绑定。A 满载、B 空闲时，普通调度器和关闭粘性逃逸的高级调度器都能返回 A 的等待计划。现在小浣熊内容回退的主键与兼容键均按 API Key ID 隔离。仅有一条用户消息或字符串 `input`，且没有明确会话或历史的请求，在命中绑定等待时再尝试一次排除 A 的正常选号。只有实际取得备用槽位才使用它；否则保留原等待计划。重试选号不发送推理请求，不改变上游会话头或凭证校验。
+
+本地传输捕获中，后台连接测试和流式 Chat 发送 `hi` 时 JSON 语义相同。API 还会带会话、轮次头，可能带客户端 UA 和语言。Responses 和 Messages 先转换成 Chat，保留各自的输出上限等选项。三种入口的流式和非流式各发一次请求，未指定思考时没有新增思考档位。以上用的是模拟上游，不能据此判定某个头或平台本身造成了线上延迟。
+
+**逐帧验证。** 本机模拟上游通过 HTTP 发送远小于 4 KiB 的首段、中段和带停止原因的末段。每次只有客户端逐行读到完整事件并确认后才允许发送下一段，最后发送用量和 `[DONE]`，保持上游连接打开。生产 HTTP 传输、三个 API handler、ServerTiming、Ops 捕获和两种出站用量开关组合均无需等下一帧或 EOF。此实验不包含部署环境的外层反向代理。只有一帧正文的 `hi` 即使正常流式传输，首字也可能接近结束时间。
+
+**压缩流。** 正常请求指定 `Accept-Encoding: identity`。若仍收到 gzip 或 zstd 的 `text/event-stream`，旧的响应头处理会同步读取 gzip 头，或等待 zstd 的最大头长，导致流读取超时控制尚未启动。现在由流读取器按需解码，不预读固定字节数。未压缩 SSE 没有经过该分支；这不是等待整个响应体的 `ReadAll`。压缩代理本身没有发出的数据不能由网关提前刷出。
+
+**Chat 用量。** 前置统计帧和正文附带的占位用量会保留在合并器内，不把不完整的 `usage` 提前发给只读第一份用量的客户端。正文、推理和工具增量无需等最终统计。测试中先后收到的 `completion_tokens` 从 `[0, 0, 4, 4]` 变为 `[4, 4]`（停止帧、SDK 用量帧），上游真实计数仍只记账 4。缺少真实计数时沿用 v0.2.46 的估算标记和计费规则。
+
+**同账号对照。** 在本机对照同一个账号 ID、模型和代理，分别执行一次后台连接测试和一次 `stream:true` 的 Chat `hi`。已配置上文网关探针环境变量时可运行 `node tools/raccoon_long_stream_probe.mjs gateway hi`（一次可能计费的请求）。它按完整 SSE 事件计时，不等待凑齐 4 KiB；`first_read_ms` 是客户端首次读到字节，`first_event_ms` 是首个数据事件，`first_text_ms` 是首段非空正文，`done_ms` 是结束事件。`first_usage` 和 `usage` 分别是首份和末份统计。短请求不使用长文长度门槛。
+
+后台记录 `raccoon.probe_timing`。API 从请求开始到首段正文刷出达到 5 秒才记录 `raccoon.stream_timing`；没有正文时使用首个模型信号，若也没有则使用结束时间。非流式按总时间判断。先在服务端确认两次所选账号相同，再把结构化 JSON 日志通过标准输入送入 `python tools/raccoon_slow_trace.py --min-ms 0 --limit 10`。只分享工具输出；`account_test:true` 表示后台测试。工具不输出账号 ID、模型名、URL、请求头或正文。
+
+| 字段 | 含义 |
+| --- | --- |
+| `selection_ms`、`account_slot_ms` | 选号、等槽；包含在 `pre_forward_ms` 中，不在用量表的首字和总耗时内 |
+| `credential_ms`、`retry_credential_ms` | 首次凭证复查和 401 后的再次复查，含需要时的刷新或验证 |
+| `dispatch_count`、`dispatch_start_ms`、`response_start_ms`、`headers_at_ms` | 本次转发的 Chat 出站次数，最后一次发起、收到 HTTP 响应首字节（可能只是响应头）、传输层返回响应的时间点 |
+| `dispatch_to_conn_ms`、`connection_reused` | 发起到拿到连接，含本地传输准备、连接池等待和可能的建连；是否复用 |
+| `conn_to_upload_ms`、`upstream_post_upload_headers_ms` | 获得连接到写完请求、写完到收到响应头；后者含网络和上游处理 |
+| `upstream_decompressed`、`forward_first_read_ms` | 是否对上游响应解压；服务层首次读到非空响应体的时间点，可能只是注释或半行 |
+| `forward_first_data_ms`、`forward_first_token_ms`、`forward_first_text_flush_ms` | 首条 SSE 数据、首个模型信号、正文在本机刷出；均为时间点，不能相加。非流式没有这些首字指标 |
+
+同次尝试的时间点都以转发开始为零点；与客户端作对照时还要计入 `pre_forward_ms` 和网络耗时。若网关早已刷出而客户端收到很晚，分别测网关直连和对外域名。缺失的观测不等于 0。回归：在 `backend` 下运行 `go test -tags=unit ./internal/service ./internal/handler ./internal/repository -run 'TestRaccoon(Dispatch|HTTPEventDelivery|ChatFirstUsage)|TestDecompressResponseBody' -count=1`。
