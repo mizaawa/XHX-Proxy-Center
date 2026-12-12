@@ -30,6 +30,10 @@ func EgressUsage(src egressConfigSource, cfg *config.Config) gin.HandlerFunc {
 			maxSSE = max(maxSSE, v)
 		}
 	}
+	var prefetch func(context.Context)
+	if source, ok := src.(interface{ PrefetchEgressUsageSettings(context.Context) }); ok {
+		prefetch = source.PrefetchEgressUsageSettings
+	}
 	return func(c *gin.Context) {
 		proto, stream := egressusage.Classify(c.Request.Method, c.Request.URL.Path)
 		if proto == egressusage.None || src == nil {
@@ -48,6 +52,9 @@ func EgressUsage(src egressConfigSource, cfg *config.Config) gin.HandlerFunc {
 			c.Request = c.Request.WithContext(egressusage.WithTurns(ctx, &egressusage.Turns{Load: load}))
 			c.Next()
 			return
+		}
+		if prefetch != nil {
+			c.Request = c.Request.WithContext(egressusage.WithHTTPPolicyPrefetch(ctx, prefetch))
 		}
 		rw := &egressWriter{ResponseWriter: c.Writer, proto: proto, stream: stream, load: load, maxJSON: int(min(maxJSON, math.MaxInt)), maxSSE: int(min(maxSSE, math.MaxInt))}
 		c.Writer = rw

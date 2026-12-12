@@ -20,18 +20,42 @@ type egressPolicySnapshot struct {
 // Shared reads are lock-free. Serialize reloads and writes so a concurrent
 // refresh cannot restore a stale policy after an administrator switches it off.
 func (s *SettingService) EgressUsageSettings(ctx context.Context) (egressusage.Config, error) {
-	def := egressusage.Default()
 	if s == nil || s.settingRepo == nil {
-		return def, nil
+		return egressusage.Default(), nil
 	}
-	if v := s.egressPolicy.Load(); v != nil && time.Now().Before(v.expires) {
+	if v := s.cachedEgressPolicy(); v != nil {
 		return v.config, v.err
 	}
 	s.egressPolicyMu.Lock()
 	defer s.egressPolicyMu.Unlock()
+	return s.loadEgressPolicyLocked(ctx)
+}
+
+// PrefetchEgressUsageSettings overlaps a cache miss with upstream I/O. At most
+// one load or update owns the cache; this call never waits for that owner. Use
+// the HTTP request context so abandoned requests do not leave a detached read.
+func (s *SettingService) PrefetchEgressUsageSettings(ctx context.Context) {
+	if s == nil || s.settingRepo == nil || ctx.Err() != nil || s.cachedEgressPolicy() != nil || !s.egressPolicyMu.TryLock() {
+		return
+	}
+	go func() {
+		defer s.egressPolicyMu.Unlock()
+		_, _ = s.loadEgressPolicyLocked(ctx)
+	}()
+}
+
+func (s *SettingService) cachedEgressPolicy() *egressPolicySnapshot {
 	if v := s.egressPolicy.Load(); v != nil && time.Now().Before(v.expires) {
+		return v
+	}
+	return nil
+}
+
+func (s *SettingService) loadEgressPolicyLocked(ctx context.Context) (egressusage.Config, error) {
+	if v := s.cachedEgressPolicy(); v != nil {
 		return v.config, v.err
 	}
+	def := egressusage.Default()
 	v := def
 	raw, err := s.settingRepo.GetValue(ctx, egressPolicyKey)
 	if errors.Is(err, ErrSettingNotFound) {

@@ -271,3 +271,9 @@ Chat 的停止帧和 `[DONE]` 前的 `choices: []` 用量帧兼容两种客户�
 | `forward_first_data_ms`、`forward_first_token_ms`、`forward_first_text_flush_ms` | 首条 SSE 数据、首个模型信号、正文在本机刷出；均为时间点，不能相加。非流式没有这些首字指标 |
 
 同次尝试的时间点都以转发开始为零点；与客户端作对照时还要计入 `pre_forward_ms` 和网络耗时。若网关早已刷出而客户端收到很晚，分别测网关直连和对外域名。缺失的观测不等于 0。回归：在 `backend` 下运行 `go test -tags=unit ./internal/service ./internal/handler ./internal/repository -run 'TestRaccoon(Dispatch|HTTPEventDelivery|ChatFirstUsage)|TestDecompressResponseBody' -count=1`。
+
+### v0.2.48：小浣熊冷用量策略不再挡住首帧
+
+**根因与修复。** egress 用量策略缓存未命中时，响应写入路径会同步读取设置；小浣熊的流式转发在首个客户端事件处碰到冷缓存，导致首帧额外等待数据库查询。现在只对小浣熊流式上游请求在出站前启动策略预取，让设置读取与模型处理并行；并发刷新合并，预取不等待、不更改请求或响应，取消的请求不会把默认配置写入缓存。Chat Completions、Responses、Messages 三个入口均覆盖。
+
+**回归验证。** 模拟数据库读取延迟 200 ms 的本机 HTTP 测试覆盖三种协议，确认设置在上游产生首帧前已完成预取，并验证客户端逐事件读取、后续帧和用量仍正常。该结果隔离并验证网关冷缓存等待，不代表生产账号的端到端延迟。另有缓存并发合并及请求取消测试；可在 `backend` 下运行 `go test -tags=unit ./internal/service ./internal/handler -run 'TestEgressUsagePrefetch|TestRaccoonHTTPEventDelivery' -count=1`。

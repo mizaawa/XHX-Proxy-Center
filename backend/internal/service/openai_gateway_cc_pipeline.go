@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/pkg/apicompat"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/egressusage"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/logger"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/raccoonoauth"
 	"github.com/Wei-Shaw/sub2api/internal/util/responseheaders"
@@ -374,6 +375,9 @@ func (s *OpenAIGatewayService) sendCCUpstreamRequest(
 			return do(req)
 		}
 		return timing.dispatch(c, req, do)
+	}
+	if account.IsRaccoon() && stream {
+		egressusage.PrefetchHTTPPolicy(c.Request.Context())
 	}
 	headersStart := time.Now()
 	resp, err := dispatch(upstreamReq)

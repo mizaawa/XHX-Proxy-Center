@@ -56,20 +56,54 @@ func TestRaccoonHTTPEventDelivery(t *testing.T) {
 		for _, encoding := range []string{"identity", "gzip", "zstd"} {
 			for _, active := range []bool{false, true} {
 				t.Run(fmt.Sprintf("%s/%s/egress=%t", route, encoding, active), func(t *testing.T) {
-					testRaccoonHTTPEventDelivery(t, route, encoding, active)
+					testRaccoonHTTPEventDelivery(t, route, encoding, active, false)
 				})
 			}
 		}
 	}
 }
 
-func testRaccoonHTTPEventDelivery(t *testing.T, route, encoding string, active bool) {
+// A cold settings lookup must overlap the request to the model rather than
+// occupying the writer after the first complete upstream event arrives.
+func TestRaccoonHTTPEventDeliveryWithColdUsagePolicy(t *testing.T) {
+	for _, route := range []string{"chat/completions", "responses", "messages"} {
+		t.Run(route, func(t *testing.T) {
+			testRaccoonHTTPEventDelivery(t, route, "identity", true, true)
+		})
+	}
+}
+
+type raccoonColdEgressRepo struct {
+	service.SettingRepository
+	ready chan struct{}
+}
+
+func (r raccoonColdEgressRepo) GetValue(ctx context.Context, _ string) (string, error) {
+	select {
+	case <-time.After(200 * time.Millisecond):
+		close(r.ready)
+		return `{"scale_enabled":true,"scale_percent":200}`, nil
+	case <-ctx.Done():
+		return "", ctx.Err()
+	}
+}
+
+func testRaccoonHTTPEventDelivery(t *testing.T, route, encoding string, active, coldPolicy bool) {
 	// The next event does not exist until a real downstream SSE client has
 	// dispatched the previous one. Even the final delta must not wait for usage.
 	parts := []string{"first", "middle", "last"}
 	acks := make(chan struct{}, len(parts))
 	abort := make(chan struct{})
 	sent := make(chan time.Time, len(parts))
+	cfg := &config.Config{}
+	var policyReady chan struct{}
+	var policyReadyAtFirst chan bool
+	egress := middleware.EgressUsage(raccoonEgressPolicy{active}, cfg)
+	if coldPolicy {
+		policyReady = make(chan struct{})
+		policyReadyAtFirst = make(chan bool, 1)
+		egress = middleware.EgressUsage(service.NewSettingService(raccoonColdEgressRepo{ready: policyReady}, cfg), cfg)
+	}
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Header.Get("Accept-Encoding") != "identity" {
 			t.Error("stream requested compressed delivery")
@@ -102,6 +136,18 @@ func testRaccoonHTTPEventDelivery(t *testing.T, route, encoding string, active b
 			}
 			_ = http.NewResponseController(w).Flush()
 		}
+		if coldPolicy {
+			// Model processing gives the lookup time to finish. The timeout also
+			// lets the old serial path advance, so we can measure its flush lag.
+			select {
+			case <-policyReady:
+				policyReadyAtFirst <- true
+			case <-time.After(time.Second):
+				policyReadyAtFirst <- false
+			case <-r.Context().Done():
+				return
+			}
+		}
 		for i, part := range parts {
 			stop := "null"
 			if i == len(parts)-1 {
@@ -129,11 +175,10 @@ func testRaccoonHTTPEventDelivery(t *testing.T, route, encoding string, active b
 	defer upstream.Close()
 	target, err := url.Parse(upstream.URL)
 	require.NoError(t, err)
-	cfg := &config.Config{}
 	u := raccoonLoopback{repository.NewHTTPUpstream(cfg), target}
 	ledger := new(raccoonRetryLedger)
 	router := newRaccoonRetryRouter(t, u, ledger, middleware.ServerTiming(true),
-		middleware.EgressUsage(raccoonEgressPolicy{active}, cfg), OpsErrorLoggerMiddleware(nil))
+		egress, OpsErrorLoggerMiddleware(nil))
 	server := httptest.NewServer(router)
 	defer server.Close()
 	defer close(abort)
@@ -218,4 +263,7 @@ func testRaccoonHTTPEventDelivery(t *testing.T, route, encoding string, active b
 	server.Close()
 	require.Len(t, ledger.logs, 1)
 	require.Equal(t, 4, ledger.logs[0].OutputTokens)
+	if coldPolicy {
+		require.True(t, <-policyReadyAtFirst, "policy database read ran on the first downstream write")
+	}
 }

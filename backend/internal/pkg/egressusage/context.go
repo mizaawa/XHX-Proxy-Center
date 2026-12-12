@@ -27,3 +27,17 @@ func RequestTurns(r *http.Request) *Turns {
 	}
 	return FromContext(r.Context())
 }
+
+type httpPolicyPrefetchKey struct{}
+
+// WithHTTPPolicyPrefetch lets an authorized forwarding path warm the setting
+// used by its response writer without committing response headers or usage.
+func WithHTTPPolicyPrefetch(ctx context.Context, prefetch func(context.Context)) context.Context {
+	return context.WithValue(ctx, httpPolicyPrefetchKey{}, prefetch)
+}
+
+func PrefetchHTTPPolicy(ctx context.Context) {
+	if prefetch, ok := ctx.Value(httpPolicyPrefetchKey{}).(func(context.Context)); ok {
+		prefetch(ctx)
+	}
+}
