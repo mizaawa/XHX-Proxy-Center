@@ -95,10 +95,10 @@ func (r *raccoonEventLines) Scan() bool {
 			}
 			if r.first == "" {
 				// Some upstreams pause *after* a complete JSON line, before
-				// its blank delimiter. Only genuine reasoning is reframed as a
-				// complete downstream event; metadata and stop frames wait.
+				// its blank delimiter. Dispatch complete model output without waiting
+				// for another upstream read; pure metadata/stop frames still wait.
 				if strings.HasPrefix(data, "{") && strings.HasSuffix(data, "}") && json.Valid([]byte(data)) {
-					return r.yieldObject(line, raccoonPayloadHasReasoning(data))
+					return r.yieldObject(line, raccoonPayloadHasDelta(data))
 				}
 				r.first = line
 			} else {
@@ -119,7 +119,7 @@ func (r *raccoonEventLines) Scan() bool {
 				if !r.finishEvent() { // validates and compacts the joined object
 					return false
 				}
-				if raccoonPayloadHasReasoning(strings.TrimPrefix(r.line, "data: ")) {
+				if raccoonPayloadHasDelta(strings.TrimPrefix(r.line, "data: ")) {
 					return r.yieldObject(r.line, true)
 				}
 				// Do not move a multiline role, stop or accounting frame earlier.
@@ -148,12 +148,17 @@ func (r *raccoonEventLines) Scan() bool {
 	return r.first != "" && r.lines.Err() == nil && r.finishEvent()
 }
 
-// Complete the downstream SSE envelope only for provider-supplied reasoning.
-// A TCP flush (or a separately emitted text marker) is not a dispatched thinking
-// event. Keep reading the original envelope and reject a second JSON value.
-func (r *raccoonEventLines) yieldObject(line string, reasoning bool) bool {
+// Complete the downstream SSE envelope only for real model deltas. A flushed
+// data line alone will sit in an SSE client's parser until the next blank line.
+// Continue checking the original envelope for malformed continuations.
+func raccoonPayloadHasDelta(data string) bool {
+	_, reply := chatPayloadReply(data)
+	return reply || raccoonPayloadHasReasoning(data)
+}
+
+func (r *raccoonEventLines) yieldObject(line string, output bool) bool {
 	r.line, r.eager = line, true
-	r.blank, r.skipDelimiter = reasoning, reasoning
+	r.blank, r.skipDelimiter = output, output
 	return true
 }
 

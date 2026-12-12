@@ -275,6 +275,11 @@ func TestRawChatHeartbeatRespectsEventBoundary(t *testing.T) {
 					if open && account.IsRaccoon() {
 						wireTail = strings.TrimPrefix(tail, "\n") // delayed original separator is consumed
 					}
+					if account.IsRaccoon() {
+						// The provider only metered on the stop. SDKs also need a single usage-only trailer.
+						const trailer = `data: {"id":"","object":"chat.completion.chunk","created":0,"model":"","choices":[],"usage":{"prompt_tokens":9,"completion_tokens":1}}` + "\n\n"
+						wireTail = strings.Replace(wireTail, "data: [DONE]", trailer+"data: [DONE]", 1)
+					}
 					_, writeErr = io.WriteString(w, tail)
 					require.NoError(t, writeErr)
 					<-finished
@@ -424,5 +429,6 @@ func TestRaccoonConversionAndAdminOutcomes(t *testing.T) {
 	// Non-streaming native replies with reasoning but neither a reply nor usage
 	// must agree with the admin/streaming result. Tool-only replies remain valid.
 	bad := []byte(`{"choices":[{"index":0,"message":{"role":"assistant","reasoning_content":"thinking"},"finish_reason":"stop"}],"usage":{"prompt_tokens":0,"completion_tokens":0}}`)
-	require.ErrorIs(t, validateRaccoonJSONResponse(bad), errRawChatEmptyStream)
+	_, _, validationErr := prepareRaccoonClientJSON(bad, "m")
+	require.ErrorIs(t, validationErr, errRawChatEmptyStream)
 }

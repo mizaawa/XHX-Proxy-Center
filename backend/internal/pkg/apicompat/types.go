@@ -214,6 +214,7 @@ type AnthropicOutputTokensDetails struct {
 
 // AnthropicUsage holds token counts in Anthropic format.
 type AnthropicUsage struct {
+	OutputTokensEstimated    bool                    `json:"x_sub2api_output_tokens_estimated,omitempty"`
 	InputTokens              int                     `json:"input_tokens"`
 	OutputTokens             int                     `json:"output_tokens"`
 	CacheCreationInputTokens int                     `json:"cache_creation_input_tokens"`
@@ -650,10 +651,11 @@ type ResponsesSummary struct {
 
 // ResponsesUsage holds token counts in Responses API format.
 type ResponsesUsage struct {
-	InputTokens              int `json:"input_tokens"`
-	OutputTokens             int `json:"output_tokens"`
-	TotalTokens              int `json:"total_tokens"`
-	CacheCreationInputTokens int `json:"cache_creation_input_tokens,omitempty"`
+	OutputTokensEstimated    bool `json:"x_sub2api_output_tokens_estimated,omitempty"`
+	InputTokens              int  `json:"input_tokens"`
+	OutputTokens             int  `json:"output_tokens"`
+	TotalTokens              int  `json:"total_tokens"`
+	CacheCreationInputTokens int  `json:"cache_creation_input_tokens,omitempty"`
 
 	// Optional detailed breakdown
 	InputTokensDetails  *ResponsesInputTokensDetails  `json:"input_tokens_details,omitempty"`
@@ -957,8 +959,12 @@ type ChatChoice struct {
 	FinishReason string      `json:"finish_reason"` // "stop" | "length" | "tool_calls" | "content_filter"
 }
 
+// OutputTokensEstimatedField marks a client-facing projection, not provider metering.
+const OutputTokensEstimatedField = "x_sub2api_output_tokens_estimated"
+
 // ChatUsage holds token counts in Chat Completions format.
 type ChatUsage struct {
+	OutputTokensEstimated   bool              `json:"x_sub2api_output_tokens_estimated,omitempty"`
 	PromptTokens            int               `json:"prompt_tokens"`
 	CompletionTokens        int               `json:"completion_tokens"`
 	TotalTokens             int               `json:"total_tokens"`

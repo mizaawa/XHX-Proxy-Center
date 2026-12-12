@@ -1544,8 +1544,10 @@ func copyOpenAIUsageFromResponsesUsage(usage *apicompat.ResponsesUsage) OpenAIUs
 	}
 	result := OpenAIUsage{
 		InputTokens:              usage.InputTokens,
-		OutputTokens:             usage.OutputTokens,
 		CacheCreationInputTokens: usage.CacheCreationInputTokens,
+	}
+	if !usage.OutputTokensEstimated {
+		result.OutputTokens = usage.OutputTokens
 	}
 	if usage.InputTokensDetails != nil {
 		result.CacheReadInputTokens = usage.InputTokensDetails.CachedTokens

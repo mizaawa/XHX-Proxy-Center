@@ -511,13 +511,25 @@ func (s *OpenAIGatewayService) scanCCStream(
 			}
 		}
 		if native {
-			if err := raccoonValidation.observe(payload); err != nil {
+			var err error
+			payload, err = nativeMeter.observe(payload, &raccoonValidation)
+			if err != nil {
 				st.Err = err
 				break
 			}
-			payload = nativeMeter.merge(normalizeRaccoonThinking(payload))
 		}
 		if payload == "[DONE]" {
+			if native {
+				st.Usage = nativeMeter.usage
+				if raw := nativeMeter.clientUsage(upstreamModel, raccoonValidation.sawReply); raw != "" {
+					var u apicompat.ChatUsage
+					if err := json.Unmarshal([]byte(raw), &u); err != nil {
+						st.Err = err
+						break
+					}
+					emit(&apicompat.ChatCompletionsChunk{Usage: &u})
+				}
+			}
 			st.SawDone = true
 			break
 		}
@@ -720,8 +732,10 @@ func (s *OpenAIGatewayService) readCCUpstreamJSONResponse(
 	// DeepSeek 完全一致的形态。
 	respBody = applyRawChatCompletionsReasoningCompatResponse(account, upstreamModel, respBody)
 
+	var usage OpenAIUsage
 	if account.IsRaccoon() {
-		if err := validateRaccoonJSONResponse(respBody); err != nil {
+		respBody, usage, err = prepareRaccoonClientJSON(respBody, upstreamModel)
+		if err != nil {
 			if retry := raccoonEmptyFailover(c, account, resp.Header.Get("x-request-id"), err, false, false); retry != nil {
 				return nil, OpenAIUsage{}, retry
 			}
@@ -740,10 +754,9 @@ func (s *OpenAIGatewayService) readCCUpstreamJSONResponse(
 		observer.ObserveOpenAI(respBody, "")
 	}
 
-	usage := OpenAIUsage{}
-	if parsed, ok := extractOpenAIUsageFromJSONBytes(respBody); ok {
-		usage = parsed
-		if account.IsRaccoon() || account.IsOpenAIApiKey() {
+	if !account.IsRaccoon() {
+		usage, _ = extractOpenAIUsageFromJSONBytes(respBody)
+		if account.IsOpenAIApiKey() {
 			restoreConvertedChatUsageAliases(ccResp.Usage, usage)
 		}
 	}

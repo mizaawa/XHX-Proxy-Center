@@ -17,6 +17,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/Wei-Shaw/sub2api/internal/pkg/apicompat"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/logger"
 	"github.com/Wei-Shaw/sub2api/internal/util/responseheaders"
 	"github.com/tidwall/gjson"
@@ -659,7 +660,7 @@ func parseSSEUsagePassthrough(data string, usage *ClaudeUsage) {
 		if msgUsage.Exists() {
 			usage.InputTokens = int(msgUsage.Get("input_tokens").Int())
 			// 与通用解析一致：保留 message_start 已上报的输出用量，message_delta 的累计值随后覆盖。
-			if v := msgUsage.Get("output_tokens").Int(); v > 0 {
+			if v := msgUsage.Get("output_tokens").Int(); v > 0 && msgUsage.Get(apicompat.OutputTokensEstimatedField).Type != gjson.True {
 				usage.OutputTokens = int(v)
 			}
 
@@ -671,7 +672,7 @@ func parseSSEUsagePassthrough(data string, usage *ClaudeUsage) {
 			if v := deltaUsage.Get("input_tokens").Int(); v > 0 {
 				usage.InputTokens = int(v)
 			}
-			if v := deltaUsage.Get("output_tokens").Int(); v > 0 {
+			if v := deltaUsage.Get("output_tokens").Int(); v > 0 && deltaUsage.Get(apicompat.OutputTokensEstimatedField).Type != gjson.True {
 				usage.OutputTokens = int(v)
 			}
 			mergeRawAnthropicCacheCreationUsage(deltaUsage, usage)
@@ -758,7 +759,9 @@ func parseClaudeUsageFromResponseBody(body []byte) *ClaudeUsage {
 	}
 
 	usage.InputTokens = int(usageNode.Get("input_tokens").Int())
-	usage.OutputTokens = int(usageNode.Get("output_tokens").Int())
+	if usageNode.Get(apicompat.OutputTokensEstimatedField).Type != gjson.True {
+		usage.OutputTokens = int(usageNode.Get("output_tokens").Int())
+	}
 	usage.CacheReadInputTokens = int(usageNode.Get("cache_read_input_tokens").Int())
 
 	mergeRawAnthropicCacheCreationUsage(usageNode, usage)

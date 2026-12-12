@@ -275,7 +275,7 @@ func TestRaccoonCompleteLineWithContinuation(t *testing.T) {
 }
 
 // Stop the transport before the physical separator: only a complete, genuine
-// reasoning event may be dispatched early. Do not turn truncation into success.
+// output event may be dispatched early. Do not turn truncation into success.
 func TestRaccoonEarlyReasoningBoundary(t *testing.T) {
 	s := new(OpenAIGatewayService)
 	const thought = `data: {"choices":[{"delta":{"thinking":"stage } \"{"}}]}`

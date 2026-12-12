@@ -154,6 +154,7 @@ func AnthropicToResponsesResponse(resp *AnthropicResponse) *ResponsesResponse {
 	out.Usage = &ResponsesUsage{
 		InputTokens:              totalInputTokens,
 		OutputTokens:             resp.Usage.OutputTokens,
+		OutputTokensEstimated:    resp.Usage.OutputTokensEstimated,
 		TotalTokens:              totalInputTokens + resp.Usage.OutputTokens,
 		CacheCreationInputTokens: cacheCreationTokens,
 	}
@@ -254,6 +255,7 @@ type AnthropicEventToResponsesState struct {
 	// emitting the OpenAI Responses usage.
 	InputTokens              int
 	OutputTokens             int
+	OutputTokensEstimated    bool
 	ReasoningTokens          int // output_tokens_details.thinking_tokens; a reported value (even 0) replaces the previous one
 	CacheReadInputTokens     int
 	CacheCreationInputTokens int
@@ -498,6 +500,9 @@ func anthToResHandleMessageStart(evt *AnthropicStreamEvent, state *AnthropicEven
 		}
 		if details := evt.Message.Usage.OutputTokensDetails; details != nil {
 			state.ReasoningTokens = details.ThinkingTokens
+		}
+		if u := evt.Message.Usage; u.OutputTokens > 0 {
+			state.OutputTokens, state.OutputTokensEstimated = u.OutputTokens, u.OutputTokensEstimated
 		}
 		state.mergeCacheCreationUsage(evt.Message.Usage)
 	}
@@ -769,7 +774,7 @@ func anthToResHandleContentBlockStop(evt *AnthropicStreamEvent, state *Anthropic
 func anthToResHandleMessageDelta(evt *AnthropicStreamEvent, state *AnthropicEventToResponsesState) []ResponsesStreamEvent {
 	if evt.Usage != nil {
 		if evt.Usage.OutputTokens > 0 {
-			state.OutputTokens = evt.Usage.OutputTokens
+			state.OutputTokens, state.OutputTokensEstimated = evt.Usage.OutputTokens, evt.Usage.OutputTokensEstimated
 		}
 		if evt.Usage.InputTokens > 0 {
 			state.InputTokens = evt.Usage.InputTokens
@@ -918,6 +923,7 @@ func makeResponsesCompletedEvent(
 	usage := &ResponsesUsage{
 		InputTokens:              totalInputTokens,
 		OutputTokens:             state.OutputTokens,
+		OutputTokensEstimated:    state.OutputTokensEstimated,
 		TotalTokens:              totalInputTokens + state.OutputTokens,
 		CacheCreationInputTokens: state.CacheCreationInputTokens,
 	}

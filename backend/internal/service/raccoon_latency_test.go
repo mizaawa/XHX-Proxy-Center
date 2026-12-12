@@ -102,6 +102,8 @@ func (r *raccoonTailReader) Read(b []byte) (int, error) {
 }
 func TestRaccoonDoneReleasesStreamWithoutWaitingForEOF(t *testing.T) {
 	wire := "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"OK\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":7,\"completion_tokens\":1}}\n\ndata: [DONE]\n\n"
+	const trailer = `data: {"id":"","object":"chat.completion.chunk","created":0,"model":"","choices":[],"usage":{"prompt_tokens":7,"completion_tokens":1}}` + "\n\n"
+	expected := strings.Replace(wire, "data: [DONE]", trailer+"data: [DONE]", 1)
 	reader := &raccoonTailReader{Reader: strings.NewReader(wire)}
 	resp := racoonSSE("")
 	resp.Body = io.NopCloser(reader)
@@ -112,7 +114,7 @@ func TestRaccoonDoneReleasesStreamWithoutWaitingForEOF(t *testing.T) {
 	result, err := svc.streamRawChatCompletions(c, resp, raccoonTestAccount(), RaccoonDefaultModel, RaccoonDefaultModel, RaccoonDefaultModel, nil, nil, time.Now(), 64)
 	require.NoError(t, err)
 	require.False(t, reader.readTail)
-	require.Equal(t, wire, w.Body.String())
+	require.Equal(t, expected, w.Body.String())
 	require.Equal(t, 1, result.Usage.OutputTokens)
 	require.NotNil(t, result.FirstTokenMs)
 }

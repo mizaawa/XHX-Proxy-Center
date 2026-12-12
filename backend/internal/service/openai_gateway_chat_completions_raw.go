@@ -350,7 +350,7 @@ func (s *OpenAIGatewayService) streamRawChatCompletions(
 	var raccoonValidation raccoonStreamValidator
 	var nativeMeter raccoonStreamMeter
 	var stops raccoonPendingStops
-	var trailingUsage string
+	var trailingUsage, trailerEnvelope string
 	var prelude *raccoonClientStream
 	skipSeparator := false
 	var streamErr error
@@ -487,10 +487,15 @@ func (s *OpenAIGatewayService) streamRawChatCompletions(
 		if payload, ok := extractOpenAISSEDataLine(line); ok {
 			trimmedPayload := strings.TrimSpace(payload)
 			if isRaccoon {
-				if streamErr = raccoonValidation.observe(trimmedPayload); streamErr != nil {
+				normalized, err := nativeMeter.observe(payload, &raccoonValidation)
+				if err != nil {
+					streamErr = err
 					break
 				}
-				if normalized := nativeMeter.merge(normalizeRaccoonThinking(payload)); normalized != payload {
+				if trimmedPayload == "[DONE]" {
+					usage = nativeMeter.usage
+				}
+				if normalized != payload {
 					line = line[:len(line)-len(payload)] + normalized
 					payload, trimmedPayload = normalized, strings.TrimSpace(normalized)
 				}
@@ -581,16 +586,21 @@ func (s *OpenAIGatewayService) streamRawChatCompletions(
 		if isRaccoon {
 			line = rewriteRaccoonChatChunkModel(line, clientModel)
 			if p, ok := extractOpenAISSEDataLine(line); ok {
-				if p == "[DONE]" { // Validator accepted the entire attempt. Publish at most one metering trailer.
+				if strings.TrimSpace(p) == "[DONE]" { // Publish missing metering only after a validated terminal.
+					clientUsage := nativeMeter.clientUsage(upstreamModel, raccoonValidation.sawReply)
 					for _, stop := range stops.frames {
-						if nativeMeter.raw != "" {
-							stop, _ = sjson.SetRaw(stop, "usage", nativeMeter.raw)
+						if clientUsage != "" {
+							stop, _ = sjson.SetRaw(stop, "usage", clientUsage)
 						}
 						writeLine("data: " + stop)
 						writeLine("")
 					}
-					if trailingUsage != "" {
-						writeLine(trailingUsage)
+					if trailerEnvelope != "" && clientUsage != "" {
+						if trailingUsage == "" {
+							trailingUsage = trailerEnvelope
+						}
+						trailer, _ := sjson.SetRaw(trailingUsage, "usage", clientUsage)
+						writeLine("data: " + trailer)
 						writeLine("")
 					}
 				} else {
@@ -599,7 +609,10 @@ func (s *OpenAIGatewayService) streamRawChatCompletions(
 						line = line[:len(line)-len(p)] + fixed
 						p = fixed
 					}
-					if terminal.sawFinishReason && (!gjson.Get(p, "usage").IsObject() || usage.OutputTokens <= 0) {
+					if terminal.sawFinishReason && trailerEnvelope == "" {
+						trailerEnvelope = raccoonTrailerEnvelope(p)
+					}
+					if terminal.sawFinishReason && (len(stops.frames) > 0 || !gjson.Get(p, "usage").IsObject() || nativeMeter.usage.OutputTokens <= 0) {
 						wasPending := len(stops.frames) > 0
 						live, e := stops.hold(p)
 						if e != nil {
@@ -618,8 +631,8 @@ func (s *OpenAIGatewayService) streamRawChatCompletions(
 							p = live
 						}
 					}
-					if isOpenAIChatUsageOnlyStreamChunk(p) && len(stops.frames) > 0 {
-						trailingUsage = line
+					if terminal.sawFinishReason && isOpenAIChatUsageOnlyStreamChunk(p) {
+						trailingUsage = p
 						skipSeparator = true
 						continue
 					}
@@ -838,8 +851,10 @@ func (s *OpenAIGatewayService) bufferRawChatCompletions(
 	if observer == nil {
 		observer = beginUpstreamResponseModelObservation(c)
 	}
+	var usage OpenAIUsage
 	if account.IsRaccoon() {
-		if err := validateRaccoonJSONResponse(respBody); err != nil {
+		respBody, usage, err = prepareRaccoonClientJSON(respBody, upstreamModel)
+		if err != nil {
 			if retry := raccoonEmptyFailover(c, account, requestID, err, false, false); retry != nil {
 				return nil, retry
 			}
@@ -849,9 +864,8 @@ func (s *OpenAIGatewayService) bufferRawChatCompletions(
 	}
 	observer.ObserveOpenAI(respBody, strings.TrimSpace(gjson.GetBytes(respBody, "type").String()))
 
-	var usage OpenAIUsage
-	if parsedUsage, ok := extractOpenAIUsageFromJSONBytes(respBody); ok {
-		usage = parsedUsage
+	if !account.IsRaccoon() {
+		usage, _ = extractOpenAIUsageFromJSONBytes(respBody)
 	}
 	responseModel := gjson.GetBytes(respBody, "model").String()
 	if requiresBillableGrokChatUsage(account, billingModel, upstreamModel, responseModel) && !hasBillableGrokChatUsage(usage) {

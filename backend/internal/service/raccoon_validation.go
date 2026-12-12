@@ -242,18 +242,19 @@ func (v *raccoonStreamValidator) finish() error {
 	}
 	return nil
 }
-func validateRaccoonJSONResponse(raw []byte) error {
+
+func validateRaccoonMeteredJSON(raw []byte, output int) error {
 	var response apicompat.ChatCompletionsResponse
 	if json.Unmarshal(raw, &response) != nil || gjson.GetBytes(raw, "error").Type != gjson.Null || gjson.GetBytes(raw, "code").Int() != 0 {
 		return errors.New("invalid Raccoon response")
 	}
 	if len(response.Choices) == 0 {
-		if u, _ := openAIUsageFromGJSON(gjson.GetBytes(raw, "usage")); u.OutputTokens <= 0 && gjson.GetBytes(raw, "choices").IsArray() {
+		if output <= 0 && gjson.GetBytes(raw, "choices").IsArray() {
 			return errRaccoonEmptyCompletion
 		}
 		return errors.New("invalid Raccoon response: missing choices")
 	}
-	if u, _ := openAIUsageFromGJSON(gjson.GetBytes(raw, "usage")); u.OutputTokens <= 0 {
+	if output <= 0 {
 		meaningful := false
 		for _, choice := range gjson.GetBytes(raw, "choices").Array() {
 			reason := choice.Get("finish_reason").String()
@@ -265,6 +266,9 @@ func validateRaccoonJSONResponse(raw []byte) error {
 		}
 	}
 	for _, choice := range response.Choices {
+		if strings.TrimSpace(choice.FinishReason) == "" {
+			return errors.New("incomplete Raccoon response: missing finish_reason")
+		}
 		for _, call := range choice.Message.ToolCalls {
 			if call.ID == "" || call.Function.Name == "" || !raccoonValidToolArguments(call.Function.Arguments) {
 				return errRaccoonToolArguments

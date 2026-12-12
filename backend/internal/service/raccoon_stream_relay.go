@@ -92,14 +92,35 @@ func raccoonEmptyFailover(c *gin.Context, account *Account, requestID string, ca
 // Responses spelling. Only carry forward provider counters, never sum deltas
 // or estimate from response bytes. Leave a complete canonical snapshot intact.
 type raccoonStreamMeter struct {
-	raw   string
-	usage OpenAIUsage
+	raw              string
+	usage            OpenAIUsage
+	sample           raccoonOutputSample
+	upstreamEstimate int // never merge a marked projection into the provider snapshot
 }
 
 func (m *raccoonStreamMeter) merge(payload string) string {
 	u := gjson.Get(payload, "usage")
 	if !u.IsObject() {
 		return payload
+	}
+	m.mergeUsage(u)
+	if m.raw == u.Raw {
+		return payload
+	}
+	out, _ := sjson.SetRaw(payload, "usage", m.raw)
+	return out
+}
+
+func (m *raccoonStreamMeter) mergeUsage(u gjson.Result) {
+	// A marked total includes estimated output. Retaining it across a later
+	// prompt-only update would turn that estimate into billable total - input.
+	if u.Get(apicompat.OutputTokensEstimatedField).Type == gjson.True {
+		m.upstreamEstimate = max(m.upstreamEstimate, int(firstPositiveGJSONInt(u.Get("completion_tokens"), u.Get("output_tokens"))))
+		raw := u.Raw
+		for _, key := range []string{apicompat.OutputTokensEstimatedField, "completion_tokens", "output_tokens", "total_tokens"} {
+			raw, _ = sjson.Delete(raw, key)
+		}
+		u = gjson.Parse(raw)
 	}
 	n, _ := openAIUsageFromGJSON(u)
 	raw := u.Raw
@@ -135,11 +156,6 @@ func (m *raccoonStreamMeter) merge(payload string) string {
 	}
 	m.raw = strings.Clone(raw)
 	m.usage, _ = openAIUsageFromGJSON(gjson.Parse(raw))
-	if raw == u.Raw {
-		return payload
-	}
-	out, _ := sjson.SetRaw(payload, "usage", raw)
-	return out
 }
 
 // If a finish arrives without output metering, detach only its terminal reason.

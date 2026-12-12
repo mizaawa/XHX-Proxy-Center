@@ -1596,6 +1596,7 @@ func ChatUsageToResponsesUsage(usage *ChatUsage) *ResponsesUsage {
 	out := &ResponsesUsage{
 		InputTokens:              usage.PromptTokens,
 		OutputTokens:             usage.CompletionTokens,
+		OutputTokensEstimated:    usage.OutputTokensEstimated,
 		TotalTokens:              usage.TotalTokens,
 		CacheCreationInputTokens: usage.PromptTokensDetails.cacheCreationInputTokens(),
 	}

@@ -373,7 +373,11 @@ func mergeAnthropicUsage(dst *ClaudeUsage, src apicompat.AnthropicUsage) {
 	}
 	normalizeAnthropicPromptTotal(dst, src.PromptTokens, src.PromptCacheMissTokens)
 	if src.OutputTokens > 0 {
-		dst.OutputTokens = src.OutputTokens
+		if src.OutputTokensEstimated {
+			dst.estimatedOutputTokens = src.OutputTokens
+		} else {
+			dst.OutputTokens = src.OutputTokens
+		}
 	}
 	if src.OutputTokensDetails != nil {
 		dst.thinkingTokens = src.OutputTokensDetails.ThinkingTokens
@@ -434,9 +438,16 @@ func mergeRawAnthropicCacheCreationUsage(node gjson.Result, dst *ClaudeUsage) {
 	mergeAnthropicCacheCreationUsage(dst, usage)
 }
 
+func (u ClaudeUsage) clientOutputTokens() (int, bool) {
+	if u.OutputTokens == 0 && u.estimatedOutputTokens > 0 {
+		return u.estimatedOutputTokens, true
+	}
+	return u.OutputTokens, false
+}
+
 func syncAnthropicResponsesUsage(state *apicompat.AnthropicEventToResponsesState, usage ClaudeUsage) {
 	state.InputTokens = usage.InputTokens
-	state.OutputTokens = usage.OutputTokens
+	state.OutputTokens, state.OutputTokensEstimated = usage.clientOutputTokens()
 	state.CacheReadInputTokens = usage.CacheReadInputTokens
 	state.CacheCreationInputTokens = usage.CacheCreationInputTokens
 }
@@ -447,7 +458,7 @@ func normalizeAnthropicEventUsageForResponses(event *apicompat.AnthropicStreamEv
 			return
 		}
 		dst.InputTokens = usage.InputTokens
-		dst.OutputTokens = usage.OutputTokens
+		dst.OutputTokens, dst.OutputTokensEstimated = usage.clientOutputTokens()
 		dst.CacheReadInputTokens = usage.CacheReadInputTokens
 		dst.CacheCreationInputTokens = usage.CacheCreationInputTokens
 		dst.CacheCreationInputTokensPresent = true

@@ -684,6 +684,10 @@ type ClaudeUsage struct {
 	thinkingTokens        int
 	thinkingTokensPresent bool
 
+	// Display-only fallback from a cascaded gateway. OutputTokens remains the
+	// provider-metered count used for logs, budgets and billing.
+	estimatedOutputTokens int
+
 	cacheCreationInputTokensPresent     bool
 	cacheCreationInputTokensFromDetails bool
 	promptTotalTokens                   int

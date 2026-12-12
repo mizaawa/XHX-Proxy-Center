@@ -229,3 +229,17 @@ Chat 的 `thinking.budget_tokens` 直接映射：≤1024 → `level_2`，≤4096
 回归覆盖：`go test ./internal/pkg/raccoonoauth` 校验档位、原生别名、冲突错误和未知模型原样透传；`raccoon_session_test.go` 校验会话稳定、账号/凭证/首条消息隔离、显式头、Codex metadata、工具结果不改变轮次以及 dispatch 实际出站头；`TestRaccoonClientReasoningBeforeAnswer` 和 `TestRaccoonNativeReasoningBeforeAnswer` 校验三个协议都先收到真实推理再放行正文，且正文没有前导空格。以上均为本机 HTTP 模拟，不衡量商汤模型速度。
 
 v0.2.45 只修正 CI 的静态检查（十六进制判断的 De Morgan 写法）和一个仍期待前导空格的旧测试断言；运行行为与 v0.2.44 相同，以 v0.2.45 作为发布版本。
+
+### v0.2.46：首个真实事件与输出 token
+
+小浣熊有时已发出一整行正文、拒答、工具或推理 JSON，却晚些才发 SSE 的空行。三个接口现在都会让客户端立即读到完整的首个输出事件；若正文和 `finish_reason` 在同一帧、用量还没到，先发正文，随后再发停止原因和用量。不提前报告成功，不使用心跳或空格冒充首字。这个改动去掉的是网关等待分隔符的时间，不能缩短模型预填充或改变上游发出第一个增量的时间。
+
+| 上游最终用量 | Chat `completion_tokens` / Responses、Messages `output_tokens` | 本网关输出计费 |
+| --- | --- | --- |
+| 有正的输出计数，可能分帧或晚到 | 使用累计快照，不叠加，也不被后来的零帧覆盖 | 上游计数 |
+| 无正的输出计数，但有真实正输入和更大的总数 | `total_tokens - input_tokens`；例：16 − 12 = 4 | 两个上游计数之差 |
+| 成功且确有可计数回复，但缺少上述信息 | 返回带 `usage.x_sub2api_output_tokens_estimated: true` 的估算；本地最多采样 4 KiB 的文本或工具名称、参数 | 不把估算当作上游用量；真实输入、缓存照常记录 |
+
+Chat 的停止帧和 `[DONE]` 前的 `choices: []` 用量帧兼容两种客户端读法。Messages 继续把缓存命中与未缓存输入分开列出。空的普通回复、没有完成标记的流或无效工具参数不会因为估算而成功。只读 `completion_tokens`、忽略标记的第三方计费程序需要自行处理估算值。
+
+复现：在 `backend` 下运行 `go test -tags=unit ./internal/service -run 'TestRaccoon(FirstEventBeforeUpstreamCompletion|ClientAndLedgerOutput|NoEstimatedSuccessOnInvalidReply)'`。这些是本地 HTTP 和协议回归，不是商汤线上延迟基准。事件形态对照 [Coding2API 的小浣熊事件](https://github.com/RobbsLuo/Coding2API/blob/fbbfa4e13aa1952c9ee25006838694054b95776a/src/provider/raccoon/events.py)，用量请求对照 [CLIProxyAPI 的 OpenAI 兼容出站](https://github.com/router-for-me/CLIProxyAPI/blob/60c4f9a7395c20c140d244740a766158137efbae/internal/runtime/executor/openai_compat_executor.go)。本次修改不新增小浣熊原生端点或其他 CLI 供应商的登录方式。

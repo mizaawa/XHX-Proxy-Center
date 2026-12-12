@@ -16,6 +16,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/Wei-Shaw/sub2api/internal/pkg/apicompat"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/logger"
 	"github.com/Wei-Shaw/sub2api/internal/util/responseheaders"
 	"github.com/tidwall/gjson"
@@ -1391,7 +1392,7 @@ func (s *GatewayService) extractSSEUsagePatch(event map[string]any) *sseUsagePat
 		applyAnthropicCacheReadAliases(patch, usageObj)
 		// message_start 可能已带非零 output_tokens；流在 message_delta 前中断时它是
 		// 唯一已观测到的输出用量。message_delta 的 output_tokens 是累计值，后续覆盖即可。
-		if v, ok := parseSSEUsageInt(usageObj["output_tokens"]); ok && v > 0 {
+		if v, ok := parseSSEUsageInt(usageObj["output_tokens"]); ok && v > 0 && usageObj[apicompat.OutputTokensEstimatedField] != true {
 			patch.outputTokens = v
 			patch.hasOutputTokens = true
 		}
@@ -1418,7 +1419,7 @@ func (s *GatewayService) extractSSEUsagePatch(event map[string]any) *sseUsagePat
 			patch.inputTokens = v
 			patch.hasInputTokens = true
 		}
-		if v, ok := parseSSEUsageInt(usageObj["output_tokens"]); ok && v > 0 {
+		if v, ok := parseSSEUsageInt(usageObj["output_tokens"]); ok && v > 0 && usageObj[apicompat.OutputTokensEstimatedField] != true {
 			patch.outputTokens = v
 			patch.hasOutputTokens = true
 		}
@@ -1614,8 +1615,12 @@ func (s *GatewayService) handleNonStreamingResponse(ctx context.Context, resp *h
 		return nil, fmt.Errorf("parse response: %w", err)
 	}
 
-	mergeRawAnthropicCacheCreationUsage(gjson.GetBytes(body, "usage"), &response.Usage)
-	normalizeAnthropicCompatiblePromptUsage(gjson.GetBytes(body, "usage"), &response.Usage)
+	usageNode := gjson.GetBytes(body, "usage")
+	if usageNode.Get(apicompat.OutputTokensEstimatedField).Type == gjson.True {
+		response.Usage.OutputTokens = 0
+	}
+	mergeRawAnthropicCacheCreationUsage(usageNode, &response.Usage)
+	normalizeAnthropicCompatiblePromptUsage(usageNode, &response.Usage)
 
 	// 兼容 Kimi cached_tokens → cache_read_input_tokens
 	if response.Usage.CacheReadInputTokens == 0 {

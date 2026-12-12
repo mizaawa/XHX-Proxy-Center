@@ -1757,6 +1757,11 @@ func openAIUsageFromGJSON(value gjson.Result) (OpenAIUsage, bool) {
 			inputTokens, outputTokens, value.Get("total_tokens").Int(), int64(reasoningTokens),
 		)
 	}
+	// A compatible gateway may project a display count when the provider omitted it.
+	// Leave its JSON alone; only this accounting snapshot excludes the estimate.
+	if value.Get(apicompat.OutputTokensEstimatedField).Type == gjson.True {
+		outputTokens = 0
+	}
 	cacheReadTokens := openAICacheReadTokensFromUsage(value)
 	cacheCreationTokens := openAICacheCreationTokensFromUsage(value)
 	cache30m, cache12h := openAICacheCreationTTLTokensFromUsage(value, cacheCreationTokens)

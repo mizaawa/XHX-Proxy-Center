@@ -563,6 +563,7 @@ func chatUsageToAnthropicUsage(usage *ChatUsage) AnthropicUsage {
 	return AnthropicUsage{
 		InputTokens:                     inputTokens,
 		OutputTokens:                    usage.CompletionTokens,
+		OutputTokensEstimated:           usage.OutputTokensEstimated,
 		CacheReadInputTokens:            cachedTokens,
 		CacheCreationInputTokens:        cacheCreationTokens,
 		CacheCreationInputTokensPresent: true,
@@ -579,8 +580,9 @@ func chatUsageToAnthropicUsage(usage *ChatUsage) AnthropicUsage {
 // ChatCompletionsToResponsesStreamState + ResponsesEventToAnthropicState pair
 // into one state machine.
 type ChatCompletionsToAnthropicStreamState struct {
-	MessageStartSent bool
-	MessageStopSent  bool
+	OutputTokensEstimated bool
+	MessageStartSent      bool
+	MessageStopSent       bool
 
 	// Current content block lifecycle.
 	ContentBlockIndex   int
@@ -655,6 +657,7 @@ func ChatCompletionsChunkToAnthropicEvents(
 		u := chatUsageToAnthropicUsage(chunk.Usage)
 		state.InputTokens = u.InputTokens
 		state.OutputTokens = u.OutputTokens
+		state.OutputTokensEstimated = u.OutputTokensEstimated
 		state.CacheReadInputTokens = u.CacheReadInputTokens
 		state.CacheCreationInputTokens = u.CacheCreationInputTokens
 	}
@@ -739,6 +742,7 @@ func FinalizeChatCompletionsAnthropicStream(state *ChatCompletionsToAnthropicStr
 			Usage: &AnthropicUsage{
 				InputTokens:                     state.InputTokens,
 				OutputTokens:                    state.OutputTokens,
+				OutputTokensEstimated:           state.OutputTokensEstimated,
 				CacheReadInputTokens:            state.CacheReadInputTokens,
 				CacheCreationInputTokens:        state.CacheCreationInputTokens,
 				CacheCreationInputTokensPresent: true,

@@ -123,6 +123,7 @@ func anthropicUsageFromResponsesUsage(usage *ResponsesUsage) AnthropicUsage {
 	return AnthropicUsage{
 		InputTokens:                     inputTokens,
 		OutputTokens:                    usage.OutputTokens,
+		OutputTokensEstimated:           usage.OutputTokensEstimated,
 		CacheReadInputTokens:            cachedTokens,
 		CacheCreationInputTokens:        usage.CacheCreationInputTokens,
 		CacheCreationInputTokensPresent: true,
@@ -244,6 +245,7 @@ type ResponsesEventToAnthropicState struct {
 
 	InputTokens              int
 	OutputTokens             int
+	OutputTokensEstimated    bool
 	CacheReadInputTokens     int
 	CacheCreationInputTokens int
 
@@ -326,6 +328,7 @@ func FinalizeResponsesAnthropicStream(state *ResponsesEventToAnthropicState) []A
 			Usage: &AnthropicUsage{
 				InputTokens:                     state.InputTokens,
 				OutputTokens:                    state.OutputTokens,
+				OutputTokensEstimated:           state.OutputTokensEstimated,
 				CacheReadInputTokens:            state.CacheReadInputTokens,
 				CacheCreationInputTokens:        state.CacheCreationInputTokens,
 				CacheCreationInputTokensPresent: true,
@@ -788,6 +791,7 @@ func resToAnthHandleCompleted(evt *ResponsesStreamEvent, state *ResponsesEventTo
 		usage := anthropicUsageFromResponsesUsage(evt.Usage)
 		state.InputTokens = usage.InputTokens
 		state.OutputTokens = usage.OutputTokens
+		state.OutputTokensEstimated = usage.OutputTokensEstimated
 		state.CacheReadInputTokens = usage.CacheReadInputTokens
 		state.CacheCreationInputTokens = usage.CacheCreationInputTokens
 	}
@@ -796,6 +800,7 @@ func resToAnthHandleCompleted(evt *ResponsesStreamEvent, state *ResponsesEventTo
 			usage := anthropicUsageFromResponsesUsage(evt.Response.Usage)
 			state.InputTokens = usage.InputTokens
 			state.OutputTokens = usage.OutputTokens
+			state.OutputTokensEstimated = usage.OutputTokensEstimated
 			state.CacheReadInputTokens = usage.CacheReadInputTokens
 			state.CacheCreationInputTokens = usage.CacheCreationInputTokens
 		}
@@ -820,6 +825,7 @@ func resToAnthHandleCompleted(evt *ResponsesStreamEvent, state *ResponsesEventTo
 			Usage: &AnthropicUsage{
 				InputTokens:                     state.InputTokens,
 				OutputTokens:                    state.OutputTokens,
+				OutputTokensEstimated:           state.OutputTokensEstimated,
 				CacheReadInputTokens:            state.CacheReadInputTokens,
 				CacheCreationInputTokens:        state.CacheCreationInputTokens,
 				CacheCreationInputTokensPresent: true,

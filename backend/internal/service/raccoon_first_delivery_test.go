@@ -44,9 +44,22 @@ func TestRaccoonFirstEventBeforeUpstreamCompletion(t *testing.T) {
 			defer func() { _ = stream.Close() }()
 			go func() {
 				defer func() { _ = out.Close() }()
-				_, _ = io.WriteString(out, "data: {\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\"}}]}\n\ndata: {\"choices\":[{\"index\":0,\"delta\":{\""+tc.field+"\":\"fixture-first\"}}]}\n\n")
+				// Native Raccoon sometimes stalls before the empty SSE delimiter. A
+				// conforming client must be able to dispatch the whole first event now.
+				sep, tail := "\n\n", firstDeliveryTail
+				finish := ""
+				if tc.account.IsRaccoon() {
+					sep, tail = "\n", "\n"+tail
+					if tc.field == "content" {
+						// The provider is already done generating but hasn't sent usage.
+						finish = `,"finish_reason":"stop"`
+						tail = "\n" + `data: {"choices":[],"usage":{"prompt_tokens":7,"completion_tokens":2}}` + "\n\ndata: [DONE]\n\n"
+					}
+				}
+				const preamble = `data: {"choices":[{"index":0,"delta":{"role":"assistant"}}]}` + "\n\n"
+				_, _ = io.WriteString(out, preamble+`data: {"choices":[{"index":0,"delta":{"`+tc.field+`":"fixture-first"}`+finish+`}]}`+sep)
 				<-gate
-				_, _ = io.WriteString(out, firstDeliveryTail)
+				_, _ = io.WriteString(out, tail)
 			}()
 			result := make(chan error, 1)
 			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -119,11 +132,16 @@ func TestRaccoonFirstEventFlushInsideBufferedBurst(t *testing.T) {
 			first := "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"fixture-first\"}}]}\n\n"
 			second := strings.Replace(first, "fixture-first", "fixture-second", 1)
 			wire := preamble + first + second + firstDeliveryTail
+			expected := wire
+			if a.IsRaccoon() {
+				const trailer = `data: {"id":"","object":"chat.completion.chunk","created":0,"model":"","choices":[],"usage":{"prompt_tokens":7,"completion_tokens":2}}` + "\n\n"
+				expected = strings.Replace(wire, "data: [DONE]", trailer+"data: [DONE]", 1)
+			}
 			svc := &OpenAIGatewayService{cfg: rawChatCompletionsTestConfig()}
 			r, err := svc.streamRawChatCompletions(c, racoonSSE(wire), a, "m", "m", "m", nil, nil, time.Now(), openAISilentRefusalMinRequestBodyBytes)
 			require.NoError(t, err)
 			require.Equal(t, preamble+first, w.firstOutputFlush)
-			require.Equal(t, wire, w.Body.String())
+			require.Equal(t, expected, w.Body.String())
 			require.Equal(t, 2, r.Usage.OutputTokens)
 		})
 	}
