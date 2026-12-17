@@ -277,3 +277,11 @@ Chat 的停止帧和 `[DONE]` 前的 `choices: []` 用量帧兼容两种客户�
 **根因与修复。** egress 用量策略缓存未命中时，响应写入路径会同步读取设置；小浣熊的流式转发在首个客户端事件处碰到冷缓存，导致首帧额外等待数据库查询。现在只对小浣熊流式上游请求在出站前启动策略预取，让设置读取与模型处理并行；并发刷新合并，预取不等待、不更改请求或响应，取消的请求不会把默认配置写入缓存。Chat Completions、Responses、Messages 三个入口均覆盖。
 
 **回归验证。** 模拟数据库读取延迟 200 ms 的本机 HTTP 测试覆盖三种协议，确认设置在上游产生首帧前已完成预取，并验证客户端逐事件读取、后续帧和用量仍正常。该结果隔离并验证网关冷缓存等待，不代表生产账号的端到端延迟。另有缓存并发合并及请求取消测试；可在 `backend` 下运行 `go test -tags=unit ./internal/service ./internal/handler -run 'TestEgressUsagePrefetch|TestRaccoonHTTPEventDelivery' -count=1`。
+
+### v0.2.49：对齐桌面客户端 1.3.3 的聊天客户端身份头
+
+**协议依据。** 解包 `商汤小浣熊-1.3.3-amd64.deb` 后，`resources/app.asar` 内的 `box-agent` 1.0.8（openai-python 2.8.0 / 内置 CPython 3.12.16）在主对话出站请求上除 `Authorization`、`X-RACCOON-Session-ID`、`X-RACCOON-Turn-ID` 外，还固定携带 `X-RACCOON-Call-Kind: main_chat`、Stainless SDK 头（`User-Agent: AsyncOpenAI/Python 2.8.0`、`X-Stainless-*`）和桌面身份头（`X-Client-Name: @raccoon/office-desktop`、`X-Client-Platform: desktop-<os>-<arch>`、`X-Client-Version: v1.3.3`、`X-Client-Channel: official`，有真实值时还有 `X-Client-OS-Version`）。流式调用同样发送 `Accept: application/json`，是否 SSE 由 body 的 `stream: true` 决定。此前网关只补了会话和轮次两个头，其余沿用普通 Go HTTP 客户端的默认值。
+
+**修复。** `sendCCUpstreamRequest` 的小浣熊分支在账号头覆写之后写入上述客户端身份头和 `main_chat` 调用类型，`Accept` 与官方 SDK 一致；`X-Client-OS-Version` 取 Linux `/proc/sys/kernel/osrelease`，取不到则省略该可选头。官方客户端还会发送 `x-client-device-id`，本网关不伪造设备标识，因此不发。后台连接测试的小浣熊聊天请求也补齐会话/轮次/调用类型和客户端身份头，与真实转发保持一致。
+
+**验证。** 单测覆盖头值、不覆盖 `Authorization` / `X-Org-Code`、非小浣熊账号不写 `X-RACCOON-Call-Kind`，以及 dispatch 实际出站头。真实凭证探针（同一账号、合成 14.8 万 Token 文档、DeepSeek Flash 1017、`raccoon_thinking_level=off`）：带会话头的多轮对话第 1 轮 `cached_tokens=0`，第 2、3 轮 `cached_tokens=147968`（首字约 1.9 秒）；不带会话头时第 2 轮 `cached_tokens=0`、第 3 轮无 `prompt_tokens_details`。官方 1.3.3 头、仅会话头和无头三组的冷/热首字处于同一量级，说明前缀缓存命中仍取决于稳定的会话/轮次头，客户端身份头不改变缓存行为。以上是单账号单次观测，不代表生产延迟。回归：在 `backend` 下运行 `go test ./internal/service -run 'TestRaccoonClientHeaders|TestApplyRaccoonConversationHeaders|TestRaccoonChatDispatchCarriesStableSessionHeaders' -count=1`。

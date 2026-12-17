@@ -352,6 +352,10 @@ func (s *OpenAIGatewayService) sendCCUpstreamRequest(
 			inbound = c.Request.Header
 		}
 		applyRaccoonConversationHeaders(upstreamReq, account, inbound, body)
+		applyRaccoonClientHeaders(upstreamReq)
+		// The official box-agent OpenAI SDK sends Accept: application/json even
+		// for streaming calls; the gateway picks SSE from body.stream.
+		upstreamReq.Header.Set("Accept", "application/json")
 	}
 	// The outer API-key hop may traverse a compressing reverse proxy too.
 	// Negotiate uncompressed SSE at both hops, not just at the native endpoint.

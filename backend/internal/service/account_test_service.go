@@ -2242,6 +2242,13 @@ func (s *AccountTestService) testOpenAIChatCompletionsConnection(
 		if err := applyRaccoonHeaders(req, account); err != nil {
 			return s.sendErrorAndEnd(c, err.Error())
 		}
+		var inbound http.Header
+		if c != nil && c.Request != nil {
+			inbound = c.Request.Header
+		}
+		applyRaccoonConversationHeaders(req, account, inbound, payloadBytes)
+		applyRaccoonClientHeaders(req)
+		req.Header.Set("Accept", "application/json")
 		req.Header.Set("Accept-Encoding", "identity")
 		do := func(r *http.Request) (*http.Response, error) {
 			return s.httpUpstream.Do(r, proxyURL, account.ID, account.Concurrency)

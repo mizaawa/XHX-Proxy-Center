@@ -163,12 +163,14 @@ func TestApplyRaccoonConversationHeaders(t *testing.T) {
 	uuidPattern := regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-5[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$`)
 	require.Regexp(t, uuidPattern, req.Header.Get("X-RACCOON-Session-ID"))
 	require.Regexp(t, uuidPattern, req.Header.Get("X-RACCOON-Turn-ID"))
+	require.Equal(t, "main_chat", req.Header.Get("X-RACCOON-Call-Kind"))
 	require.Equal(t, req.Header.Get("X-RACCOON-Session-ID"), deriveRaccoonConversationIDs(raccoonSessionTestAccount(7), inbound, raccoonSessionBody(`{"role":"user","content":"different"}`)).Session)
 
 	other := httptest.NewRequest(http.MethodPost, RaccoonChatURL, nil)
 	applyRaccoonConversationHeaders(other, &Account{ID: 7, Platform: "openai"}, inbound, body)
 	require.Empty(t, other.Header.Get("X-RACCOON-Session-ID"))
 	require.Empty(t, other.Header.Get("X-RACCOON-Turn-ID"))
+	require.Empty(t, other.Header.Get("X-RACCOON-Call-Kind"))
 }
 
 func TestRaccoonChatDispatchCarriesStableSessionHeaders(t *testing.T) {
@@ -193,6 +195,13 @@ func TestRaccoonChatDispatchCarriesStableSessionHeaders(t *testing.T) {
 	firstTurn := upstream.lastReq.Header.Get("X-RACCOON-Turn-ID")
 	require.NotEmpty(t, firstSession)
 	require.NotEmpty(t, firstTurn)
+	require.Equal(t, "main_chat", upstream.lastReq.Header.Get("X-RACCOON-Call-Kind"))
+	require.Equal(t, "@raccoon/office-desktop", upstream.lastReq.Header.Get("X-Client-Name"))
+	require.Equal(t, "v1.3.3", upstream.lastReq.Header.Get("X-Client-Version"))
+	require.Equal(t, "official", upstream.lastReq.Header.Get("X-Client-Channel"))
+	require.Equal(t, "AsyncOpenAI/Python 2.8.0", upstream.lastReq.Header.Get("User-Agent"))
+	require.Equal(t, "python", upstream.lastReq.Header.Get("X-Stainless-Lang"))
+	require.Equal(t, "application/json", upstream.lastReq.Header.Get("Accept"))
 
 	second := []byte(`{"model":"sn-deepseek-v4-1-flash-1017","reasoning_effort":"high","messages":[{"role":"user","content":"first question"},{"role":"assistant","content":"OK"},{"role":"user","content":"second question"}]}`)
 	second, err = prepareCCProviderBody(raccoonSessionTestContext("/v1/chat/completions", second), account, second, func(*gin.Context, int, string, string) {})

@@ -16,6 +16,7 @@ import (
 const (
 	raccoonSessionIDHeader = "X-RACCOON-Session-ID"
 	raccoonTurnIDHeader    = "X-RACCOON-Turn-ID"
+	raccoonCallKindHeader  = "X-RACCOON-Call-Kind"
 )
 
 // raccoonConversationIDs are stable affinity identifiers for the upstream
@@ -280,5 +281,10 @@ func applyRaccoonConversationHeaders(req *http.Request, account *Account, inboun
 	}
 	if ids.Turn != "" {
 		req.Header.Set(raccoonTurnIDHeader, ids.Turn)
+	}
+	if ids.Session != "" || ids.Turn != "" {
+		// Every official main-chat request carries the call kind; the gateway
+		// uses it alongside the session pair to classify the request.
+		req.Header.Set(raccoonCallKindHeader, raccoonCallKindMainChat)
 	}
 }
