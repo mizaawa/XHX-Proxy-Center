@@ -646,6 +646,9 @@ func (s *OpenAIGatewayService) scanCCStream(
 			st.Err = errRawChatEmptyStream
 		}
 	}
+	if st.SawDone && st.Err == nil {
+		raccoonOfferStreamBodyForReuse(resp)
+	}
 	return st
 }
 

@@ -796,6 +796,9 @@ func (s *OpenAIGatewayService) streamRawChatCompletions(
 		}
 	}
 
+	if terminal.sawDone {
+		raccoonOfferStreamBodyForReuse(resp)
+	}
 	return resultWithUsage(), nil
 }
 

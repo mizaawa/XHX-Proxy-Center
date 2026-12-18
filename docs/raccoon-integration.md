@@ -300,3 +300,11 @@ Chat 的停止帧和 `[DONE]` 前的 `choices: []` 用量帧兼容两种客户�
 重建容器（`docker compose up -d sub2api`）后容器 netns 默认 `bbr`。宿主可另设 `/etc/sysctl.d/99-bbr.conf`：`net.core.default_qdisc=fq`、`net.ipv4.tcp_congestion_control=bbr`（`net.core.default_qdisc` 不进容器 netns，容器只用 BBR 即可）。
 
 **验证。** 修前容器 netns = cubic：1.07 MB 请求 `conn_to_upload_ms` 42–64 s；改成 bbr 后容器内 Go 探针 1.07 MB 上传 1.1 s。重建容器后生产 `usage_logs`：18:45:32 的 198,144 缓存命中请求 `first_token_ms=1872`（修前同量级 36–54 s），18:46:11 的 19.9 万 Token 冷请求 `first_token_ms=5570`。该结论来自一次单机部署变更，不代表其他网络环境必然有同样收益；若宿主到上游的丢包/拥塞消失，BBR 与 cubic 的差距会收窄。
+
+### v0.2.51：协议终态后后台读空上游响应体，恢复 HTTP/1.1 连接复用
+
+**根因。** v0.2.50 之后的生产 `raccoon.stream_timing` 中位拆分：`dispatch_to_conn_ms` 486 ms（p90 1601）、`conn_to_upload_ms` 1283 ms、`upstream_post_upload_headers_ms` 4676 ms、响应头→首字 60 ms；`connection_reused` 87 条中仅 6 条为 true。流式读循环在 `[DONE]` 处 break 后直接 `resp.Body.Close()`：Go 1.27 的 `http.Transport` 在提前 Close 时只做 50 ms 的自动 drain（`maxPostCloseReadTime`），上游的 chunk 结束符通常赶不上这 50 ms，连接被丢弃，于是每个请求都要重新 TCP+TLS（中位约 0.49 s，p90 1.6 s）。
+
+**修复。** 新增 `raccoonOfferStreamBodyForReuse(resp)`：协议终态后把还没读空的响应体交给有 2 s / 64 KiB 上限的后台 goroutine 读空再 Close；`resp.Body` 立即换成 `http.NoBody`，调用方的 defer Close 变成 no-op，账户槽不因 drain 被占用。接入 raw Chat 直转的 `terminal.sawDone` 路径与 `scanCCStream`（Responses/Messages 转换流）的 `SawDone` 路径。
+
+**验证。** `TestRaccoonOfferStreamBodyForReuseKeepsConnectionAlive`（httptest 服务端用 `ConnState` 数新建连接；响应在 [DONE] 后保持打开 200 ms，超过 Go 的 50 ms 自动 drain）：带助手时两次请求只建 1 条连接，不带时建 2 条。回归：`go test -tags=unit ./internal/service ./internal/handler -run 'TestRaccoon' -count=1`（内存受限的机器加 `-gcflags=all=-l -p 1`）。
