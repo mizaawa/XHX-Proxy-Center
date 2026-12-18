@@ -285,3 +285,18 @@ Chat 的停止帧和 `[DONE]` 前的 `choices: []` 用量帧兼容两种客户�
 **修复。** `sendCCUpstreamRequest` 的小浣熊分支在账号头覆写之后写入上述客户端身份头和 `main_chat` 调用类型，`Accept` 与官方 SDK 一致；`X-Client-OS-Version` 取 Linux `/proc/sys/kernel/osrelease`，取不到则省略该可选头。官方客户端还会发送 `x-client-device-id`，本网关不伪造设备标识，因此不发。后台连接测试的小浣熊聊天请求也补齐会话/轮次/调用类型和客户端身份头，与真实转发保持一致。
 
 **验证。** 单测覆盖头值、不覆盖 `Authorization` / `X-Org-Code`、非小浣熊账号不写 `X-RACCOON-Call-Kind`，以及 dispatch 实际出站头。真实凭证探针（同一账号、合成 14.8 万 Token 文档、DeepSeek Flash 1017、`raccoon_thinking_level=off`）：带会话头的多轮对话第 1 轮 `cached_tokens=0`，第 2、3 轮 `cached_tokens=147968`（首字约 1.9 秒）；不带会话头时第 2 轮 `cached_tokens=0`、第 3 轮无 `prompt_tokens_details`。官方 1.3.3 头、仅会话头和无头三组的冷/热首字处于同一量级，说明前缀缓存命中仍取决于稳定的会话/轮次头，客户端身份头不改变缓存行为。以上是单账号单次观测，不代表生产延迟。回归：在 `backend` 下运行 `go test ./internal/service -run 'TestRaccoonClientHeaders|TestApplyRaccoonConversationHeaders|TestRaccoonChatDispatchCarriesStableSessionHeaders' -count=1`。
+
+### v0.2.50：容器内 BBR 修复长上下文首字（请求体上传瓶颈）
+
+**根因。** 生产 `raccoon.stream_timing` 日志（12-12 → 12-18，带传输计时的记录 3.2 万条）与用量表逐条对齐：首字的绝对大头是 `conn_to_upload_ms`（拿到连接 → 请求体写完），不是 upstream prefill、不是等槽排队，也不是网关内处理。例：12-17 22:40:30 的请求 `request_bytes=658565`，`dispatch_to_conn_ms=496`，`conn_to_upload_ms=46564`，`upstream_post_upload_headers_ms=6453`，`forward_first_token_ms=53659`（用量表首字 53.66 s / 总耗时 55.54 s）；22:42:03 的 661 KB 请求 `conn_to_upload_ms=27674`＋`upstream_post_upload_headers_ms=8575` → `forward_first_token_ms=36774`。带图 2.31 MB 的请求 `conn_to_upload_ms=171657`。同一 VPS 到其他站点上行 4.8 MB/s，到 xiaohuanxiong.com（Volcengine WAF 180.184.181.237，RTT ≈206 ms，路径有丢包）凌晨中位 0.3–1.5 MB/s、白天 12–23 时仅 24–57 KB/s；默认 `cubic` 在这种长肥管道的丢包下拥塞窗口起不来。上游不接受 gzip 请求体（400），连接复用（`connection_reused=true`）对大请求也一样慢。
+
+**修复。** 宿主 `sysctl` 改成 BBR 不会进入已存在 Docker 容器的网络命名空间（容器 netns 自带一份 `net.ipv4.tcp_congestion_control`，仍为 `cubic`）。在所有 `deploy/docker-compose*.yml` 的 `sub2api` 服务加：
+
+```yaml
+    sysctls:
+      - net.ipv4.tcp_congestion_control=bbr
+```
+
+重建容器（`docker compose up -d sub2api`）后容器 netns 默认 `bbr`。宿主可另设 `/etc/sysctl.d/99-bbr.conf`：`net.core.default_qdisc=fq`、`net.ipv4.tcp_congestion_control=bbr`（`net.core.default_qdisc` 不进容器 netns，容器只用 BBR 即可）。
+
+**验证。** 修前容器 netns = cubic：1.07 MB 请求 `conn_to_upload_ms` 42–64 s；改成 bbr 后容器内 Go 探针 1.07 MB 上传 1.1 s。重建容器后生产 `usage_logs`：18:45:32 的 198,144 缓存命中请求 `first_token_ms=1872`（修前同量级 36–54 s），18:46:11 的 19.9 万 Token 冷请求 `first_token_ms=5570`。该结论来自一次单机部署变更，不代表其他网络环境必然有同样收益；若宿主到上游的丢包/拥塞消失，BBR 与 cubic 的差距会收窄。

@@ -19,6 +19,8 @@ services:
     restart: unless-stopped
     security_opt:
       - no-new-privileges:true
+    sysctls:
+      - net.ipv4.tcp_congestion_control=bbr
     ports:
       - "${BIND_HOST:-127.0.0.1}:${SERVER_PORT:-8080}:8080"
     volumes:
