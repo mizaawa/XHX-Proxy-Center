@@ -308,3 +308,7 @@ Chat 的停止帧和 `[DONE]` 前的 `choices: []` 用量帧兼容两种客户�
 **修复。** 新增 `raccoonOfferStreamBodyForReuse(resp)`：协议终态后把还没读空的响应体交给有 2 s / 64 KiB 上限的后台 goroutine 读空再 Close；`resp.Body` 立即换成 `http.NoBody`，调用方的 defer Close 变成 no-op，账户槽不因 drain 被占用。接入 raw Chat 直转的 `terminal.sawDone` 路径与 `scanCCStream`（Responses/Messages 转换流）的 `SawDone` 路径。
 
 **验证。** `TestRaccoonOfferStreamBodyForReuseKeepsConnectionAlive`（httptest 服务端用 `ConnState` 数新建连接；响应在 [DONE] 后保持打开 200 ms，超过 Go 的 50 ms 自动 drain）：带助手时两次请求只建 1 条连接，不带时建 2 条。回归：`go test -tags=unit ./internal/service ./internal/handler -run 'TestRaccoon' -count=1`（内存受限的机器加 `-gcflags=all=-l -p 1`）。
+
+### v0.2.52：v0.2.51 测试的 errcheck 修正
+
+`raccoon_stream_reuse_test.go` 的 `http.Flusher` 类型断言改成 comma-ok 形式，满足 golangci-lint `errcheck` 的 `check-type-assertions`。运行行为与 v0.2.51 相同。

@@ -24,7 +24,9 @@ func TestRaccoonOfferStreamBodyForReuseKeepsConnectionAlive(t *testing.T) {
 		srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			w.Header().Set("Content-Type", "text/event-stream")
 			_, _ = io.WriteString(w, "data: {\"x\":1}\n\ndata: [DONE]\n\n")
-			w.(http.Flusher).Flush()
+			if f, ok := w.(http.Flusher); ok {
+				f.Flush()
+			}
 			<-release // response stays open until the test lets the handler return
 		}))
 		srv.Config.ConnState = func(_ net.Conn, state http.ConnState) {
