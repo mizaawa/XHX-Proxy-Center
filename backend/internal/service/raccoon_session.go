@@ -17,6 +17,7 @@ const (
 	raccoonSessionIDHeader = "X-RACCOON-Session-ID"
 	raccoonTurnIDHeader    = "X-RACCOON-Turn-ID"
 	raccoonCallKindHeader  = "X-RACCOON-Call-Kind"
+	raccoonTitleHeader     = "X-RACCOON-Title"
 )
 
 // raccoonConversationIDs are stable affinity identifiers for the upstream

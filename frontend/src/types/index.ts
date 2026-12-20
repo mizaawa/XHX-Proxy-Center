@@ -1423,6 +1423,18 @@ export interface Account {
   parent_chatgpt_account_id?: string
 
   grok_model_diagnostics?: GrokModelDiagnostics
+
+  // 小浣熊账号今日每日签到状态（仅 raccoon 平台账号返回）
+  raccoon_checkin?: RaccoonCheckinBadge
+}
+
+export interface RaccoonCheckinBadge {
+  date: string
+  checked_in: boolean
+  status: string
+  message?: string
+  receipt_id?: string
+  checked_at?: string | null
 }
 
 // The admin account list may return this compact shape when lite=1. Detail

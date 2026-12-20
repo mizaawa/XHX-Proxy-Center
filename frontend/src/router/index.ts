@@ -549,6 +549,18 @@ const routes: RouteRecordRaw[] = [
     }
   },
   {
+    path: '/admin/raccoon-tasks',
+    name: 'AdminRaccoonTasks',
+    component: () => import('@/views/admin/RaccoonTasksView.vue'),
+    meta: {
+      requiresAuth: true,
+      requiresAdmin: true,
+      title: 'Raccoon Tasks',
+      titleKey: 'admin.raccoonTasks.title',
+      descriptionKey: 'admin.raccoonTasks.description'
+    }
+  },
+  {
     path: '/admin/plugins',
     name: 'AdminPlugins',
     component: () => import('@/views/admin/PluginsView.vue'),

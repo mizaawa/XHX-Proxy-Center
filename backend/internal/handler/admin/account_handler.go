@@ -69,6 +69,13 @@ type AccountHandler struct {
 	ollamaCloudUsage        *service.OllamaCloudUsageService
 	cfg                     *config.Config
 	opencodeGoUsage         *service.OpenCodeGoUsageService
+	raccoonTaskService      *service.RaccoonTaskService
+}
+
+// SetRaccoonTaskService attaches the optional daily check-in task service so
+// raccoon accounts carry today's 已签到/未签到 badge in account responses.
+func (h *AccountHandler) SetRaccoonTaskService(svc *service.RaccoonTaskService) {
+	h.raccoonTaskService = svc
 }
 
 // SetUpstreamBillingProbeService attaches the optional remote billing probe service.
@@ -363,6 +370,30 @@ func (h *AccountHandler) accountListResponseFromService(account *service.Account
 	return out
 }
 
+func (h *AccountHandler) raccoonCheckinBadges(ctx context.Context) (string, map[int64]service.RaccoonCheckinBadge) {
+	if h == nil || h.raccoonTaskService == nil {
+		return "", nil
+	}
+	date, badges, err := h.raccoonTaskService.RaccoonCheckinBadges(ctx, time.Now())
+	if err != nil {
+		return "", nil
+	}
+	return date, badges
+}
+
+// raccoonCheckinBadgeFor always returns a badge for raccoon accounts so the
+// account list can show 已签到 or 未签到 even before any check-in ran.
+func raccoonCheckinBadgeFor(date string, badges map[int64]service.RaccoonCheckinBadge, accountID int64) *service.RaccoonCheckinBadge {
+	if date == "" {
+		return nil
+	}
+	if badge, ok := badges[accountID]; ok {
+		copyBadge := badge
+		return &copyBadge
+	}
+	return &service.RaccoonCheckinBadge{Date: date, CheckedIn: false, Status: "unchecked"}
+}
+
 func (h *AccountHandler) isSimpleMode() bool {
 	return h != nil && h.cfg != nil && h.cfg.RunMode == config.RunModeSimple
 }
@@ -375,6 +406,10 @@ func (h *AccountHandler) buildAccountResponseWithRuntime(ctx context.Context, ac
 	}
 	if account == nil {
 		return item
+	}
+	if account.IsRaccoon() && item.Account != nil {
+		date, badges := h.raccoonCheckinBadges(ctx)
+		item.Account.RaccoonCheckin = raccoonCheckinBadgeFor(date, badges, account.ID)
 	}
 
 	if h.concurrencyService != nil {
@@ -800,6 +835,7 @@ func (h *AccountHandler) List(c *gin.Context) {
 	}
 
 	// Build response with concurrency info
+	raccoonDate, raccoonBadges := h.raccoonCheckinBadges(c.Request.Context())
 	result := make([]AccountWithConcurrency, len(accounts))
 	for i := range accounts {
 		acc := &accounts[i]
@@ -809,6 +845,9 @@ func (h *AccountHandler) List(c *gin.Context) {
 			if h.isSimpleMode() {
 				accountResponse.GroupIDs = filterSimpleModeGroupIDs(accountResponse.GroupIDs, simpleModeCompositeServiceGroupIDs(acc))
 			}
+		}
+		if acc.IsRaccoon() {
+			accountResponse.RaccoonCheckin = raccoonCheckinBadgeFor(raccoonDate, raccoonBadges, acc.ID)
 		}
 		item := AccountWithConcurrency{
 			Account:            accountResponse,

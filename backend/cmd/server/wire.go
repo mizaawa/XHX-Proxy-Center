@@ -135,6 +135,7 @@ func provideCleanup(
 	promptAudit *securityaudit.PromptService,
 	pluginManager *service.PluginManager,
 	accountUsage *service.AccountUsageService,
+	raccoonTask *service.RaccoonTaskService,
 ) func() {
 	return func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
@@ -150,6 +151,12 @@ func provideCleanup(
 			{"RaccoonUsageRefresh", func() error {
 				if accountUsage != nil {
 					accountUsage.StopRaccoonUsageRefresh()
+				}
+				return nil
+			}},
+			{"RaccoonDailyTask", func() error {
+				if raccoonTask != nil {
+					raccoonTask.Stop()
 				}
 				return nil
 			}},

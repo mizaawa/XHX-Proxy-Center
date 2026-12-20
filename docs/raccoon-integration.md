@@ -312,3 +312,13 @@ Chat 的停止帧和 `[DONE]` 前的 `choices: []` 用量帧兼容两种客户�
 ### v0.2.52：v0.2.51 测试的 errcheck 修正
 
 `raccoon_stream_reuse_test.go` 的 `http.Flusher` 类型断言改成 comma-ok 形式，满足 golangci-lint `errcheck` 的 `check-type-assertions`。运行行为与 v0.2.51 相同。
+
+### v0.2.53：小浣熊账号每日任务（一键执行与北京时间定时）
+
+**协议。** 从 `商汤小浣熊-1.3.3-amd64.deb` 逆向并实测 2026 冬季活动（`activity_code=2026-winter`）每日签到：`GET https://xiaohuanxiong.com/api/web/office/v3/activity_cases?activity_code=2026-winter&date=YYYY-MM-DD` 取当日题目；`GET https://community.xiaohuanxiong.com/api/web/community/v1/activities/2026-winter/checkin/calendar` 判断今日是否已签到；`POST .../winter/consent` 同意活动协议；`POST .../activity_cases/local_turns` 注册轮次（`session_id` 为新 UUIDv4，`turn_id = uuid5(NAMESPACE_URL, ["desktop-activity-first-turn", session_id, "2026-winter"])`）；向 `POST https://xiaohuanxiong.com/api/web/llm/v2/chat/completions`（模型 `raccoon-090dd3`、`stream: true`、`max_tokens: 80000`）以桌面 1.3.3 客户端身份头发送题目并读完 SSE；轮询 `local_turns/status` 得到 `first_success`（带 `receipt_id`）、`already_done` 或 `ineligible`，最后 `local_turns/complete`。签到请求不能带 `X-RACCOON-Call-Kind`，否则上游判定 `ineligible`。只允许直连或走账号代理访问两个官方域名，拒绝重定向。
+
+**存储与接口。** 迁移 `255_raccoon_daily_tasks.sql` 新增 `raccoon_checkin_states`（账号 + 北京日期唯一，状态 `success`/`failed`，不把 `success` 降级）、`raccoon_task_runs`（手动/定时触发、`running`/`completed`/`failed` 与计数，定时任务每北京日唯一）与 `raccoon_task_run_items`。管理端接口在 `/api/v1/admin/raccoon-tasks` 下：`GET /overview`、`POST /run`（202，后台执行）、`GET|PUT /schedule`（设置项 `raccoon_task_schedule`，默认 09:00 关闭）、`GET /runs?status=active|completed|all`。账号列表/详情响应在 `raccoon` 账号上附带 `raccoon_checkin`（`checked_in`、`status`、`receipt_id`、`message`、`checked_at`）。手动一键执行与定时任务互不影响；同进程同一时刻只跑一个批次；每批 `min(8, 账号数)` 个并发 worker，单账号超时 5 分钟；已成功签到或上游日历显示今日已签到的账号自动跳过并标记。定时调度每 30 秒检查北京时间（固定 Asia/Shanghai，不随服务器时区变化），到点且当日尚未触发过则启动一次；服务重启会把中断的 `running` 批次标记为失败。
+
+**前端。** 侧边栏「账号管理」下方新增「小浣熊任务」（`/admin/raccoon-tasks`）：今日汇总、账号状态表、每日定时开关与时间保存、一键执行按钮（后台执行，页面 2 秒轮询到结束自动刷新），任务列表分为「正在完成 / 已完成 / 全部」三个标签，可展开查看每个账号的结果与回执。账号管理页的小浣熊账号平台列显示「已签到 / 未签到 / 签到失败」标签并在提示中给出发放时间与回执。
+
+**验证。** 真实凭证单日实测：首次执行返回 `first_success`（receipt 642981 / 644944），再次执行日历命中 `checked_auto` 返回 `already_done`，任务列表记为跳过。单测覆盖协议顺序与头、UUIDv5 向量、跳过已签到、并发上限 8、并发启动冲突、北京时间定时每日一次、定时关闭、日历失败、代理与域名白名单；仓储测试用 sqlmock 覆盖状态不降级、批次计数与重启中断；管理端与前端单测覆盖接口、标签与页面交互。本机用嵌入式前端 + PostgreSQL + Redis 实际运行并截图确认：空状态按钮禁用、创建账号后一键执行、轮询结束、三个标签、第二次执行自动跳过、定时保存为 07:35、账号管理页显示「已签到 / 签到失败」。

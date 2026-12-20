@@ -1,5 +1,13 @@
 export default {
     accounts: {
+      raccoonCheckin: {
+        checkedIn: 'Checked in',
+        unchecked: 'Not checked in',
+        failed: 'Failed',
+        tooltipCheckedIn: 'Checked in today{receipt}',
+        tooltipUnchecked: 'Not checked in today',
+        tooltipFailed: 'Check-in failed today: {message}'
+      },
       title: 'Account Management',
       description: 'Manage AI platform accounts and credentials',
       createAccount: 'Create Account',

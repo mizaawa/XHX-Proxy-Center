@@ -282,6 +282,14 @@
                 >
                   {{ getAntigravityTierLabel(row) }}
                 </span>
+                <span
+                  v-if="row.platform === 'raccoon' && row.raccoon_checkin"
+                  :class="['inline-block rounded px-1.5 py-0.5 text-[10px] font-medium', raccoonCheckinBadgeClass(row.raccoon_checkin)]"
+                  :title="raccoonCheckinBadgeTitle(row.raccoon_checkin)"
+                  :data-testid="`raccoon-checkin-badge-${row.id}`"
+                >
+                  {{ raccoonCheckinBadgeLabel(row.raccoon_checkin) }}
+                </span>
               </div>
               <div
                 v-if="getOpenAICompactMeta(row)"
@@ -1857,6 +1865,29 @@ function getOpenAICompactTitle(row: any): string {
   const label = getOpenAICompactMeta(row)?.label || ''
   if (!checkedAt) return label
   return `${label} | ${t('admin.accounts.openai.compactLastChecked')}: ${formatDateTime(new Date(checkedAt))}`
+}
+
+function raccoonCheckinBadgeLabel(badge: NonNullable<Account['raccoon_checkin']>): string {
+  if (badge.checked_in) return t('admin.accounts.raccoonCheckin.checkedIn')
+  if (badge.status === 'failed') return t('admin.accounts.raccoonCheckin.failed')
+  return t('admin.accounts.raccoonCheckin.unchecked')
+}
+
+function raccoonCheckinBadgeClass(badge: NonNullable<Account['raccoon_checkin']>): string {
+  if (badge.checked_in) return 'bg-emerald-100 text-emerald-700 dark:bg-emerald-900/40 dark:text-emerald-300'
+  if (badge.status === 'failed') return 'bg-red-100 text-red-700 dark:bg-red-900/40 dark:text-red-300'
+  return 'bg-amber-100 text-amber-700 dark:bg-amber-900/40 dark:text-amber-300'
+}
+
+function raccoonCheckinBadgeTitle(badge: NonNullable<Account['raccoon_checkin']>): string {
+  if (badge.checked_in) {
+    const receipt = badge.receipt_id ? `（${badge.receipt_id}）` : ''
+    return t('admin.accounts.raccoonCheckin.tooltipCheckedIn', { receipt })
+  }
+  if (badge.status === 'failed') {
+    return t('admin.accounts.raccoonCheckin.tooltipFailed', { message: badge.message || '' })
+  }
+  return t('admin.accounts.raccoonCheckin.tooltipUnchecked')
 }
 
 function getAntigravityTierClass(row: any): string {

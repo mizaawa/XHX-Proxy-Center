@@ -48,6 +48,9 @@ func RegisterAdminRoutes(
 		// 账号管理
 		registerAccountRoutes(admin, h, stepUpAuth)
 
+		// 小浣熊每日任务
+		registerRaccoonTaskRoutes(admin, h)
+
 		// 公告管理
 		registerAnnouncementRoutes(admin, h)
 
@@ -357,6 +360,17 @@ func registerGroupRoutes(admin *gin.RouterGroup, h *handler.Handlers) {
 		groups.PUT("/:id/rpm-overrides", h.Admin.Group.BatchSetGroupRPMOverrides)
 		groups.DELETE("/:id/rpm-overrides", h.Admin.Group.ClearGroupRPMOverrides)
 		groups.GET("/:id/api-keys", h.Admin.Group.GetGroupAPIKeys)
+	}
+}
+
+func registerRaccoonTaskRoutes(admin *gin.RouterGroup, h *handler.Handlers) {
+	tasks := admin.Group("/raccoon-tasks")
+	{
+		tasks.GET("/overview", h.Admin.RaccoonTask.Overview)
+		tasks.POST("/run", h.Admin.RaccoonTask.StartManual)
+		tasks.GET("/schedule", h.Admin.RaccoonTask.GetSchedule)
+		tasks.PUT("/schedule", h.Admin.RaccoonTask.UpdateSchedule)
+		tasks.GET("/runs", h.Admin.RaccoonTask.ListRuns)
 	}
 }
 

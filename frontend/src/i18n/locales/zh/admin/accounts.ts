@@ -1,5 +1,13 @@
 export default {
     accounts: {
+      raccoonCheckin: {
+        checkedIn: '已签到',
+        unchecked: '未签到',
+        failed: '签到失败',
+        tooltipCheckedIn: '今日已签到{receipt}',
+        tooltipUnchecked: '今日尚未签到',
+        tooltipFailed: '今日签到失败：{message}'
+      },
       title: '账号管理',
       description: '管理 AI 平台账号和 Cookie',
       createAccount: '添加账号',
