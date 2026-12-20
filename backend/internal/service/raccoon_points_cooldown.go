@@ -47,7 +47,7 @@ func (s *OpenAIGatewayService) reconcileRaccoonPoints(ctx context.Context, a *Ac
 	}
 	repo, ok := s.accountRepo.(RaccoonPointsCooldownRepository)
 	if !ok {
-		return errors.New("Raccoon points cooldown repository unavailable")
+		return errors.New("raccoon points cooldown repository unavailable")
 	}
 	stateCtx, cancel := openAIAccountStateContext(ctx)
 	defer cancel()
