@@ -86,7 +86,9 @@ func TestRaccoonChatFirstUsageIsNotPlaceholder(t *testing.T) {
 
 type raccoonRetryLedger struct {
 	service.UsageLogRepository
-	logs []service.UsageLog
+	logs     []service.UsageLog
+	bindings service.GatewayCache
+	repo     *raccoonRetryRepo
 }
 
 func (l *raccoonRetryLedger) CreateBestEffort(_ context.Context, r *service.UsageLog) error {
@@ -96,7 +98,8 @@ func (l *raccoonRetryLedger) CreateBestEffort(_ context.Context, r *service.Usag
 
 func newRaccoonRetryRouter(t *testing.T, u service.HTTPUpstream, l *raccoonRetryLedger, layers ...gin.HandlerFunc) *gin.Engine {
 	t.Helper()
-	repo := &grokCredentialHandlerRepo{}
+	repo := &raccoonRetryRepo{}
+	l.repo = repo
 	for i := range 2 {
 		claims := fmt.Sprintf(`{"iss":"xiaohuanxiong.com/iam","sub":"test-%d","exp":%d}`, i, time.Now().Add(time.Hour).Unix())
 		repo.accounts = append(repo.accounts, service.Account{ID: int64(101 + i), Name: "test", Platform: service.PlatformRaccoon, Type: service.AccountTypeOAuth, Status: service.StatusActive, Schedulable: true, Concurrency: 1, Priority: i + 1, Credentials: map[string]any{"access_token": "fixture." + base64.RawURLEncoding.EncodeToString([]byte(claims)) + ".unsigned", "office_identity": "personal"}})
@@ -107,7 +110,7 @@ func newRaccoonRetryRouter(t *testing.T, u service.HTTPUpstream, l *raccoonRetry
 	cfg.Gateway.StreamDataIntervalTimeout = 90
 	billing := service.NewBillingCacheService(nil, nil, nil, nil, nil, nil, cfg, nil)
 	t.Cleanup(billing.Stop)
-	gateway := service.NewOpenAIGatewayService(repo, l, nil, nil, nil, nil, nil, cfg, nil, nil, service.NewBillingService(cfg, nil), nil, billing, u, &service.DeferredService{}, nil, nil, nil, nil, nil, nil, nil)
+	gateway := service.NewOpenAIGatewayService(repo, l, nil, nil, nil, nil, l.bindings, cfg, nil, nil, service.NewBillingService(cfg, nil), nil, billing, u, &service.DeferredService{}, nil, nil, nil, nil, nil, nil, nil)
 	cache := &concurrencyCacheMock{acquireUserSlotFn: func(context.Context, int64, int, string) (bool, error) { return true, nil }, acquireAccountSlotFn: func(context.Context, int64, int, string) (bool, error) { return true, nil }}
 	h := NewOpenAIGatewayHandler(gateway, service.NewConcurrencyService(cache), billing, &service.APIKeyService{}, nil, nil, nil, nil, cfg)
 	gid := int64(123)
@@ -220,4 +223,121 @@ func TestRaccoonEmptyRetryScheduleSevenOfTen(t *testing.T) {
 			require.Contains(t, wire, "error")
 		})
 	}
+}
+
+type raccoonRetryRepo struct{ grokCredentialHandlerRepo }
+
+func (r *raccoonRetryRepo) UpdateRaccoonPointsCooldownIfUnchanged(_ context.Context, a *service.Account, until *time.Time) (bool, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for i := range r.accounts {
+		if r.accounts[i].ID == a.ID {
+			r.accounts[i].TempUnschedulableUntil = until
+			r.accounts[i].TempUnschedulableReason = service.RaccoonPointsCooldownReason
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+type raccoonQuotaTransport struct {
+	raccoonRetryTransport
+	allExhausted bool
+	sessions     []string
+}
+
+func (u *raccoonQuotaTransport) Do(req *http.Request, proxy string, id int64, concurrency int) (*http.Response, error) {
+	u.sessions = append(u.sessions, req.Header.Get("X-RACCOON-Session-ID"))
+	if id == 101 || u.allExhausted {
+		u.hits = append(u.hits, id)
+		const rejected = `{"error":{"code":1000007,"message":"积分余额不足，请充值后重试","type":"invalid_request_error"}}`
+		return &http.Response{StatusCode: 400, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(rejected))}, nil
+	}
+	return u.raccoonRetryTransport.Do(req, proxy, id, concurrency)
+}
+
+func TestRaccoonPointsFailoverAcrossHandlers(t *testing.T) {
+	for _, route := range []string{"chat/completions", "responses", "messages"} {
+		t.Run(route, func(t *testing.T) {
+			up := new(raccoonQuotaTransport)
+			bindings := &raccoonTestBindings{owners: make(map[string]int64)}
+			ledger := &raccoonRetryLedger{bindings: bindings}
+			router := newRaccoonRetryRouter(t, up, ledger)
+			data := `"messages":[{"role":"user","content":"hello"}],"max_tokens":32`
+			if route == "responses" {
+				data = `"input":"hello"`
+			}
+			body := `{"model":"` + service.RaccoonDefaultModel + `","stream":true,` + data + `}`
+			for round := range 2 {
+				if round == 1 {
+					// The former highest-priority account has recovered. Only a real
+					// sticky binding can keep the next turn on the failover account.
+					ledger.repo.mu.Lock()
+					ledger.repo.accounts[0].TempUnschedulableUntil = nil
+					ledger.repo.accounts[0].TempUnschedulableReason = ""
+					ledger.repo.mu.Unlock()
+					body = strings.Replace(body, "hello", "next question", 1)
+				}
+				rec := httptest.NewRecorder()
+				req := httptest.NewRequest(http.MethodPost, "/v1/"+route, strings.NewReader(body))
+				req.Header.Set("Content-Type", "application/json")
+				req.Header.Set("X-Claude-Code-Session-Id", "fixture-one")
+				if round == 0 {
+					req.Header.Set("User-Agent", "test-sdk/1")
+				}
+				router.ServeHTTP(rec, req)
+				require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+				require.Contains(t, rec.Body.String(), "answer")
+				require.NotContains(t, rec.Body.String(), "积分余额不足")
+			}
+			require.Equal(t, []int64{101, 102, 102}, up.hits)
+			require.NotEmpty(t, bindings.owners)
+			require.NotEmpty(t, up.sessions[1])
+			require.NotEqual(t, up.sessions[0], up.sessions[1])
+			require.Equal(t, up.sessions[1], up.sessions[2])
+			require.Len(t, ledger.logs, 2)
+			for _, entry := range ledger.logs {
+				require.EqualValues(t, 102, entry.AccountID)
+			}
+		})
+	}
+}
+
+func TestRaccoonPointsAllExhausted(t *testing.T) {
+	up := &raccoonQuotaTransport{allExhausted: true}
+	ledger := new(raccoonRetryLedger)
+	router := newRaccoonRetryRouter(t, up, ledger)
+	body := `{"model":"` + service.RaccoonDefaultModel + `","stream":false,"messages":[{"role":"user","content":"hello"}]}`
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(body))
+	req.Header.Set("Content-Type", "application/json")
+	router.ServeHTTP(rec, req)
+	require.Equal(t, []int64{101, 102}, up.hits)
+	require.Empty(t, ledger.logs)
+	require.Equal(t, http.StatusServiceUnavailable, rec.Code, rec.Body.String())
+	require.Contains(t, rec.Body.String(), "points")
+	require.NotContains(t, rec.Body.String(), "1000007")
+}
+
+type raccoonTestBindings struct {
+	service.GatewayCache
+	owners map[string]int64
+}
+
+func (b raccoonTestBindings) GetSessionAccountID(_ context.Context, _ int64, key string) (int64, error) {
+	if id := b.owners[key]; id > 0 {
+		return id, nil
+	}
+	return 0, service.ErrStickySessionNotFound
+}
+func (b raccoonTestBindings) SetSessionAccountID(_ context.Context, _ int64, key string, id int64, _ time.Duration) error {
+	b.owners[key] = id
+	return nil
+}
+func (b raccoonTestBindings) RefreshSessionTTL(context.Context, int64, string, time.Duration) error {
+	return nil
+}
+func (b raccoonTestBindings) DeleteSessionAccountID(_ context.Context, _ int64, key string) error {
+	delete(b.owners, key)
+	return nil
 }

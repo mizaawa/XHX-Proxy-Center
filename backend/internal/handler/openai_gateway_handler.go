@@ -1862,6 +1862,9 @@ func (h *OpenAIGatewayHandler) Messages(c *gin.Context) {
 }
 
 func resolveOpenAIMessagesMetadataSession(c *gin.Context, sessionHash, promptCacheKey, reqModel string, body []byte) (string, string) {
+	if service.HasRaccoonAffinity(c) {
+		return sessionHash, promptCacheKey
+	}
 	// Anthropic metadata.user_id 只作为账号粘性信号。上游 GPT/Codex 缓存键
 	// 交给 ForwardAsAnthropic 从 cache_control 或完整消息 digest 派生，避免
 	// 固定 metadata key 压住后续 turn 的缓存滚动。
@@ -4317,6 +4320,9 @@ func (h *OpenAIGatewayHandler) applyOpenAIFailoverPassthroughRule(
 }
 
 func credentialFailoverClientResponse(failoverErr *service.UpstreamFailoverError) (int, string) {
+	if failoverErr != nil && failoverErr.Reason == service.RaccoonPointsExhaustedReason {
+		return http.StatusServiceUnavailable, "Upstream points are insufficient for this request; please retry later"
+	}
 	if failoverErr != nil && failoverErr.Reason == service.OpenAIUpstreamAccessStateReason && strings.TrimSpace(failoverErr.ClientMessage) != "" {
 		status := failoverErr.ClientStatusCode
 		if status <= 0 {

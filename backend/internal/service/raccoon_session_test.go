@@ -91,7 +91,7 @@ func TestRaccoonSessionIDScopes(t *testing.T) {
 	base := deriveRaccoonConversationIDs(raccoonSessionTestAccount(7), headers, body)
 	require.NotEqual(t, base.Session, deriveRaccoonConversationIDs(raccoonSessionTestAccount(8), headers, body).Session)
 	require.NotEqual(t, base.Session, deriveRaccoonConversationIDs(raccoonSessionTestAccount(7), headers, other).Session)
-	require.NotEqual(t, base.Session, deriveRaccoonConversationIDs(raccoonSessionTestAccount(7), http.Header{"User-Agent": []string{"other-client"}}, body).Session)
+	require.Equal(t, base.Session, deriveRaccoonConversationIDs(raccoonSessionTestAccount(7), http.Header{"User-Agent": []string{"other-client"}}, body).Session)
 
 	withKey := headers.Clone()
 	withKey.Set("Authorization", "Bearer sk-one")
@@ -213,4 +213,55 @@ func TestRaccoonChatDispatchCarriesStableSessionHeaders(t *testing.T) {
 	_ = resp.Body.Close()
 	require.Equal(t, firstSession, upstream.lastReq.Header.Get("X-RACCOON-Session-ID"))
 	require.NotEqual(t, firstTurn, upstream.lastReq.Header.Get("X-RACCOON-Turn-ID"))
+}
+
+func TestRaccoonAffinityKeepsRoutingAndWireTogether(t *testing.T) {
+	type identity struct{ current, legacy, session, turn string }
+	a := raccoonSessionTestAccount(7)
+	request := func(key int64, ua, header, value, body string) identity {
+		t.Helper()
+		c := raccoonSessionTestContext("/v1/responses", []byte(body))
+		c.Set("api_key", &APIKey{ID: key, Group: &Group{Platform: PlatformRaccoon}})
+		if ua != "" {
+			c.Request.Header.Set("User-Agent", ua)
+		}
+		if header != "" {
+			c.Request.Header.Set(header, value)
+		}
+		current := new(OpenAIGatewayService).GenerateSessionHash(c, []byte(body))
+		require.True(t, HasRaccoonAffinity(c))
+		require.NotEmpty(t, current)
+		// The native Chat body has already lost the original Responses metadata.
+		wire := httptest.NewRequest(http.MethodPost, RaccoonChatURL, nil).WithContext(c.Request.Context())
+		applyRaccoonConversationHeaders(wire, a, c.Request.Header, []byte(`{"messages":[{"role":"user","content":"converted"}]}`))
+		return identity{current, openAILegacySessionHashFromContext(c.Request.Context()), wire.Header.Get(raccoonSessionIDHeader), wire.Header.Get(raccoonTurnIDHeader)}
+	}
+	const first = `{"model":"m","input":"hello"}`
+	const next = `{"model":"m","input":[{"role":"user","content":"hello"},{"role":"assistant","content":"hi"},{"role":"user","content":"next"}]}`
+	start := request(1, "client/1", "", "", first)
+	require.Equal(t, start, request(1, "client/2", "", "", next))
+	require.Equal(t, start, request(1, "", "", "", first))
+	distinct := func(a, b identity) {
+		t.Helper()
+		require.NotEqual(t, a.current, b.current)
+		require.NotEqual(t, a.legacy, b.legacy)
+		require.NotEqual(t, a.session, b.session)
+	}
+	distinct(start, request(2, "client/1", "", "", first))
+	distinct(start, request(1, "client/1", "", "", `{"model":"m","input":"another"}`))
+	distinct(start, request(1, "client/1", "", "", `{"model":"m","system":"other project","input":"hello"}`))
+	distinct(start, request(1, "client/1", "", "", `{"model":"m","user":"other user","input":"hello"}`))
+	for _, h := range []string{"session_id", "conversation_id", "Session-ID", "X-Session-ID", "X-Conversation-Id", "X-Raccoon-Session-ID", "X-Claude-Code-Session-Id", "Ah-Thread-Id", "X-OpenCode-Session", "X-Session-Affinity"} {
+		base := request(1, "client/1", h, "room-A", first)
+		require.Equal(t, base, request(1, "client/2", h, "room-A", `{"model":"m","input":"changed"}`))
+		distinct(base, request(2, "client/1", h, "room-A", first))
+		distinct(base, request(1, "client/1", h, "room-B", first))
+	}
+	for _, field := range []string{`"metadata":{"session_id":"A"}`, `"session_id":"A"`, `"conversation_id":"A"`, `"prompt_cache_key":"A"`, `"metadata":{"user_id":"{\"session_id\":\"A\"}"}`} {
+		b := `{"model":"m","input":"hello",` + field + `}`
+		base := request(1, "", "", "", b)
+		require.Equal(t, base, request(1, "ua", "", "", strings.Replace(b, "hello", "changed", 1)))
+		distinct(base, request(2, "", "", "", b))
+		distinct(base, request(1, "", "", "", strings.Replace(b, "A", "B", 1)))
+	}
 }

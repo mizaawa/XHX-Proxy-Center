@@ -353,6 +353,9 @@ const statusText = computed(() => {
     return t('admin.accounts.status.error')
   }
   if (isTempUnschedulable.value) {
+    if (props.account.platform === 'raccoon' && props.account.temp_unschedulable_reason?.startsWith('raccoon_points_exhausted:')) {
+      return t('admin.accounts.status.creditsExhausted')
+    }
     return t('admin.accounts.status.tempUnschedulable')
   }
   if (props.account.status !== 'active') {

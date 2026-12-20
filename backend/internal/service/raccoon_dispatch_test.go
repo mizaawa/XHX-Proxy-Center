@@ -276,7 +276,7 @@ func TestRaccoonDispatchAffinityScope(t *testing.T) {
 			hash := new(OpenAIGatewayService).GenerateSessionHash(c, body)
 			require.NotEmpty(t, hash)
 			require.Equal(t, tc.weak, isRaccoonInitialContentAffinity(c.Request.Context(), hash))
-			if tc.platform != PlatformRaccoon || tc.name == "prompt-cache" {
+			if tc.platform != PlatformRaccoon {
 				unscoped, _ := deriveOpenAIBodySessionHashes(body, false)
 				require.Equal(t, unscoped, hash)
 			}

@@ -2,8 +2,6 @@ package service
 
 import (
 	"context"
-	"strconv"
-	"strings"
 
 	"github.com/gin-gonic/gin"
 	"github.com/tidwall/gjson"
@@ -15,12 +13,18 @@ func isRaccoonInitialContentAffinity(ctx context.Context, hash string) bool {
 	return hash != "" && ctx.Value(raccoonInitialContentKey{}) == hash
 }
 
-// Header-based sessions have already returned from GenerateSessionHash. Scope
-// both Redis keys, including the compatibility read, without using bearer data.
-func scopeRaccoonContentAffinity(c *gin.Context, body []byte, current, legacy string) (string, string) {
+type raccoonAffinityKey struct{}
+
+// HasRaccoonAffinity protects the scoped routing key against generic Messages
+// metadata fallbacks, which are intentionally unscoped for other platforms.
+func HasRaccoonAffinity(c *gin.Context) bool {
+	return c != nil && c.Request != nil && c.Request.Context().Value(raccoonAffinityKey{}) != nil
+}
+
+func raccoonRequestAffinity(c *gin.Context, body []byte) (string, bool) {
 	key := getAPIKeyFromContext(c)
 	if key == nil || key.ID <= 0 || c.Request == nil {
-		return current, legacy
+		return "", false
 	}
 	ctx := c.Request.Context()
 	platform, resolved := ResolvedTargetPlatformFromContext(ctx)
@@ -28,24 +32,22 @@ func scopeRaccoonContentAffinity(c *gin.Context, body []byte, current, legacy st
 		platform = key.Group.Platform
 	}
 	if platform != PlatformRaccoon {
-		return current, legacy
+		return "", false
 	}
-	root := openAIRequestPayloadView(body)
-	if strings.TrimSpace(root.Get("prompt_cache_key").String()) != "" {
-		return current, legacy
+	seed, explicit := raccoonAffinitySeed(c.Request.Header, body, key.ID)
+	if seed == "" {
+		return "", true
 	}
-	current, legacy = deriveOpenAISessionHashes("raccoon:content:" + strconv.FormatInt(key.ID, 10) + ":" + legacy)
-	if raccoonInitialPrompt(c, root) {
-		c.Request = c.Request.WithContext(context.WithValue(ctx, raccoonInitialContentKey{}, current))
+	current, legacy := deriveOpenAISessionHashes(seed)
+	ctx = context.WithValue(ctx, raccoonAffinityKey{}, seed)
+	if !explicit && raccoonInitialPrompt(openAIRequestPayloadView(body)) {
+		ctx = context.WithValue(ctx, raccoonInitialContentKey{}, current)
 	}
-	return current, legacy
+	c.Request = c.Request.WithContext(withOpenAILegacySessionHash(ctx, legacy))
+	return current, true
 }
 
-func raccoonInitialPrompt(c *gin.Context, root gjson.Result) bool {
-	if raccoonHeaderIdentifier(c.Request.Header, raccoonSessionIDHeader, "Ah-Thread-Id", "X-Claude-Code-Session-Id") != "" ||
-		raccoonCodexMetadataIdentifier(c.Request.Header, "session_id") != "" {
-		return false
-	}
+func raccoonInitialPrompt(root gjson.Result) bool {
 	for _, field := range []string{"session_id", "conversation_id", "conversation", "previous_response_id", "metadata.user_id", "metadata.session_id", "metadata.conversation_id"} {
 		if root.Get(field).Exists() {
 			return false

@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net/http"
 	"net/url"
 	"time"
@@ -248,6 +249,12 @@ func (s *AccountUsageService) fetchRaccoonPoints(ctx context.Context, a *Account
 		return raccoonUsageFailure("invalid_response", "Raccoon returned an invalid or unsuccessful balance")
 	}
 	now := time.Now().UTC()
+	// Only a validated, live balance can change scheduling. Bills, passive reads
+	// and fallback snapshots are not evidence of either depletion or recovery.
+	exhausted := balance.AvailablePoints == 0 || (balance.TotalChargeablePoints != nil && *balance.TotalChargeablePoints == 0)
+	if err := s.raccoonGateway.reconcileRaccoonPoints(ctx, a, exhausted); err != nil {
+		log.Printf("Raccoon points: failed to reconcile cooldown for account %d", a.ID)
+	}
 	info := &UsageInfo{Source: "active", UpdatedAt: &now, RaccoonPoints: balance}
 	// Sum negative points over the complete upstream bill window. Positive grants
 	// are not usage; grouped bills are counted once. Never infer a lifetime quota.
@@ -262,8 +269,7 @@ func (s *AccountUsageService) fetchRaccoonPoints(ctx context.Context, a *Account
 		}
 		body, failure = s.readRaccoonPoints(ctx, a, token, raccoonoauth.PointsBillsURL+"?"+query.Encode())
 		if failure != nil {
-			// The balance was observed; the bills weren't. Keep the real balance
-			// and the failure reason unless a complete local pair can be restored.
+			// Keep the observed balance and failure reason, leaving used points unknown.
 			info.ErrorCode, info.Error, info.NeedsReauth = failure.ErrorCode, failure.Error, failure.NeedsReauth
 			return info
 		}

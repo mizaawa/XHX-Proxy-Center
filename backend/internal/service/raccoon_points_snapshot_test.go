@@ -74,8 +74,6 @@ func TestRaccoonPointsSnapshotSurvivesRestartAndIncompleteUpstream(t *testing.T)
 	}{
 		{"rate limited", []*http.Response{raccoonBalanceResponse(429, "private")}, "rate_limited"},
 		{"missing balance", []*http.Response{raccoonBalanceResponse(200, `{"code":0,"data":{}}`)}, "invalid_response"},
-		{"used unavailable", []*http.Response{raccoonBalanceResponse(200, `{"code":0,"data":{"available_points":1}}`), raccoonBalanceResponse(200, `{}`)}, ""},
-		{"bills denied", []*http.Response{raccoonBalanceResponse(200, raccoonBalanceFixture), raccoonBalanceResponse(403, "private")}, "forbidden"},
 		{"login expired", []*http.Response{raccoonBalanceResponse(401, "private")}, "unauthenticated"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -150,4 +148,44 @@ func TestRaccoonPointsSnapshotStoreFailureKeepsMemoryFallback(t *testing.T) {
 	require.Equal(t, first.RaccoonPoints, v.RaccoonPoints)
 	require.True(t, v.RaccoonPointsCached)
 	require.Equal(t, first.UpdatedAt, v.UpdatedAt)
+}
+
+func TestRaccoonFreshZeroOverridesOldCompletePoints(t *testing.T) {
+	a := raccoonTestAccount()
+	store := &raccoonSnapshotTestStore{}
+	s, _ := store.restart(raccoonBalanceResponse(200, raccoonBalanceFixture), raccoonBalanceResponse(200, raccoonBillsFixture), raccoonBalanceResponse(200, `{"code":0,"data":{"available_points":0}}`), raccoonBalanceResponse(503, "unavailable"))
+	first := snapshotProbe(t, s, a, true)
+	require.True(t, first.RaccoonPoints.UsageComplete)
+	live := snapshotProbe(t, s, a, true)
+	require.Zero(t, live.RaccoonPoints.AvailablePoints)
+	require.Nil(t, live.RaccoonPoints.UsedPoints)
+	require.False(t, live.RaccoonPointsCached)
+	cold, _ := store.restart()
+	v := snapshotProbe(t, cold, a, false)
+	require.True(t, v.RaccoonPointsCached)
+	require.Zero(t, v.RaccoonPoints.AvailablePoints)
+	require.Nil(t, v.RaccoonPoints.UsedPoints)
+}
+
+func TestRaccoonFreshBalanceWithIncompleteBills(t *testing.T) {
+	for _, tc := range []struct {
+		status     int
+		body, code string
+	}{{403, "denied", "forbidden"}, {200, "{}", ""}} {
+		a := raccoonTestAccount()
+		store := new(raccoonSnapshotTestStore)
+		s, _ := store.restart(raccoonBalanceResponse(200, raccoonBalanceFixture), raccoonBalanceResponse(200, raccoonBillsFixture))
+		first := snapshotProbe(t, s, a, true)
+		s, up := store.restart(raccoonBalanceResponse(200, `{"code":0,"data":{"available_points":1}}`), raccoonBalanceResponse(tc.status, tc.body))
+		live := snapshotProbe(t, s, a, true)
+		require.Equal(t, tc.code, live.ErrorCode)
+		require.False(t, live.RaccoonPointsCached)
+		require.EqualValues(t, 1, live.RaccoonPoints.AvailablePoints)
+		require.Nil(t, live.RaccoonPoints.UsedPoints)
+		require.False(t, live.RaccoonPoints.UsageComplete)
+		require.True(t, live.UpdatedAt.After(*first.UpdatedAt))
+		require.Equal(t, 2, store.writes)
+		require.Equal(t, live.UpdatedAt, snapshotProbe(t, s, a, true).UpdatedAt)
+		require.Len(t, up.requests, 2)
+	}
 }

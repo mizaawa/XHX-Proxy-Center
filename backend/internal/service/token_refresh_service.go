@@ -1190,8 +1190,8 @@ func (s *TokenRefreshService) postRefreshActions(ctx context.Context, account *A
 			s.notifyAccountSchedulingBlockCleared(account.ID)
 		}
 	}
-	// 刷新成功后清除临时不可调度状态（处理 OAuth 401 恢复场景）
-	if account.TempUnschedulableUntil != nil && time.Now().Before(*account.TempUnschedulableUntil) {
+	// OAuth 登录成功不表示小浣熊积分恢复；积分停调只能由实时余额或到期解除。
+	if account.TempUnschedulableUntil != nil && time.Now().Before(*account.TempUnschedulableUntil) && !raccoonPointsPaused(account) {
 		if clearErr := s.accountRepo.ClearTempUnschedulable(ctx, account.ID); clearErr != nil {
 			slog.Warn("token_refresh.clear_temp_unschedulable_failed",
 				"account_id", account.ID,

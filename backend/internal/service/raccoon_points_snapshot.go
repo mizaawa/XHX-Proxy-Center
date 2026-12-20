@@ -40,8 +40,8 @@ func raccoonSnapshotOf(info *UsageInfo) *RaccoonPointsSnapshot {
 	return &RaccoonPointsSnapshot{Points: *info.RaccoonPoints, ObservedAt: *info.UpdatedAt}
 }
 
-// Never pair a new remaining balance with old used points. Prefer a complete
-// observation to a balance-only one, then the newest observation of that kind.
+// Never let an old complete bill history hide a newer balance. Completeness
+// only breaks ties; used and remaining always come from one observation.
 func (s *RaccoonPointsSnapshot) preferredTo(other *RaccoonPointsSnapshot) bool {
 	if s == nil {
 		return false
@@ -49,8 +49,8 @@ func (s *RaccoonPointsSnapshot) preferredTo(other *RaccoonPointsSnapshot) bool {
 	if other == nil {
 		return true
 	}
-	if s.Points.UsageComplete != other.Points.UsageComplete {
-		return s.Points.UsageComplete
+	if s.ObservedAt.Equal(other.ObservedAt) {
+		return s.Points.UsageComplete && !other.Points.UsageComplete
 	}
 	return s.ObservedAt.After(other.ObservedAt)
 }

@@ -228,8 +228,10 @@ func TestRaccoonUsageLastSuccessAndIndependentTokenFallback(t *testing.T) {
 	repo.err = errors.New("private database failure")
 	partial := get(true)
 	require.True(t, partial.RaccoonStale)
-	require.Equal(t, first.UpdatedAt, partial.UpdatedAt)
-	require.Equal(t, first.RaccoonPoints, partial.RaccoonPoints)
+	require.True(t, partial.UpdatedAt.After(*first.UpdatedAt))
+	require.Equal(t, first.RaccoonPoints.AvailablePoints, partial.RaccoonPoints.AvailablePoints)
+	require.Nil(t, partial.RaccoonPoints.UsedPoints)
+	require.False(t, partial.RaccoonPointsCached)
 	require.Equal(t, limited.RaccoonTokenUsage, partial.RaccoonTokenUsage)
 	a.Credentials["office_identity"] = "another"
 	newIdentity := get(false)

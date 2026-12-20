@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"crypto/sha256"
 	"encoding/binary"
+	"encoding/hex"
 	"encoding/json"
 	"hash"
 	"net/http"
@@ -11,6 +12,7 @@ import (
 	"strings"
 
 	"github.com/google/uuid"
+	"github.com/tidwall/gjson"
 )
 
 const (
@@ -26,15 +28,6 @@ const (
 type raccoonConversationIDs struct {
 	Session string
 	Turn    string
-}
-
-type raccoonConversationPayload struct {
-	Messages       []json.RawMessage `json:"messages"`
-	User           json.RawMessage   `json:"user"`
-	SessionID      string            `json:"session_id"`
-	ConversationID string            `json:"conversation_id"`
-	PromptCacheKey string            `json:"prompt_cache_key"`
-	Metadata       json.RawMessage   `json:"metadata"`
 }
 
 func raccoonIdentifier(value string) string {
@@ -75,79 +68,85 @@ func raccoonCodexMetadataIdentifier(headers http.Header, field string) string {
 	return raccoonIdentifier(value)
 }
 
-func raccoonMetadataString(metadata json.RawMessage, field string) string {
-	if len(metadata) == 0 {
-		return ""
-	}
-	var object map[string]json.RawMessage
-	if json.Unmarshal(metadata, &object) != nil {
-		return ""
-	}
-	var value string
-	if json.Unmarshal(object[field], &value) != nil {
-		return ""
-	}
-	return raccoonIdentifier(value)
-}
-
-func raccoonMetadataUserSession(metadata json.RawMessage) string {
-	if len(metadata) == 0 {
-		return ""
-	}
-	var user string
-	if json.Unmarshal(metadata, &user) != nil {
-		return ""
-	}
-	user = strings.TrimSpace(user)
-	if strings.HasPrefix(user, "{") {
-		return raccoonMetadataString(json.RawMessage(user), "session_id")
-	}
-	device, session, ok := strings.Cut(strings.TrimPrefix(user, "user_"), "_account__session_")
-	if !ok || len(device) != 64 {
-		return ""
-	}
-	for i := 0; i < len(device); i++ {
-		c := device[i]
-		if (c < '0' || c > '9') && (c < 'a' || c > 'f') && (c < 'A' || c > 'F') {
-			return ""
-		}
-	}
-	return raccoonIdentifier(session)
-}
-
-func raccoonExplicitSession(headers http.Header, body raccoonConversationPayload) string {
+func raccoonExplicitSession(headers http.Header, root gjson.Result) string {
 	if value := raccoonHeaderIdentifier(headers,
-		raccoonSessionIDHeader,
-		"X-Conversation-ID",
-		"Ah-Thread-Id",
-		"X-OpenCode-Session",
-		"X-Session-ID",
-		"X-Session-Affinity",
-		"Session-ID",
-		"Session-Id",
+		raccoonSessionIDHeader, "X-Conversation-ID", "Ah-Thread-Id", claudeCodeSessionHeader,
+		"session_id", "conversation_id", "X-OpenCode-Session", "X-Session-ID",
+		"X-Session-Affinity", "Session-ID", "Conversation-ID",
 	); value != "" {
 		return value
 	}
 	if value := raccoonCodexMetadataIdentifier(headers, "session_id"); value != "" {
 		return value
 	}
-	for _, value := range []string{body.SessionID, body.ConversationID} {
-		if value = raccoonIdentifier(value); value != "" {
-			return value
+	for _, path := range []string{"session_id", "conversation_id", "metadata.session_id", "metadata.conversation_id"} {
+		if id := raccoonIdentifier(root.Get(path).Str); id != "" {
+			return id
 		}
 	}
-	for _, field := range []string{"session_id", "conversation_id"} {
-		if value := raccoonMetadataString(body.Metadata, field); value != "" {
-			return value
+	userID := root.Get("metadata.user_id").Str
+	if parsed := ParseMetadataUserID(userID); parsed != nil {
+		if id := raccoonIdentifier(parsed.SessionID); id != "" {
+			return id
 		}
 	}
-	if value := raccoonMetadataUserSession(body.Metadata); value != "" {
-		return value
+	if strings.HasPrefix(strings.TrimSpace(userID), "{") && gjson.Valid(userID) {
+		if id := raccoonIdentifier(gjson.Get(userID, "session_id").Str); id != "" {
+			return id
+		}
 	}
-	if value := raccoonIdentifier(body.PromptCacheKey); value != "" {
-		return value
+	return raccoonIdentifier(root.Get("prompt_cache_key").Str)
+}
+
+// Resolve before protocol conversion: Responses and Messages may lose session
+// metadata on the way to native Chat. UA, request IDs and turn IDs are not
+// conversation boundaries. Only the digest is retained for subsequent attempts.
+func raccoonAffinitySeed(headers http.Header, body []byte, keyID int64) (string, bool) {
+	root := openAIRequestPayloadView(body)
+	h := sha256.New()
+	if keyID > 0 {
+		writeRaccoonHashField(h, "api-key-id", []byte(strconv.FormatInt(keyID, 10)))
+	} else {
+		// Direct callers without an authenticated gateway context (e.g. admin probes).
+		for _, name := range []string{"Authorization", "X-Api-Key"} {
+			if value := strings.TrimSpace(headers.Get(name)); value != "" {
+				writeRaccoonHashField(h, name, []byte(value))
+			}
+		}
 	}
-	return ""
+	if id := strings.TrimSpace(headers.Get("X-Client-ID")); id != "" {
+		writeRaccoonHashField(h, "client-id", []byte(id))
+	}
+	for _, field := range []string{"user", "metadata.user_id"} {
+		if user := root.Get(field); user.Exists() && user.Type != gjson.Null {
+			writeRaccoonHashField(h, field, canonicalRaccoonJSON([]byte(user.Raw)))
+		}
+	}
+	explicit := raccoonExplicitSession(headers, root)
+	if explicit != "" {
+		writeRaccoonHashField(h, "session", []byte(explicit))
+	} else if hasOpenAIContentSessionUserAnchor(body) {
+		// Include model, system/developer prefix, tools and the first user message,
+		// never later turns. Anthropic's top-level system is outside the OpenAI seed.
+		if system := root.Get("system"); system.Exists() {
+			writeRaccoonHashField(h, "system", canonicalRaccoonJSON([]byte(system.Raw)))
+		}
+		fields, _, ok := scanOpenAISessionRootFields(body)
+		// Responses clients commonly send input as a string on turn one and as
+		// a message array on later turns. Use the same first-user anchor for both.
+		if fields.input.Type == gjson.String && !fields.messages.Exists() {
+			fields.input = gjson.Parse(`[{"role":"user","content":` + fields.input.Raw + `}]`)
+		}
+		if wrote, valid := writeOpenAIContentSessionSeedFromFields(h, fields, contentSessionSeedPrefix); !ok || !wrote || !valid {
+			writeRaccoonHashField(h, "request", canonicalRaccoonJSON(body))
+		}
+	} else if len(body) > 0 {
+		// Do not put all unanchored tool-only requests for a model in one session.
+		writeRaccoonHashField(h, "request", canonicalRaccoonJSON(body))
+	} else {
+		return "", false
+	}
+	return "raccoon:v2:" + hex.EncodeToString(h.Sum(nil)), explicit != ""
 }
 
 func raccoonExplicitTurn(headers http.Header) string {
@@ -204,11 +203,18 @@ func raccoonDerivedUUID(name string) string {
 }
 
 func deriveRaccoonConversationIDs(account *Account, inbound http.Header, body []byte) raccoonConversationIDs {
+	seed, _ := raccoonAffinitySeed(inbound, body, 0)
+	return raccoonConversationIDsForSeed(account, inbound, body, seed)
+}
+
+func raccoonConversationIDsForSeed(account *Account, inbound http.Header, body []byte, seed string) raccoonConversationIDs {
 	var ids raccoonConversationIDs
 	if account == nil || !account.IsRaccoon() {
 		return ids
 	}
-	var payload raccoonConversationPayload
+	var payload struct {
+		Messages []json.RawMessage `json:"messages"`
+	}
 	_ = json.Unmarshal(body, &payload)
 	if inbound == nil {
 		inbound = make(http.Header)
@@ -219,33 +225,7 @@ func deriveRaccoonConversationIDs(account *Account, inbound http.Header, body []
 	writeRaccoonHashField(session, "account", []byte(strconv.FormatInt(account.ID, 10)))
 	writeRaccoonHashField(session, "org", []byte(strings.TrimSpace(account.GetCredential("office_org_name")+"|"+account.GetCredential("office_org_role"))))
 	writeRaccoonHashField(session, "identity", []byte(account.GetCredential("office_identity")))
-	for _, name := range []string{"Authorization", "X-Api-Key", "X-Client-Id"} {
-		if value := strings.TrimSpace(inbound.Get(name)); value != "" {
-			writeRaccoonHashField(session, name, []byte(value))
-		}
-	}
-	if len(payload.User) > 0 {
-		writeRaccoonHashField(session, "user", canonicalRaccoonJSON(payload.User))
-	}
-	if explicit := raccoonExplicitSession(inbound, payload); explicit != "" {
-		writeRaccoonHashField(session, "session", []byte(explicit))
-	} else {
-		if client := strings.TrimSpace(inbound.Get("User-Agent")); client != "" {
-			writeRaccoonHashField(session, "client", []byte(client))
-		}
-		var firstUser []byte
-		for _, message := range payload.Messages {
-			if raccoonMessageRole(message) == "user" {
-				firstUser = canonicalRaccoonJSON(message)
-				break
-			}
-		}
-		if len(firstUser) > 0 {
-			writeRaccoonHashField(session, "first-user", firstUser)
-		} else {
-			writeRaccoonHashField(session, "request", canonicalRaccoonJSON(body))
-		}
-	}
+	writeRaccoonHashField(session, "affinity", []byte(seed))
 	sessionKey := session.Sum(nil)
 	ids.Session = raccoonDerivedUUID(string(sessionKey))
 
@@ -276,7 +256,13 @@ func applyRaccoonConversationHeaders(req *http.Request, account *Account, inboun
 	if req == nil {
 		return
 	}
-	ids := deriveRaccoonConversationIDs(account, inbound, body)
+	seed, _ := req.Context().Value(raccoonAffinityKey{}).(string)
+	var ids raccoonConversationIDs
+	if seed == "" {
+		ids = deriveRaccoonConversationIDs(account, inbound, body)
+	} else {
+		ids = raccoonConversationIDsForSeed(account, inbound, body, seed)
+	}
 	if ids.Session != "" {
 		req.Header.Set(raccoonSessionIDHeader, ids.Session)
 	}

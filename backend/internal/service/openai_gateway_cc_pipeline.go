@@ -128,7 +128,8 @@ func (s *OpenAIGatewayService) failoverOpenAIUpstreamHTTPError(
 ) *UpstreamFailoverError {
 	shouldFailover := s.shouldFailoverOpenAIUpstreamResponse(account, resp.StatusCode, upstreamMsg, respBody)
 	raccoonRestricted := account.IsRaccoon() && raccoonoauth.IsClientRestriction(resp.StatusCode, respBody)
-	if raccoonRestricted {
+	pointsExhausted := account.IsRaccoon() && account.Type == AccountTypeOAuth && raccoonoauth.IsInsufficientPoints(resp.StatusCode, respBody)
+	if raccoonRestricted || pointsExhausted {
 		shouldFailover = true
 	}
 	tempUnscheduled := false
@@ -165,6 +166,12 @@ func (s *OpenAIGatewayService) failoverOpenAIUpstreamHTTPError(
 		Message:            upstreamMsg,
 		Detail:             upstreamDetail,
 	})
+	if pointsExhausted {
+		if err := s.reconcileRaccoonPoints(ctx, account, true); err != nil {
+			slog.Warn("raccoon_points_cooldown_failed", "account_id", account.ID)
+		}
+		return raccoonPointsFailover(c)
+	}
 	shouldDisable := tempUnscheduled
 	if raccoonRestricted {
 		// Stop this request. The cooldown gates verification of the same login,
@@ -279,6 +286,10 @@ func (s *OpenAIGatewayService) sendCCUpstreamRequest(
 		if err != nil {
 			return nil, nil, err
 		}
+		// Selection may have waited for a slot on an obsolete scheduler snapshot.
+		if raccoonPointsPaused(account) {
+			return nil, nil, raccoonPointsFailover(c)
+		}
 		ctx = WithHTTPUpstreamRedirectsDisabled(ctx)
 	}
 	// DeepSeek thinking mode 要求历史 assistant 回传 reasoning_content。
@@ -346,10 +357,14 @@ func (s *OpenAIGatewayService) sendCCUpstreamRequest(
 		if err := applyRaccoonHeaders(upstreamReq, account); err != nil {
 			return nil, nil, err
 		}
-		// Keep native conversation affinity independent of local account scheduling.
+		// Carry the original, tenant-scoped seed across protocol conversion and
+		// retries, even when the caller provided a detached transport context.
 		var inbound http.Header
 		if c != nil && c.Request != nil {
 			inbound = c.Request.Header
+			if seed, ok := c.Request.Context().Value(raccoonAffinityKey{}).(string); ok {
+				upstreamReq = upstreamReq.WithContext(context.WithValue(upstreamReq.Context(), raccoonAffinityKey{}, seed))
+			}
 		}
 		applyRaccoonConversationHeaders(upstreamReq, account, inbound, body)
 		applyRaccoonClientHeaders(upstreamReq)
@@ -393,6 +408,9 @@ func (s *OpenAIGatewayService) sendCCUpstreamRequest(
 		if refreshErr == nil && token != bearerToken {
 			account = next
 			_ = resp.Body.Close()
+			if raccoonPointsPaused(account) {
+				return nil, nil, raccoonPointsFailover(c)
+			}
 			retry := upstreamReq.Clone(upstreamReq.Context())
 			retry.Body = io.NopCloser(bytes.NewReader(body))
 			retry.Header.Set("Authorization", "Bearer "+token)

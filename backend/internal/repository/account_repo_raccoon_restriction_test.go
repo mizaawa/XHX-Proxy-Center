@@ -29,3 +29,32 @@ func TestRaccoonRestrictionCASIncludesProxyAndAtomicSchedulerOutbox(t *testing.T
 		require.Contains(t, exec.execArgs[0][5], `"_token_version":9`)
 	}
 }
+
+func TestRaccoonPointsCooldownCASAndOutbox(t *testing.T) {
+	for _, rows := range []int64{0, 1} {
+		exec := &recordingSQLExecutor{result: rowsAffectedResult(rows)}
+		repo := newAccountRepositoryWithSQL(nil, exec, nil)
+		proxy := int64(18)
+		now := time.Now()
+		until := now.Add(time.Hour)
+		a := &service.Account{ID: 42, ProxyID: &proxy, Credentials: map[string]any{"access_token": "fixture"}, TempUnschedulableUntil: &now, TempUnschedulableReason: service.RaccoonPointsCooldownReason}
+		for i, deadline := range []*time.Time{&until, nil} {
+			ok, err := repo.UpdateRaccoonPointsCooldownIfUnchanged(context.Background(), a, deadline)
+			require.NoError(t, err)
+			require.Equal(t, rows > 0, ok)
+			require.Len(t, exec.execQueries, i+1)
+			query := normalizeSQLWhitespace(exec.execQueries[i])
+			args := exec.execArgs[i]
+			require.Contains(t, query, "a.credentials = $4::jsonb AND a.proxy_id IS NOT DISTINCT FROM $5")
+			require.Contains(t, query, "a.temp_unschedulable_until IS NOT DISTINCT FROM $6")
+			require.Contains(t, query, "COALESCE(a.temp_unschedulable_reason, '') = $7")
+			require.Contains(t, query, "INSERT INTO scheduler_outbox")
+			require.NotContains(t, query, "schedulable = FALSE")
+			require.Equal(t, deadline, args[0])
+			require.Equal(t, &proxy, args[4])
+			require.Equal(t, &now, args[5])
+			require.Equal(t, a.TempUnschedulableReason, args[6])
+			require.Equal(t, service.SchedulerOutboxEventAccountChanged, args[7])
+		}
+	}
+}

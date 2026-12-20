@@ -2272,6 +2272,12 @@ func (s *AccountTestService) testOpenAIChatCompletionsConnection(
 	if resp.StatusCode != http.StatusOK {
 		if account.IsRaccoon() {
 			body, _ := io.ReadAll(io.LimitReader(resp.Body, 64*1024))
+			if raccoonoauth.IsInsufficientPoints(resp.StatusCode, body) {
+				if s.openaiGatewayService == nil || s.openaiGatewayService.reconcileRaccoonPoints(ctx, account, true) != nil {
+					return s.sendErrorAndEnd(c, "小浣熊积分余额不足，写入临时停调状态失败")
+				}
+				return s.sendErrorAndEnd(c, "小浣熊积分余额不足，请充值后重试")
+			}
 			if raccoonoauth.IsClientRestriction(resp.StatusCode, body) {
 				if s.openaiGatewayService == nil {
 					return s.sendErrorAndEnd(c, "Raccoon restriction could not be persisted; stop testing this account")

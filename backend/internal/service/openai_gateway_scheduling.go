@@ -166,6 +166,9 @@ func (s *OpenAIGatewayService) GenerateSessionHash(c *gin.Context, body []byte) 
 		return ""
 	}
 
+	if hash, ok := raccoonRequestAffinity(c, body); ok {
+		return hash
+	}
 	isGrok := isGrokRequestContext(c)
 	sessionID := explicitOpenAIHeaderSessionID(c)
 	if sessionID == "" && isGrok {
@@ -187,7 +190,6 @@ func (s *OpenAIGatewayService) GenerateSessionHash(c *gin.Context, body []byte) 
 	if currentHash == "" {
 		return ""
 	}
-	currentHash, legacyHash = scopeRaccoonContentAffinity(c, body, currentHash, legacyHash)
 	attachOpenAILegacySessionHashToGin(c, legacyHash)
 	return currentHash
 }

@@ -51,6 +51,21 @@ function makeAccount(overrides: Partial<Account>): Account {
 }
 
 describe('AccountStatusIndicator', () => {
+  it('distinguishes a live Raccoon points hold from other temporary holds', async () => {
+    const account = makeAccount({
+      platform: 'raccoon', temp_unschedulable_until: '2099-01-01T00:00:00Z',
+      temp_unschedulable_reason: 'raccoon_points_exhausted: 积分余额不足，暂时停止调度'
+    })
+    const wrapper = mount(AccountStatusIndicator, { props: { account }, global: { stubs: { Icon: true } } })
+    expect(wrapper.text()).toContain('admin.accounts.status.creditsExhausted')
+    await wrapper.get('button').trigger('click')
+    expect(wrapper.emitted('show-temp-unsched')).toHaveLength(1)
+    await wrapper.setProps({ account: { ...account, temp_unschedulable_reason: 'unrelated' } })
+    expect(wrapper.text()).toContain('admin.accounts.status.tempUnschedulable')
+    await wrapper.setProps({ account: { ...account, temp_unschedulable_until: null } })
+    expect(wrapper.text()).toContain('admin.accounts.status.active')
+  })
+
   it('shows verified recovery rather than automatic scheduling on a Raccoon 429', async () => {
     const account = makeAccount({
       platform: 'raccoon', credentials: { raccoon_200109_pending: 'generation-1' },
