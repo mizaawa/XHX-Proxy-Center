@@ -409,7 +409,7 @@ func (h *AccountHandler) buildAccountResponseWithRuntime(ctx context.Context, ac
 	}
 	if account.IsRaccoon() && item.Account != nil {
 		date, badges := h.raccoonCheckinBadges(ctx)
-		item.Account.RaccoonCheckin = raccoonCheckinBadgeFor(date, badges, account.ID)
+		item.RaccoonCheckin = raccoonCheckinBadgeFor(date, badges, account.ID)
 	}
 
 	if h.concurrencyService != nil {

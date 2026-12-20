@@ -496,14 +496,6 @@ func applyRaccoonIdentity(req *http.Request, account *Account) error {
 	return nil
 }
 
-func raccoonCheckinDateValid(v string) bool {
-	if len(v) != 10 {
-		return false
-	}
-	_, err := time.Parse("2006-01-02", v)
-	return err == nil
-}
-
 func raccoonParseClock(value string) (hour, minute int, ok bool) {
 	parts := strings.Split(strings.TrimSpace(value), ":")
 	if len(parts) != 2 {
