@@ -155,3 +155,28 @@ func TestRaccoonChatModelPrefersCompositePublicIdentity(t *testing.T) {
 	require.Equal(t, "public-alias", chatClientResponseModel(c, a, "body-model"))
 	require.Equal(t, "body-model", chatClientResponseModel(c, rawChatCompletionsTestAccount(), "body-model"))
 }
+
+func TestRaccoonNonStreamSSEResponseModelRewriting(t *testing.T) {
+	const public, selected, echo = "public-alias", "channel-model", "internal-model"
+	const wire = `data: {"id":"fixture","model":"internal-model","choices":[{"index":0,"delta":{"role":"assistant","content":"OK"}}]}` + "\n\n" + firstDeliveryTail
+	for _, ingress := range routingMatrixIngresses() {
+		if ingress.name == "chat_responses_shape" {
+			continue
+		}
+		t.Run(ingress.name, func(t *testing.T) {
+			upstream := &httpUpstreamRecorder{resp: racoonSSE(wire)}
+			svc := &OpenAIGatewayService{cfg: rawChatCompletionsTestConfig(), httpUpstream: upstream}
+			req := routingMatrixCase{ingress: ingress, model: selected}.body()
+			w := httptest.NewRecorder()
+			c, _ := gin.CreateTestContext(w)
+			c.Request = httptest.NewRequest(http.MethodPost, ingress.path, bytes.NewReader(req))
+			c.Request = c.Request.WithContext(context.WithValue(c.Request.Context(), ctxkey.Model, public))
+			require.NoError(t, ingress.forward(svc, c, raccoonTestAccount(), req))
+			require.Equal(t, selected, gjson.GetBytes(upstream.lastBody, "model").String())
+			require.True(t, gjson.GetBytes(upstream.lastBody, "stream").Bool())
+			require.Equal(t, echo, observedUpstreamResponseModel(c))
+			require.Equal(t, "application/json; charset=utf-8", w.Header().Get("Content-Type"))
+			require.Equal(t, public, gjson.GetBytes(w.Body.Bytes(), "model").String())
+		})
+	}
+}

@@ -710,6 +710,8 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 	failedAccountIDs := make(map[int64]struct{})
 	sameAccountRetryCount := make(map[int64]int)
 	var lastFailoverErr *service.UpstreamFailoverError
+	var lastRaccoonEmptyAccountID int64
+	raccoonSingleAccountEmptyRetried := false
 	var oauth429FailoverState service.OpenAIOAuth429FailoverState
 	var passthroughFailoverState openAIPassthroughFailoverState
 
@@ -782,11 +784,17 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 				reqLog.Info("openai.account_select_aborted_client_disconnected", zap.Error(err))
 				return
 			}
+			if retrySingleAccountRaccoonEmptyOutput(c.Request.Context(), failedAccountIDs, lastFailoverErr, lastRaccoonEmptyAccountID, &raccoonSingleAccountEmptyRetried) {
+				reqLog.Warn("openai.raccoon_single_account_empty_retry",
+					zap.Int64("account_id", lastRaccoonEmptyAccountID),
+				)
+				continue
+			}
 			reqLog.Warn("openai.account_select_failed",
 				zap.Error(openAICompatibleSelectionErrorForLog(err, requestPlatform)),
 				zap.Int("excluded_account_count", len(failedAccountIDs)),
 			)
-			if len(failedAccountIDs) == 0 {
+			if len(failedAccountIDs) == 0 && !raccoonSingleAccountEmptyRetried {
 				if legacyCompact && errors.Is(err, service.ErrNoAvailableCompactAccounts) {
 					markOpsRoutingCapacityLimitedIfNoAvailable(c, err)
 					h.handleStreamingAwareError(c, http.StatusServiceUnavailable, "compact_not_supported", "No available accounts support /responses/compact", streamStarted)
@@ -1020,10 +1028,11 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 		if err == nil && result != nil && result.FirstTokenMs != nil {
 			service.SetOpsLatencyMs(c, service.OpsTimeToFirstTokenMsKey, int64(*result.FirstTokenMs))
 		}
+		forwardErr := err
 		// #5148 对齐：错误返回携带的部分 result（流中断前上游已计量的 usage）照常
 		// 入账；failover 错误恒定 result=nil，不会重复计费。
 		submitResponsesUsage := func(res *service.OpenAIForwardResult) {
-			if res == nil || res.IsUnmeteredChatReadFailure(err) {
+			if res == nil || service.ShouldSkipUnmeteredOpenAIZeroUsage(account, res, forwardErr, requestContextErr(c)) {
 				return
 			}
 			stampOpenAIRequestedReasoningEffort(res, c)
@@ -1152,6 +1161,11 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 					h.gatewayService.RecordOpenAIAccountSwitch()
 					failedAccountIDs[account.ID] = struct{}{}
 					lastFailoverErr = failoverErr
+					if failoverErr.Reason == service.RaccoonEmptyOutputReason {
+						lastRaccoonEmptyAccountID = account.ID
+					} else {
+						lastRaccoonEmptyAccountID = 0
+					}
 					if switchCount >= maxAccountSwitches {
 						h.handleFailoverExhausted(c, failoverErr, streamStarted)
 						return
@@ -1516,6 +1530,8 @@ func (h *OpenAIGatewayHandler) Messages(c *gin.Context) {
 	failedAccountIDs := make(map[int64]struct{})
 	sameAccountRetryCount := make(map[int64]int)
 	var lastFailoverErr *service.UpstreamFailoverError
+	var lastRaccoonEmptyAccountID int64
+	raccoonSingleAccountEmptyRetried := false
 	var oauth429FailoverState service.OpenAIOAuth429FailoverState
 	effectiveMappedModel := preferredMappedModel
 
@@ -1560,11 +1576,17 @@ func (h *OpenAIGatewayHandler) Messages(c *gin.Context) {
 				reqLog.Info("openai_messages.account_select_aborted_client_disconnected", zap.Error(err))
 				return
 			}
+			if retrySingleAccountRaccoonEmptyOutput(c.Request.Context(), failedAccountIDs, lastFailoverErr, lastRaccoonEmptyAccountID, &raccoonSingleAccountEmptyRetried) {
+				reqLog.Warn("openai_messages.raccoon_single_account_empty_retry",
+					zap.Int64("account_id", lastRaccoonEmptyAccountID),
+				)
+				continue
+			}
 			reqLog.Warn("openai_messages.account_select_failed",
 				zap.Error(openAICompatibleSelectionErrorForLog(err, requestPlatform)),
 				zap.Int("excluded_account_count", len(failedAccountIDs)),
 			)
-			if len(failedAccountIDs) == 0 {
+			if len(failedAccountIDs) == 0 && !raccoonSingleAccountEmptyRetried {
 				if err != nil {
 					cls := classifyOpenAICompatibleNoAccountErrorFromGin(c, h.gatewayService, apiKey, currentRoutingModel, reqModel)
 					if !cls.ModelNotFound {
@@ -1695,11 +1717,12 @@ func (h *OpenAIGatewayHandler) Messages(c *gin.Context) {
 		if err == nil && result != nil && result.FirstTokenMs != nil {
 			service.SetOpsLatencyMs(c, service.OpsTimeToFirstTokenMsKey, int64(*result.FirstTokenMs))
 		}
+		forwardErr := err
 		// Forward 与错误一起返回的部分结果：流中断/客户端断开排水前上游已计量的
 		// usage 照常入账，避免上游已产生消耗的请求完全漏记（#5148，对齐 anthropic
 		// 网关同名修复）。failover 错误恒定 result=nil，不会重复计费。
 		submitMessagesUsage := func(res *service.OpenAIForwardResult) {
-			if res == nil || res.IsUnmeteredChatReadFailure(err) {
+			if res == nil || service.ShouldSkipUnmeteredOpenAIZeroUsage(account, res, forwardErr, requestContextErr(c)) {
 				return
 			}
 			stampOpenAIRequestedReasoningEffort(res, c)
@@ -1807,6 +1830,11 @@ func (h *OpenAIGatewayHandler) Messages(c *gin.Context) {
 					h.gatewayService.RecordOpenAIAccountSwitch()
 					failedAccountIDs[account.ID] = struct{}{}
 					lastFailoverErr = failoverErr
+					if failoverErr.Reason == service.RaccoonEmptyOutputReason {
+						lastRaccoonEmptyAccountID = account.ID
+					} else {
+						lastRaccoonEmptyAccountID = 0
+					}
 					if switchCount >= maxAccountSwitches {
 						h.handleAnthropicFailoverExhausted(c, failoverErr, streamStarted)
 						return
@@ -4575,8 +4603,49 @@ func openAIRequestAllowsFailoverReplay(c *gin.Context) bool {
 	return !failoverClientGone(c)
 }
 
+var raccoonSingleAccountEmptyRetryDelay = 100 * time.Millisecond
+
+func requestContextErr(c *gin.Context) error {
+	if c == nil || c.Request == nil {
+		return nil
+	}
+	return c.Request.Context().Err()
+}
+
+// retrySingleAccountRaccoonEmptyOutput allows one bounded same-account retry
+// when a Raccoon request fails with an empty 0-token completion and no other
+// healthy account exists to fail over to. Multi-account pools switch to another
+// account before selection is exhausted, so len(failedAccountIDs) == 1 never
+// triggers when a second account was available.
+func retrySingleAccountRaccoonEmptyOutput(
+	ctx context.Context,
+	failedAccountIDs map[int64]struct{},
+	lastFailoverErr *service.UpstreamFailoverError,
+	lastRaccoonEmptyAccountID int64,
+	retried *bool,
+) bool {
+	if retried == nil || *retried || lastRaccoonEmptyAccountID <= 0 || len(failedAccountIDs) != 1 {
+		return false
+	}
+	if lastFailoverErr == nil || lastFailoverErr.Reason != service.RaccoonEmptyOutputReason {
+		return false
+	}
+	if _, ok := failedAccountIDs[lastRaccoonEmptyAccountID]; !ok {
+		return false
+	}
+	if ctx != nil && ctx.Err() != nil {
+		return false
+	}
+	if ctx != nil && !sleepWithContext(ctx, raccoonSingleAccountEmptyRetryDelay) {
+		return false
+	}
+	*retried = true
+	delete(failedAccountIDs, lastRaccoonEmptyAccountID)
+	return true
+}
+
 func openAIFirstOutputFailoverExhausted(failoverErr *service.UpstreamFailoverError, switchCount *int) bool {
-	if failoverErr == nil || !failoverErr.SafeToFailoverAfterWrite || switchCount == nil {
+	if failoverErr == nil || !failoverErr.SafeToFailoverAfterWrite || failoverErr.Reason == service.RaccoonEmptyOutputReason || switchCount == nil {
 		return false
 	}
 	if *switchCount >= maxOpenAIFirstOutputTimeoutSwitches {

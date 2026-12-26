@@ -233,6 +233,8 @@ func (h *GatewayHandler) Responses(c *gin.Context) {
 		fs = NewFailoverState(h.maxAccountSwitchesGemini, false)
 	}
 	var lastPolicyFailure compositePoolAttemptPolicyFailure
+	var lastRaccoonEmptyAccountID int64
+	raccoonSingleAccountEmptyRetried := false
 	schedAPIKey := apiKey
 	schedChannelMapping := channelMapping
 	schedReqModel := reqModel
@@ -250,13 +252,15 @@ func (h *GatewayHandler) Responses(c *gin.Context) {
 				selectCtx = maskedCtx
 			}
 		}
+		selectionStart := time.Now()
 		selection, err := h.gatewayService.SelectAccountWithLoadAwareness(selectCtx, schedAPIKey.GroupID, selectionSessionHash, schedReqModel, fs.FailedAccountIDs, "", int64(0))
+		selectionMs := time.Since(selectionStart).Milliseconds()
 		if err != nil {
 			if failoverClientGone(c) {
 				reqLog.Info("gateway.responses.account_select_aborted_client_disconnected", zap.Error(err))
 				return
 			}
-			if len(fs.FailedAccountIDs) == 0 {
+			if len(fs.FailedAccountIDs) == 0 && !raccoonSingleAccountEmptyRetried {
 				cls := classifyNoAccountErrorFromGin(c, h.gatewayService, apiKey, reqModel, reqModel, effectiveAPIKeyPlatform(c, apiKey))
 				cls = classifySelectionFailureError(err, cls)
 				if !cls.ModelNotFound {
@@ -277,6 +281,10 @@ func (h *GatewayHandler) Responses(c *gin.Context) {
 				failoverClientGone(c)
 				return
 			default:
+				if retrySingleAccountRaccoonEmptyOutput(requestCtx, fs.FailedAccountIDs, fs.LastFailoverErr, lastRaccoonEmptyAccountID, &raccoonSingleAccountEmptyRetried) {
+					reqLog.Warn("gateway.responses.raccoon_single_account_empty_retry", zap.Int64("account_id", lastRaccoonEmptyAccountID))
+					continue
+				}
 				if fs.LastFailoverErr != nil {
 					h.handleResponsesFailoverExhausted(c, fs.LastFailoverErr, streamStarted)
 				} else if lastPolicyFailure.denied() {
@@ -401,11 +409,16 @@ func (h *GatewayHandler) Responses(c *gin.Context) {
 		}
 
 		// 4. Acquire account concurrency slot
+		slotStart := time.Now()
 		accountReleaseFunc := selection.ReleaseFunc
 		if !selection.Acquired {
 			if selection.WaitPlan == nil {
 				markOpsRoutingCapacityLimited(c)
-				h.responsesErrorResponse(c, http.StatusServiceUnavailable, "api_error", "No available accounts")
+				if streamStarted {
+					h.handleStreamingAwareError(c, http.StatusServiceUnavailable, "api_error", "No available accounts", true)
+				} else {
+					h.responsesErrorResponse(c, http.StatusServiceUnavailable, "api_error", "No available accounts")
+				}
 				return
 			}
 			accountReleaseFunc, err = h.concurrencyHelper.AcquireAccountSlotWithWaitTimeout(
@@ -422,6 +435,7 @@ func (h *GatewayHandler) Responses(c *gin.Context) {
 				return
 			}
 		}
+		slotMs := time.Since(slotStart).Milliseconds()
 		// 终检与准入后绑定必须使用选号结果携带的门：门安装在调度栈的局部
 		// ctx 上（composite/fallback 还可能解析出与入口分组不同的门），直接用
 		// requestCtx 会退化为空操作。
@@ -434,7 +448,11 @@ func (h *GatewayHandler) Responses(c *gin.Context) {
 			reqLog.Debug("gateway.responses.account_slot_profit_vetoed", zap.Int64("account_id", account.ID), zap.String("reason", reason))
 			if fs.RecordProfitVeto(account.ID) == FailoverExhausted {
 				reqLog.Warn("gateway.responses.profit_veto_attempts_exhausted", zap.Int("profit_veto_count", fs.ProfitVetoCount()))
-				h.responsesErrorResponse(c, http.StatusServiceUnavailable, "api_error", profitVetoExhaustedMessage)
+				if streamStarted {
+					h.handleStreamingAwareError(c, http.StatusServiceUnavailable, "api_error", profitVetoExhaustedMessage, true)
+				} else {
+					h.responsesErrorResponse(c, http.StatusServiceUnavailable, "api_error", profitVetoExhaustedMessage)
+				}
 				return
 			}
 			continue
@@ -449,7 +467,8 @@ func (h *GatewayHandler) Responses(c *gin.Context) {
 		accountReleaseFunc = wrapReleaseOnDone(c.Request.Context(), accountReleaseFunc)
 
 		// 5. Forward request
-		writerSizeBeforeForward := c.Writer.Size()
+		forwardStart := time.Now()
+		writerSizeBeforeForward := service.OpenAICompactKeepaliveAdjustedWrittenSize(c)
 		// 渠道模型映射只作用于本次账号尝试：池请求按选中平台的渠道映射（attempt
 		// 策略产出，platform-scoped）派生，非池保持请求级映射语义不变。
 		attemptChannelMapping := schedChannelMapping
@@ -520,6 +539,9 @@ func (h *GatewayHandler) Responses(c *gin.Context) {
 			// 链完成，错误信封已是 OpenAI Responses 风格，不再二次包装。
 			// promptCacheKey 由链内从 body 派生（与 OpenAI handler Responses 路径一致）。
 			setOpenAIClientTransportHTTP(c)
+			if account.IsRaccoon() {
+				service.BeginRaccoonDispatchTiming(c, forwardStart, reqStream)
+			}
 			openAIResult, delegateErr := h.openAIGatewayService.Forward(attemptCtx, c, account, forwardBody)
 			delegated = true
 			delegatedResult = openAIResult
@@ -533,9 +555,11 @@ func (h *GatewayHandler) Responses(c *gin.Context) {
 			accountReleaseFunc()
 		}
 		if delegated {
+			observeDelegatedOpenAIForwardTiming(c, reqLog, account, fs.SwitchCount, len(body), selectionMs, slotMs, requestStart, forwardStart, delegatedResult, err)
 			h.recordDelegatedCyberPolicyIfMarked(c, apiKey, account, subscription, reqModel, err != nil, body, clientRequestedUsageFields(c, billingChannelMapping, reqModel, ""))
 		}
 
+		forwardErr := err
 		// 池委派 OpenAI 网关链的结果按 OpenAI 口径入账（见 submitDelegatedOpenAIUsage）。
 		submitDelegatedUsage := func() {
 			quotaPlatform := service.QuotaPlatform(c.Request.Context(), apiKey)
@@ -544,6 +568,7 @@ func (h *GatewayHandler) Responses(c *gin.Context) {
 			}
 			h.submitDelegatedOpenAIUsage(c, delegatedOpenAIUsage{
 				Result:             delegatedResult,
+				ForwardErr:         forwardErr,
 				APIKey:             apiKey,
 				Account:            account,
 				Subscription:       subscription,
@@ -603,9 +628,17 @@ func (h *GatewayHandler) Responses(c *gin.Context) {
 			var failoverErr *service.UpstreamFailoverError
 			if errors.As(err, &failoverErr) {
 				// Can't failover if streaming content already sent
-				if c.Writer.Size() != writerSizeBeforeForward {
+				if !compositePoolForwardMayFailover(c, delegated, account, writerSizeBeforeForward, failoverErr) {
 					h.handleResponsesFailoverExhausted(c, failoverErr, true)
 					return
+				}
+				if c.Writer.Written() {
+					streamStarted = true
+				}
+				if failoverErr.Reason == service.RaccoonEmptyOutputReason {
+					lastRaccoonEmptyAccountID = account.ID
+				} else {
+					lastRaccoonEmptyAccountID = 0
 				}
 				action := fs.HandleFailoverError(requestCtx, h.gatewayService, account.ID, account.Platform, account.GetPoolModeRetryCount(), failoverErr)
 				switch action {
@@ -688,12 +721,12 @@ func (h *GatewayHandler) handleResponsesFailoverExhausted(c *gin.Context, lastEr
 		status, code, message = http.StatusTooManyRequests, "rate_limit_error", "All available accounts are currently rate-limited. Please retry later."
 	}
 	if streamStarted {
-		// A slot-wait heartbeat commits HTTP 200 before any upstream response.
-		// In that case a terminal frame is still required; once any semantic or
-		// official terminal bytes exist, preserve them without appending a second
-		// generic response.failed.
+		// A slot-wait heartbeat, OpenAI keepalive, or non-semantic Raccoon opener
+		// commits HTTP 200 before any upstream output. In those cases a terminal
+		// frame is still required; once any semantic or official terminal bytes
+		// exist, preserve them without appending a second generic response.failed.
 		service.MarkOpsStreamError(c, code, message, status)
-		if c != nil && c.Writer != nil && (c.Writer.Size() <= 0 || gatewayStreamHasOnlyHeartbeats(c)) {
+		if c != nil && c.Writer != nil && (c.Writer.Size() <= 0 || gatewayStreamHasOnlyHeartbeats(c) || service.OpenAICompactKeepaliveAdjustedWrittenSize(c) <= 0 || (lastErr != nil && lastErr.SafeToFailoverAfterWrite)) {
 			writeResponsesFailedSSE(c, code, "", message)
 		}
 		return

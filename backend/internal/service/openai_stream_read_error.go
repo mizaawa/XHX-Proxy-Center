@@ -99,13 +99,46 @@ func classifyOpenAIUpstreamStreamReadError(err error) (code, message string) {
 	return OpenAIUpstreamStreamReadErrorCode, "Upstream response stream was interrupted"
 }
 
+func openAIUsageIsZero(u OpenAIUsage) bool {
+	return u.InputTokens == 0 &&
+		u.ImageInputTokens == 0 &&
+		u.ImageCacheReadTokens == 0 &&
+		u.OutputTokens == 0 &&
+		u.CacheCreationInputTokens == 0 &&
+		u.CacheCreation5mTokens == 0 &&
+		u.CacheCreation1hTokens == 0 &&
+		u.CacheCreation30mInputTokens == 0 &&
+		u.CacheCreation12hInputTokens == 0 &&
+		u.CacheReadInputTokens == 0 &&
+		u.ImageOutputTokens == 0
+}
+
 // A failed Chat bridge can still return first-output timing for diagnostics.
 // Only provider-reported partial usage is billable; never turn the error into
 // an empty successful ledger entry. Other upstream protocols remain unchanged.
 func (r *OpenAIForwardResult) IsUnmeteredChatReadFailure(err error) bool {
-	if r == nil || err == nil || !r.Stream || r.RawChatFirstTextFlushMs == nil || r.ImageCount != 0 || r.Usage != (OpenAIUsage{}) {
+	if r == nil || err == nil || !r.Stream || (r.FirstTokenMs == nil && r.RawChatFirstTextFlushMs == nil) ||
+		r.ImageCount != 0 || r.VideoCount != 0 || r.SearchCount != 0 || r.WebSearchCalls != 0 || r.AudioUsage != nil ||
+		!openAIUsageIsZero(r.Usage) {
 		return false
 	}
 	_, _, typed := OpenAIUpstreamStreamReadErrorDetails(err)
 	return typed
+}
+
+// ShouldSkipUnmeteredOpenAIZeroUsage reports whether a failed, client-disconnected,
+// or context-canceled OpenAI/Raccoon attempt carries zero provider-metered usage
+// and no non-token billable units. Skipping prevents 0/0 usage log entries across
+// both streaming and non-streaming requests.
+func ShouldSkipUnmeteredOpenAIZeroUsage(account *Account, res *OpenAIForwardResult, forwardErr error, reqCtxErr error) bool {
+	if res == nil || account == nil || (!account.IsRaccoon() && !account.IsOpenAIApiKey()) {
+		return false
+	}
+	if res.ImageCount != 0 || res.VideoCount != 0 || res.SearchCount != 0 || res.WebSearchCalls != 0 || res.AudioUsage != nil {
+		return false
+	}
+	if !openAIUsageIsZero(res.Usage) {
+		return false
+	}
+	return forwardErr != nil || res.ClientDisconnect || reqCtxErr != nil
 }

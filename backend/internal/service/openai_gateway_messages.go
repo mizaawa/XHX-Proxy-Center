@@ -637,7 +637,7 @@ func (s *OpenAIGatewayService) handleAnthropicBufferedStreamingResponse(
 ) (*OpenAIForwardResult, error) {
 	requestID := resp.Header.Get("x-request-id")
 
-	finalResponse, usage, acc, prior, err := s.readOpenAICompatBufferedTerminal(resp, c, account, "openai messages buffered", requestID)
+	finalResponse, usage, acc, prior, firstTokenMs, err := s.readOpenAICompatBufferedTerminalWithTiming(resp, c, account, "openai messages buffered", requestID, startTime)
 	if err != nil {
 		var readErr *openAICompatBufferedReadError
 		if errors.As(err, &readErr) && readErr != nil {
@@ -725,6 +725,7 @@ func (s *OpenAIGatewayService) handleAnthropicBufferedStreamingResponse(
 		UpstreamResponseServiceTier:   observedUpstreamResponseServiceTier(c),
 		Stream:                        false,
 		Duration:                      time.Since(startTime),
+		FirstTokenMs:                  firstTokenMs,
 	}
 	// Grok /v1/messages uses Responses upstream; count native search for surcharge.
 	if account != nil && account.IsGrok() && finalResponse != nil {
@@ -851,23 +852,60 @@ func (a openAICompatPriorModelAudit) apply(observer *upstreamResponseModelObserv
 	}
 }
 
-func (s *OpenAIGatewayService) readOpenAICompatBufferedTerminal(
+func (s *OpenAIGatewayService) readOpenAICompatBufferedTerminalWithTiming(
 	resp *http.Response,
 	c *gin.Context,
 	account *Account,
 	logPrefix string,
 	requestID string,
-) (*apicompat.ResponsesResponse, OpenAIUsage, *apicompat.BufferedResponseAccumulator, openAICompatPriorModelAudit, error) {
+	startTime time.Time,
+) (*apicompat.ResponsesResponse, OpenAIUsage, *apicompat.BufferedResponseAccumulator, openAICompatPriorModelAudit, *int, error) {
 	acc := apicompat.NewBufferedResponseAccumulator()
 	acc.XAIServerSideSearch = account != nil && account.IsGrok()
 	outputSlots := &openAICompatOutputSlots{xaiServerSideSearch: acc.XAIServerSideSearch}
 	var usage OpenAIUsage
+	var firstTokenMs, firstNonMetadataMs, firstEventMs *int
 	if resp == nil || resp.Body == nil {
-		return nil, usage, acc, openAICompatPriorModelAudit{}, errors.New("upstream response body is nil")
+		return nil, usage, acc, openAICompatPriorModelAudit{}, nil, errors.New("upstream response body is nil")
 	}
 	prior := newOpenAICompatPriorModelAudit(account)
 	recordPrior := func(event *apicompat.ResponsesStreamEvent) {
 		prior.record(event)
+	}
+	observeEventTiming := func(event *apicompat.ResponsesStreamEvent) {
+		if startTime.IsZero() || event == nil {
+			return
+		}
+		trimmedType := strings.TrimSpace(event.Type)
+		if firstEventMs == nil && trimmedType != "ping" && trimmedType != "keepalive" {
+			ms := int(time.Since(startTime).Milliseconds())
+			firstEventMs = &ms
+		}
+		if firstNonMetadataMs == nil && !isOpenAICompatResponsesMetadataEvent(trimmedType) {
+			ms := int(time.Since(startTime).Milliseconds())
+			firstNonMetadataMs = &ms
+		}
+		if firstTokenMs == nil && isOpenAICompatResponsesOutputEvent(event) {
+			ms := int(time.Since(startTime).Milliseconds())
+			firstTokenMs = &ms
+		}
+	}
+	resolveFirstTokenMs := func(response *apicompat.ResponsesResponse) *int {
+		if firstTokenMs != nil || startTime.IsZero() || response == nil || strings.TrimSpace(response.Status) == "failed" {
+			return firstTokenMs
+		}
+		if usage.OutputTokens > 0 || len(response.Output) > 0 {
+			switch {
+			case firstNonMetadataMs != nil:
+				return firstNonMetadataMs
+			case firstEventMs != nil:
+				return firstEventMs
+			default:
+				ms := int(time.Since(startTime).Milliseconds())
+				return &ms
+			}
+		}
+		return nil
 	}
 
 	scanner := s.newUpstreamSSEScanner(resp.Body)
@@ -952,6 +990,7 @@ func (s *OpenAIGatewayService) readOpenAICompatBufferedTerminal(
 					outputSlots.Observe([]byte(payload))
 					var event apicompat.ResponsesStreamEvent
 					if err := json.Unmarshal([]byte(payload), &event); err == nil {
+						observeEventTiming(&event)
 						s.parseSSEUsageBytesWithType([]byte(payload), event.Type, &usage)
 						acc.ProcessEvent(&event)
 						recordPrior(&event)
@@ -966,11 +1005,11 @@ func (s *OpenAIGatewayService) readOpenAICompatBufferedTerminal(
 								usage = copyOpenAIUsageFromResponsesUsage(response.Usage)
 							}
 							outputSlots.fillTerminalOutput(event.Type, response)
-							return response, usage, acc, prior, nil
+							return response, usage, acc, prior, resolveFirstTokenMs(response), nil
 						}
 					}
 				}
-				return nil, usage, acc, prior, nil
+				return nil, usage, acc, prior, firstTokenMs, nil
 			}
 			resetTimeout()
 			if ev.err != nil {
@@ -980,11 +1019,11 @@ func (s *OpenAIGatewayService) readOpenAICompatBufferedTerminal(
 						zap.String("request_id", requestID),
 					)
 				}
-				return nil, usage, acc, prior, &openAICompatBufferedReadError{cause: ev.err}
+				return nil, usage, acc, prior, firstTokenMs, &openAICompatBufferedReadError{cause: ev.err}
 			}
 
 			if isOpenAICompatDoneSentinelLine(ev.line) {
-				return nil, usage, acc, prior, nil
+				return nil, usage, acc, prior, firstTokenMs, nil
 			}
 			frame, ok := parser.AddLine(ev.line)
 			if !ok {
@@ -1002,6 +1041,7 @@ func (s *OpenAIGatewayService) readOpenAICompatBufferedTerminal(
 				)
 				continue
 			}
+			observeEventTiming(&event)
 			s.parseSSEUsageBytesWithType([]byte(payload), event.Type, &usage)
 
 			acc.ProcessEvent(&event)
@@ -1018,7 +1058,7 @@ func (s *OpenAIGatewayService) readOpenAICompatBufferedTerminal(
 					usage = copyOpenAIUsageFromResponsesUsage(response.Usage)
 				}
 				outputSlots.fillTerminalOutput(event.Type, response)
-				return response, usage, acc, prior, nil
+				return response, usage, acc, prior, resolveFirstTokenMs(response), nil
 			}
 
 		case <-timeoutCh:
@@ -1027,8 +1067,56 @@ func (s *OpenAIGatewayService) readOpenAICompatBufferedTerminal(
 				zap.String("request_id", requestID),
 				zap.Duration("interval", streamInterval),
 			)
-			return nil, usage, acc, prior, fmt.Errorf("stream data interval timeout")
+			return nil, usage, acc, prior, firstTokenMs, fmt.Errorf("stream data interval timeout")
 		}
+	}
+}
+
+func isOpenAICompatResponsesOutputEvent(event *apicompat.ResponsesStreamEvent) bool {
+	if event == nil {
+		return false
+	}
+	switch event.Type {
+	case "response.output_text.delta",
+		"response.refusal.delta",
+		"response.reasoning_summary_text.delta",
+		"response.reasoning_text.delta",
+		"response.function_call_arguments.delta",
+		"response.custom_tool_call_input.delta",
+		"response.audio.delta",
+		"response.audio_transcript.delta":
+		return event.Delta != ""
+	case "response.output_text.done",
+		"response.refusal.done",
+		"response.reasoning_summary_text.done",
+		"response.reasoning_text.done":
+		return event.Text != ""
+	case "response.function_call_arguments.done":
+		return event.Arguments != ""
+	case "response.custom_tool_call_input.done":
+		return event.Input != ""
+	case "response.output_item.added", "response.output_item.done":
+		if event.Item == nil {
+			return false
+		}
+		if event.Item.Type == "message" {
+			return len(event.Item.Content) > 0
+		}
+		if event.Item.Type == "reasoning" {
+			return len(event.Item.Summary) > 0 || event.Item.EncryptedContent != ""
+		}
+		return event.Item.Type != ""
+	default:
+		return false
+	}
+}
+
+func isOpenAICompatResponsesMetadataEvent(eventType string) bool {
+	switch strings.TrimSpace(eventType) {
+	case "", "ping", "keepalive", "response.created", "response.in_progress":
+		return true
+	default:
+		return false
 	}
 }
 
@@ -1505,7 +1593,8 @@ func (s *OpenAIGatewayService) handleAnthropicStreamingResponse(
 // as an SSE error event instead.
 func writeAnthropicError(c *gin.Context, statusCode int, errType, message string) {
 	MarkResponseCommitted(c)
-	if c.Writer.Written() && strings.HasPrefix(c.Writer.Header().Get("Content-Type"), "text/event-stream") {
+	if StopOpenAICompactSSEKeepaliveCommitted(c) || (c.Writer.Written() && strings.HasPrefix(c.Writer.Header().Get("Content-Type"), "text/event-stream")) {
+		MarkOpsStreamFailure(c, errType, "", message, statusCode)
 		if _, err := fmt.Fprint(c.Writer, buildAnthropicStreamErrorSSE(errType, message)); err == nil {
 			c.Writer.Flush()
 		}

@@ -3,10 +3,12 @@
 package service
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"io"
 	"net/http"
+	"net/http/httptest"
 	"net/http/httptrace"
 	"strings"
 	"testing"
@@ -26,8 +28,7 @@ func TestRaccoonDispatchHi(t *testing.T) {
 	a.Proxy = &Proxy{ID: 17, Protocol: "http", Host: "proxy.invalid", Port: 8080}
 	a.ProxyID = &a.Proxy.ID
 	a.Credentials["model_mapping"] = map[string]any{"public": RaccoonDefaultModel}
-	const wire = `data: {"choices":[{"index":0,"delta":{"content":"OK"}}]}` + "\n\n" + firstDeliveryTail
-	const reply = `{"id":"fixture","choices":[{"index":0,"message":{"role":"assistant","content":"OK"},"finish_reason":"stop"}],"usage":{"prompt_tokens":7,"completion_tokens":2}}`
+	const wire = `data: {"id":"fixture","model":"internal-model","choices":[{"index":0,"delta":{"content":"OK"}}]}` + "\n\n" + firstDeliveryTail
 	rec := &httpUpstreamRecorder{resp: racoonSSE(wire)}
 	s := &OpenAIGatewayService{cfg: rawChatCompletionsTestConfig(), httpUpstream: rec, accountRepo: schedulerTestOpenAIAccountRepo{accounts: []Account{*a}}}
 	admin := &AccountTestService{httpUpstream: rec, openaiGatewayService: s}
@@ -55,11 +56,25 @@ func TestRaccoonDispatchHi(t *testing.T) {
 				c.Request.Header.Set("User-Agent", "fixture-client")
 				c.Request.Header.Set("Accept-Language", "zh-CN")
 				rec.resp = racoonSSE(wire)
-				if !stream {
-					rec.resp = &http.Response{StatusCode: 200, Header: http.Header{"Content-Type": {"application/json"}}, Body: io.NopCloser(strings.NewReader(reply))}
-				}
 				before := len(rec.requests)
-				require.NoError(t, in.forward(s, c, a, []byte(body)))
+				var res *OpenAIForwardResult
+				var err error
+				switch in.name {
+				case "chat":
+					res, err = s.ForwardAsChatCompletions(c.Request.Context(), c, a, []byte(body), "", "")
+				case "responses":
+					res, err = s.Forward(c.Request.Context(), c, a, []byte(body))
+				case "messages":
+					res, err = s.ForwardAsAnthropic(c.Request.Context(), c, a, []byte(body), "", "")
+				default:
+					t.Fatalf("unexpected ingress %s", in.name)
+				}
+				require.NoError(t, err)
+				require.NotNil(t, res)
+				require.Equal(t, stream, res.Stream)
+				require.NotNil(t, res.FirstTokenMs)
+				require.Equal(t, 7, res.Usage.InputTokens)
+				require.Equal(t, 2, res.Usage.OutputTokens)
 				require.Len(t, rec.requests, before+1)
 				require.Equal(t, 1, raccoonTiming(c).dispatches)
 				req := rec.lastReq
@@ -73,20 +88,103 @@ func TestRaccoonDispatchHi(t *testing.T) {
 				require.Equal(t, "hi", got.Get("messages.0.content").Str)
 				require.Equal(t, "user", got.Get("messages.0.role").Str)
 				require.Equal(t, RaccoonDefaultModel, got.Get("model").Str)
-				require.Equal(t, stream, got.Get("stream").Bool())
-				require.Equal(t, stream, got.Get("stream_options.include_usage").Bool())
+				require.True(t, got.Get("stream").Bool(), "Raccoon must always stream upstream")
+				require.True(t, got.Get("stream_options.include_usage").Bool(), "Raccoon must always request stream usage")
 				require.False(t, got.Get("raccoon_thinking_level").Exists())
-				if stream {
-					require.Equal(t, probe.Header.Get("Accept-Encoding"), req.Header.Get("Accept-Encoding"))
-					require.Equal(t, probe.Header.Get("Accept"), req.Header.Get("Accept"))
-					if in.name == "chat" {
-						require.JSONEq(t, string(probeBody), string(rec.lastBody))
-					}
-				} else {
-					require.Equal(t, "application/json", req.Header.Get("Accept"))
+				require.Equal(t, probe.Header.Get("Accept-Encoding"), req.Header.Get("Accept-Encoding"))
+				require.Equal(t, probe.Header.Get("Accept"), req.Header.Get("Accept"))
+				if in.name == "chat" {
+					require.JSONEq(t, string(probeBody), string(rec.lastBody))
+				}
+				if !stream {
+					require.Equal(t, "application/json; charset=utf-8", c.Writer.Header().Get("Content-Type"))
 				}
 			})
 		}
+	}
+}
+
+func TestRaccoonNonStreamBufferedSSECapturesTTFTAndUsage(t *testing.T) {
+	for _, in := range routingMatrixIngresses() {
+		if in.name == "chat_responses_shape" {
+			continue
+		}
+		t.Run(in.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				pr, pw := io.Pipe()
+				defer func() { _ = pr.Close() }()
+				upstreamResp := &http.Response{
+					StatusCode: http.StatusOK,
+					Header:     http.Header{"Content-Type": {"text/event-stream"}},
+					Body:       pr,
+				}
+				cfg := rawChatCompletionsTestConfig()
+				cfg.Security.ResponseHeaders = config.ResponseHeaderConfig{Enabled: true, AdditionalAllowed: []string{"Content-Type"}}
+				rec := &httpUpstreamRecorder{resp: upstreamResp}
+				s := &OpenAIGatewayService{
+					cfg:                  cfg,
+					httpUpstream:         rec,
+					responseHeaderFilter: compileResponseHeaderFilter(cfg),
+				}
+				a := raccoonTestAccount()
+				a.Credentials["model_mapping"] = map[string]any{"public-alias": RaccoonDefaultModel}
+				body := routingMatrixCase{ingress: in, model: "public-alias"}.body()
+				w := httptest.NewRecorder()
+				c, _ := gin.CreateTestContext(w)
+				c.Request = httptest.NewRequest(http.MethodPost, in.path, bytes.NewReader(body))
+				start := time.Now()
+				BeginRaccoonDispatchTiming(c, start, false)
+
+				done := make(chan struct{})
+				var res *OpenAIForwardResult
+				var err error
+				go func() {
+					defer close(done)
+					switch in.name {
+					case "chat":
+						res, err = s.ForwardAsChatCompletions(c.Request.Context(), c, a, body, "", "")
+					case "responses":
+						res, err = s.Forward(c.Request.Context(), c, a, body)
+					case "messages":
+						res, err = s.ForwardAsAnthropic(c.Request.Context(), c, a, body, "", "")
+					}
+				}()
+
+				time.Sleep(2 * time.Second)
+				_, writeErr := io.WriteString(pw, `data: {"id":"cmpl_buf","model":"internal-model","choices":[{"index":0,"delta":{"role":"assistant","content":"Hello"}}]}`+"\n\n")
+				require.NoError(t, writeErr)
+				synctest.Wait()
+				time.Sleep(3 * time.Second)
+				_, writeErr = io.WriteString(pw, `data: {"id":"cmpl_buf","model":"internal-model","choices":[{"index":0,"delta":{"content":" world"},"finish_reason":"stop"}],"usage":{"prompt_tokens":11,"completion_tokens":4,"total_tokens":15}}`+"\n\ndata: [DONE]\n\n")
+				require.NoError(t, writeErr)
+				require.NoError(t, pw.Close())
+				<-done
+
+				require.NoError(t, err)
+				require.NotNil(t, res)
+				require.False(t, res.Stream)
+				require.NotNil(t, res.FirstTokenMs)
+				require.Equal(t, 2000, *res.FirstTokenMs)
+				require.EqualValues(t, 5000, res.Duration.Milliseconds())
+				require.Equal(t, 11, res.Usage.InputTokens)
+				require.Equal(t, 4, res.Usage.OutputTokens)
+				require.Equal(t, "internal-model", res.UpstreamResponseModel)
+				require.True(t, gjson.GetBytes(rec.lastBody, "stream").Bool())
+				require.True(t, gjson.GetBytes(rec.lastBody, "stream_options.include_usage").Bool())
+				require.Equal(t, "identity", rec.lastReq.Header.Get("Accept-Encoding"))
+				require.Equal(t, "application/json; charset=utf-8", w.Header().Get("Content-Type"))
+				require.True(t, gjson.ValidBytes(w.Body.Bytes()), "client must receive valid JSON, got %q", w.Body.String())
+				require.Equal(t, "public-alias", gjson.GetBytes(w.Body.Bytes(), "model").String())
+				switch in.name {
+				case "chat":
+					require.Equal(t, "Hello world", gjson.GetBytes(w.Body.Bytes(), "choices.0.message.content").String())
+				case "responses":
+					require.Equal(t, "Hello world", gjson.GetBytes(w.Body.Bytes(), "output.0.content.0.text").String())
+				case "messages":
+					require.Equal(t, "Hello world", gjson.GetBytes(w.Body.Bytes(), "content.0.text").String())
+				}
+			})
+		})
 	}
 }
 

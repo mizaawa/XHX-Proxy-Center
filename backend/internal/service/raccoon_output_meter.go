@@ -10,19 +10,30 @@ import (
 	"github.com/tidwall/sjson"
 )
 
-// Only the aggregate total minus a known, positive prompt count can supply a
-// missing provider output count. Wait for the final snapshot: a later frame
-// can still change either operand. A total alone does not identify output.
+// Only the aggregate total minus a known, positive prompt count — or an
+// explicit provider reasoning token counter — can supply a missing provider
+// output count. Safe to call both at [DONE] and on partial error/disconnect.
 func (m *raccoonStreamMeter) reconcileTotal() {
-	if m.usage.OutputTokens > 0 || m.usage.InputTokens <= 0 {
+	if m.usage.OutputTokens > 0 || m.raw == "" {
 		return
 	}
-	output := int(gjson.Get(m.raw, "total_tokens").Int()) - m.usage.InputTokens
+	output := 0
+	if m.usage.InputTokens > 0 {
+		if diff := int(gjson.Get(m.raw, "total_tokens").Int()) - m.usage.InputTokens; diff > output {
+			output = diff
+		}
+	}
+	if reasoning := raccoonUsageReasoningTokens(gjson.Parse(m.raw)); reasoning > output {
+		output = reasoning
+	}
 	if output <= 0 {
 		return
 	}
 	m.usage.OutputTokens = output
 	m.raw = raccoonSetOutput(m.raw, output)
+	if total := m.usage.InputTokens + output; gjson.Get(m.raw, "total_tokens").Int() < int64(total) {
+		m.raw, _ = sjson.Set(m.raw, "total_tokens", total)
+	}
 }
 
 func raccoonSetOutput(raw string, output int) string {
@@ -54,19 +65,22 @@ func (s *raccoonOutputSample) observe(choices gjson.Result, field string) {
 		if !d.IsObject() {
 			return true
 		}
-		for _, key := range []string{"reasoning_content", "reasoning", "thinking", "reasoning_summary"} {
-			if v := d.Get(key); v.Type == gjson.String && v.Str != "" {
-				s.add(v.Str)
-				break
-			}
+		if reasoning := chatMessageReasoningText(d); reasoning != "" {
+			s.add(reasoning)
 		}
 		content := d.Get("content")
 		if content.Type == gjson.String {
 			s.add(content.Str)
 		} else if content.IsArray() {
 			content.ForEach(func(_, part gjson.Result) bool {
-				s.add(part.Get("text").Str)
-				s.add(part.Get("refusal").Str)
+				if v := part.Get("text"); v.Type == gjson.String && v.Str != "" {
+					s.add(v.Str)
+				} else if v := part.Get("output_text"); v.Type == gjson.String && v.Str != "" {
+					s.add(v.Str)
+				}
+				if v := part.Get("refusal"); v.Type == gjson.String && v.Str != "" {
+					s.add(v.Str)
+				}
 				return true
 			})
 		}

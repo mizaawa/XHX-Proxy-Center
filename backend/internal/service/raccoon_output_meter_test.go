@@ -200,3 +200,276 @@ func TestRaccoonNoEstimatedSuccessOnInvalidReply(t *testing.T) {
 		}
 	}
 }
+
+func TestRaccoonMergeUsageKeepsCacheDetailsInSync(t *testing.T) {
+	t.Run("zeroed input_tokens_details does not wipe cached_tokens", func(t *testing.T) {
+		var m raccoonStreamMeter
+		m.mergeUsage(gjson.Parse(`{"prompt_tokens":100,"prompt_tokens_details":{"cached_tokens":80,"cache_creation_tokens":15}}`))
+		require.Equal(t, 80, m.usage.CacheReadInputTokens)
+		require.Equal(t, 15, m.usage.CacheCreationInputTokens)
+
+		m.mergeUsage(gjson.Parse(`{"input_tokens":100,"output_tokens":20,"input_tokens_details":{"cached_tokens":0,"cache_creation_tokens":0,"cache_write_tokens":0}}`))
+		require.Equal(t, 100, m.usage.InputTokens)
+		require.Equal(t, 20, m.usage.OutputTokens)
+		require.Equal(t, 80, m.usage.CacheReadInputTokens)
+		require.Equal(t, 15, m.usage.CacheCreationInputTokens)
+
+		parsed := gjson.Parse(m.raw)
+		require.EqualValues(t, 80, parsed.Get("input_tokens_details.cached_tokens").Int())
+		require.EqualValues(t, 80, parsed.Get("prompt_tokens_details.cached_tokens").Int())
+		require.EqualValues(t, 15, parsed.Get("input_tokens_details.cache_creation_tokens").Int())
+		require.EqualValues(t, 15, parsed.Get("input_tokens_details.cache_write_tokens").Int())
+		require.EqualValues(t, 15, parsed.Get("prompt_tokens_details.cache_creation_tokens").Int())
+	})
+
+	t.Run("zeroed input_tokens_details followed by prompt_tokens_details", func(t *testing.T) {
+		var m raccoonStreamMeter
+		m.mergeUsage(gjson.Parse(`{"input_tokens":100,"input_tokens_details":{"cached_tokens":0}}`))
+		m.mergeUsage(gjson.Parse(`{"prompt_tokens":100,"completion_tokens":10,"prompt_tokens_details":{"cached_tokens":60}}`))
+		require.Equal(t, 60, m.usage.CacheReadInputTokens)
+		require.EqualValues(t, 60, gjson.Get(m.raw, "input_tokens_details.cached_tokens").Int())
+	})
+
+	t.Run("prompt_tokens_details cache_write_tokens stays in sync", func(t *testing.T) {
+		var m raccoonStreamMeter
+		m.mergeUsage(gjson.Parse(`{"prompt_tokens":50,"prompt_tokens_details":{"cache_creation_tokens":12}}`))
+		m.mergeUsage(gjson.Parse(`{"prompt_tokens":50,"completion_tokens":5,"prompt_tokens_details":{"cache_write_tokens":0}}`))
+		require.Equal(t, 12, m.usage.CacheCreationInputTokens)
+		require.EqualValues(t, 12, gjson.Get(m.raw, "prompt_tokens_details.cache_write_tokens").Int())
+	})
+}
+
+func TestRaccoonReconcileTotalRecoversReasoningTokens(t *testing.T) {
+	tests := []struct {
+		name      string
+		chunks    []string
+		wantIn    int
+		wantOut   int
+		wantTotal int64
+	}{
+		{
+			name:      "completion_tokens_details reasoning_tokens with zero total",
+			chunks:    []string{`{"prompt_tokens":100,"completion_tokens":0,"total_tokens":0,"completion_tokens_details":{"reasoning_tokens":45}}`},
+			wantIn:    100,
+			wantOut:   45,
+			wantTotal: 145,
+		},
+		{
+			name:      "output_tokens_details reasoning_tokens without total",
+			chunks:    []string{`{"input_tokens":80,"output_tokens":0,"output_tokens_details":{"reasoning_tokens":30}}`},
+			wantIn:    80,
+			wantOut:   30,
+			wantTotal: 110,
+		},
+		{
+			name:      "top-level reasoning_tokens without total",
+			chunks:    []string{`{"prompt_tokens":50,"completion_tokens":0,"reasoning_tokens":25}`},
+			wantIn:    50,
+			wantOut:   25,
+			wantTotal: 75,
+		},
+		{
+			name:      "reasoning_tokens only with zero input and zero total",
+			chunks:    []string{`{"completion_tokens_details":{"reasoning_tokens":18}}`},
+			wantIn:    0,
+			wantOut:   18,
+			wantTotal: 18,
+		},
+		{
+			name: "split reasoning_tokens survives later zero detail object",
+			chunks: []string{
+				`{"prompt_tokens":100,"completion_tokens":0,"completion_tokens_details":{"reasoning_tokens":45}}`,
+				`{"prompt_tokens":100,"completion_tokens":0,"completion_tokens_details":{"reasoning_tokens":0}}`,
+			},
+			wantIn:    100,
+			wantOut:   45,
+			wantTotal: 145,
+		},
+		{
+			name:      "total minus input beats smaller reasoning_tokens",
+			chunks:    []string{`{"prompt_tokens":100,"completion_tokens":0,"total_tokens":160,"completion_tokens_details":{"reasoning_tokens":40}}`},
+			wantIn:    100,
+			wantOut:   60,
+			wantTotal: 160,
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			var m raccoonStreamMeter
+			for _, raw := range tc.chunks {
+				m.mergeUsage(gjson.Parse(raw))
+			}
+			// Safe and idempotent across partial error and final [DONE].
+			m.reconcileTotal()
+			m.reconcileTotal()
+			require.Equal(t, tc.wantIn, m.usage.InputTokens)
+			require.Equal(t, tc.wantOut, m.usage.OutputTokens)
+			require.Equal(t, tc.wantTotal, gjson.Get(m.raw, "total_tokens").Int())
+			// Cascaded Sub2API hop reading m.raw must not double count reasoning.
+			cascaded, ok := openAIUsageFromGJSON(gjson.Parse(m.raw))
+			require.True(t, ok)
+			require.Equal(t, tc.wantIn, cascaded.InputTokens)
+			require.Equal(t, tc.wantOut, cascaded.OutputTokens)
+		})
+	}
+
+	t.Run("empty meter reconcileTotal is no-op", func(t *testing.T) {
+		var m raccoonStreamMeter
+		m.reconcileTotal()
+		require.Empty(t, m.raw)
+		require.Equal(t, OpenAIUsage{}, m.usage)
+	})
+
+	t.Run("streaming reasoning-only with reasoning_tokens passes validation", func(t *testing.T) {
+		var m raccoonStreamMeter
+		var v raccoonStreamValidator
+		_, err := m.observe(`{"choices":[{"index":0,"delta":{"reasoning_content":"deep thought"}}]}`, &v)
+		require.NoError(t, err)
+		_, err = m.observe(`{"choices":[{"index":0,"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":90,"completion_tokens":0,"total_tokens":0,"completion_tokens_details":{"reasoning_tokens":33}}}`, &v)
+		require.NoError(t, err)
+		_, err = m.observe("[DONE]", &v)
+		require.NoError(t, err)
+		require.Equal(t, 90, m.usage.InputTokens)
+		require.Equal(t, 33, m.usage.OutputTokens)
+	})
+}
+
+func TestRaccoonValidationExpandedReasoningAndOutputText(t *testing.T) {
+	reasoningCases := []struct {
+		name     string
+		delta    string
+		wantText string
+	}{
+		{"thought", `{"thought":"step one"}`, "step one"},
+		{"thinking_content", `{"thinking_content":"step two"}`, "step two"},
+		{"reasoning_details string", `{"reasoning_details":"step three"}`, "step three"},
+		{"reasoning_details array text and summary", `{"reasoning_details":[{"type":"reasoning.text","text":"part a"},{"type":"reasoning.summary","summary":" part b"}]}`, "part a part b"},
+	}
+	for _, tc := range reasoningCases {
+		t.Run(tc.name, func(t *testing.T) {
+			payload := fmt.Sprintf(`{"choices":[{"index":0,"delta":%s}]}`, tc.delta)
+			require.True(t, chatPayloadHasOutput(payload))
+			require.True(t, raccoonPayloadHasReasoning(payload))
+
+			normalized := normalizeRaccoonThinking(payload)
+			require.Equal(t, tc.wantText, gjson.Get(normalized, "choices.0.delta.reasoning_content").Str)
+
+			var sample raccoonOutputSample
+			sample.observe(gjson.Get(payload, "choices"), "delta")
+			require.Equal(t, int64(len(tc.wantText)), sample.size)
+
+			var v raccoonStreamValidator
+			require.NoError(t, v.observe(payload))
+			require.True(t, v.sawAnyDelta)
+			require.True(t, v.sawOutput)
+			require.False(t, v.sawReply)
+		})
+	}
+
+	t.Run("boolean thinking marker is not normalized as reasoning text", func(t *testing.T) {
+		payload := `{"choices":[{"index":0,"delta":{"thinking":true}}]}`
+		require.False(t, chatPayloadHasOutput(payload))
+		require.False(t, raccoonPayloadHasReasoning(payload))
+		require.Equal(t, payload, normalizeRaccoonThinking(payload))
+	})
+
+	t.Run("content array output_text part recognized end to end", func(t *testing.T) {
+		payload := `{"choices":[{"index":0,"delta":{"content":[{"type":"output_text","output_text":"hello world"}]}}]}`
+		require.True(t, chatPayloadHasOutput(payload))
+		visible, reply := chatPayloadReply(payload)
+		require.True(t, visible)
+		require.True(t, reply)
+
+		var sample raccoonOutputSample
+		sample.observe(gjson.Get(payload, "choices"), "delta")
+		require.Equal(t, int64(len("hello world")), sample.size)
+
+		var v raccoonStreamValidator
+		require.NoError(t, v.observe(payload))
+		require.True(t, v.sawAnyDelta)
+		require.True(t, v.sawOutput)
+		require.True(t, v.sawVisibleText)
+		require.True(t, v.sawReply)
+		require.NoError(t, v.observe(`{"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}`))
+		require.NoError(t, v.observe("[DONE]"))
+	})
+}
+
+func TestRaccoonValidatorSawAnyDeltaSemantics(t *testing.T) {
+	t.Run("role and empty placeholders do not trigger sawAnyDelta", func(t *testing.T) {
+		var v raccoonStreamValidator
+		require.NoError(t, v.observe(`{"choices":[{"index":0,"delta":{"role":"assistant","content":"","reasoning_content":""}}]}`))
+		require.NoError(t, v.observe(`{"choices":[{"index":0,"delta":{"type":"thinking_start"}}]}`))
+		require.False(t, v.sawAnyDelta)
+		require.False(t, v.sawOutput)
+		require.False(t, v.sawReply)
+	})
+
+	t.Run("whitespace-only content sets sawAnyDelta without hiding empty completion", func(t *testing.T) {
+		var v raccoonStreamValidator
+		require.NoError(t, v.observe(`{"choices":[{"index":0,"delta":{"content":"\n"}}]}`))
+		require.True(t, v.sawAnyDelta)
+		require.False(t, v.sawOutput)
+		require.False(t, v.sawVisibleText)
+		require.False(t, v.sawReply)
+		require.NoError(t, v.observe(`{"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}`))
+		require.ErrorIs(t, v.observe("[DONE]"), errRawChatEmptyStream)
+	})
+
+	t.Run("metered whitespace-only content succeeds with sawAnyDelta", func(t *testing.T) {
+		var m raccoonStreamMeter
+		var v raccoonStreamValidator
+		_, err := m.observe(`{"choices":[{"index":0,"delta":{"content":"\n"}}]}`, &v)
+		require.NoError(t, err)
+		_, err = m.observe(`{"choices":[{"index":0,"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":10,"completion_tokens":1}}`, &v)
+		require.NoError(t, err)
+		_, err = m.observe("[DONE]", &v)
+		require.NoError(t, err)
+		require.True(t, v.sawAnyDelta)
+		require.True(t, v.meteredOutput)
+	})
+}
+
+func TestUnmeteredChatReadFailureAndZeroUsageSkip(t *testing.T) {
+	ms := 42
+	typedErr := newOpenAIUpstreamStreamReadError(ErrOpenAIUpstreamStreamTruncated)
+	plainErr := fmt.Errorf("upstream failed")
+	raccoon := raccoonTestAccount()
+	apiKey := rawChatCompletionsTestAccount()
+	oauthAcc := &Account{ID: 9, Platform: PlatformOpenAI, Type: AccountTypeOAuth}
+
+	t.Run("reasoning-only or tool-only read failure is unmetered via FirstTokenMs", func(t *testing.T) {
+		res := &OpenAIForwardResult{Stream: true, FirstTokenMs: &ms}
+		require.True(t, res.IsUnmeteredChatReadFailure(typedErr))
+		require.True(t, ShouldSkipUnmeteredOpenAIZeroUsage(raccoon, res, typedErr, nil))
+		require.True(t, ShouldSkipUnmeteredOpenAIZeroUsage(apiKey, res, typedErr, nil))
+	})
+
+	t.Run("client disconnect and context cancellation skip 0/0 usage on stream and non-stream", func(t *testing.T) {
+		for _, acc := range []*Account{raccoon, apiKey} {
+			require.True(t, ShouldSkipUnmeteredOpenAIZeroUsage(acc, &OpenAIForwardResult{Stream: true, ClientDisconnect: true}, nil, nil))
+			require.True(t, ShouldSkipUnmeteredOpenAIZeroUsage(acc, &OpenAIForwardResult{Stream: false}, nil, fmt.Errorf("context canceled")))
+			require.True(t, ShouldSkipUnmeteredOpenAIZeroUsage(acc, &OpenAIForwardResult{Stream: false}, plainErr, nil))
+			require.True(t, ShouldSkipUnmeteredOpenAIZeroUsage(acc, &OpenAIForwardResult{
+				Stream: true,
+				Usage:  OpenAIUsage{cacheCreationInputTokensPresent: true},
+			}, plainErr, nil))
+		}
+	})
+
+	t.Run("preserves billed usage, non-token units, healthy zero completions, and other account types", func(t *testing.T) {
+		require.False(t, ShouldSkipUnmeteredOpenAIZeroUsage(raccoon, nil, plainErr, nil))
+		require.False(t, ShouldSkipUnmeteredOpenAIZeroUsage(raccoon, &OpenAIForwardResult{Stream: true}, nil, nil))
+		require.False(t, ShouldSkipUnmeteredOpenAIZeroUsage(raccoon, &OpenAIForwardResult{Stream: false}, nil, nil))
+		require.False(t, ShouldSkipUnmeteredOpenAIZeroUsage(raccoon, &OpenAIForwardResult{Stream: true, Usage: OpenAIUsage{OutputTokens: 1}}, typedErr, nil))
+		require.False(t, ShouldSkipUnmeteredOpenAIZeroUsage(raccoon, &OpenAIForwardResult{Stream: true, ImageCount: 1}, plainErr, nil))
+		require.False(t, ShouldSkipUnmeteredOpenAIZeroUsage(raccoon, &OpenAIForwardResult{Stream: true, VideoCount: 1}, plainErr, nil))
+		require.False(t, ShouldSkipUnmeteredOpenAIZeroUsage(raccoon, &OpenAIForwardResult{Stream: true, SearchCount: 1}, plainErr, nil))
+		require.False(t, ShouldSkipUnmeteredOpenAIZeroUsage(raccoon, &OpenAIForwardResult{Stream: true, WebSearchCalls: 1}, plainErr, nil))
+		require.False(t, ShouldSkipUnmeteredOpenAIZeroUsage(raccoon, &OpenAIForwardResult{Stream: true, AudioUsage: &AudioUsage{}}, plainErr, nil))
+		require.False(t, ShouldSkipUnmeteredOpenAIZeroUsage(oauthAcc, &OpenAIForwardResult{Stream: true}, plainErr, nil))
+		kimiAcc := &Account{ID: 10, Platform: PlatformKimi, Type: AccountTypeAPIKey}
+		require.False(t, ShouldSkipUnmeteredOpenAIZeroUsage(kimiAcc, &OpenAIForwardResult{Stream: true, FirstTokenMs: &ms}, typedErr, nil))
+		require.False(t, (&OpenAIForwardResult{Stream: true, FirstTokenMs: &ms, VideoCount: 1}).IsUnmeteredChatReadFailure(typedErr))
+	})
+}

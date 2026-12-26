@@ -66,16 +66,19 @@ const RaccoonEmptyOutputReason GatewayFailureReason = "raccoon_empty_output"
 // release. Never replay actual thinking, an answer, a tool, a provider error,
 // or an uncertain protocol prefix into a second generation.
 func raccoonEmptyFailover(c *gin.Context, account *Account, requestID string, cause error, realOutput, disconnected bool) *UpstreamFailoverError {
-	if !account.IsRaccoon() || realOutput || disconnected || c.Request.Context().Err() != nil {
+	if c == nil || !account.IsRaccoon() || realOutput || disconnected || (c.Request != nil && c.Request.Context().Err() != nil) {
 		return nil
 	}
-	if !errors.Is(cause, errRawChatEmptyStream) && !errors.Is(cause, io.ErrUnexpectedEOF) && !errors.Is(cause, ErrOpenAIUpstreamStreamTruncated) {
+	if !errors.Is(cause, errRawChatEmptyStream) &&
+		!errors.Is(cause, io.ErrUnexpectedEOF) &&
+		!errors.Is(cause, ErrOpenAIUpstreamStreamTruncated) &&
+		!errors.Is(cause, errRawChatReadIdle) {
 		return nil
 	}
 	prefix := raccoonClientState(c).id != ""
 	// After opening a client envelope only another native bridge can resume it.
 	// A mixed-platform group may still retry freely before any marker is sent.
-	if prefix {
+	if prefix && c.Request != nil {
 		for _, p := range CompositeCandidatePlatformsFromContext(c.Request.Context()) {
 			if p != PlatformRaccoon {
 				return nil
@@ -96,6 +99,14 @@ type raccoonStreamMeter struct {
 	usage            OpenAIUsage
 	sample           raccoonOutputSample
 	upstreamEstimate int // never merge a marked projection into the provider snapshot
+}
+
+func raccoonUsageReasoningTokens(u gjson.Result) int {
+	return firstPositiveGJSONInt(
+		u.Get("completion_tokens_details.reasoning_tokens"),
+		u.Get("output_tokens_details.reasoning_tokens"),
+		u.Get("reasoning_tokens"),
+	)
 }
 
 func (m *raccoonStreamMeter) merge(payload string) string {
@@ -123,8 +134,10 @@ func (m *raccoonStreamMeter) mergeUsage(u gjson.Result) {
 		u = gjson.Parse(raw)
 	}
 	n, _ := openAIUsageFromGJSON(u)
+	uReasoning := raccoonUsageReasoningTokens(u)
+	mReasoning := raccoonUsageReasoningTokens(gjson.Parse(m.raw))
 	raw := u.Raw
-	if n == (OpenAIUsage{}) && u.Get("total_tokens").Int() == 0 && m.raw != "" {
+	if n == (OpenAIUsage{}) && u.Get("total_tokens").Int() == 0 && uReasoning == 0 && m.raw != "" {
 		raw = m.raw
 	} else {
 		set := func(k string, v int) {
@@ -151,8 +164,35 @@ func (m *raccoonStreamMeter) mergeUsage(u gjson.Result) {
 				}
 			}
 		}
-		set("prompt_tokens_details.cached_tokens", max(n.CacheReadInputTokens, m.usage.CacheReadInputTokens))
-		set("prompt_tokens_details.cache_creation_tokens", max(n.CacheCreationInputTokens, m.usage.CacheCreationInputTokens))
+		cacheRead := max(n.CacheReadInputTokens, m.usage.CacheReadInputTokens)
+		cacheCreation := max(n.CacheCreationInputTokens, m.usage.CacheCreationInputTokens)
+		set("prompt_tokens_details.cached_tokens", cacheRead)
+		set("prompt_tokens_details.cache_creation_tokens", cacheCreation)
+		if gjson.Get(raw, "prompt_tokens_details.cache_write_tokens").Exists() {
+			set("prompt_tokens_details.cache_write_tokens", cacheCreation)
+		}
+		// openAICacheReadTokensFromUsage / openAICacheCreationTokensFromUsage
+		// check input_tokens_details before prompt_tokens_details. Keep it in
+		// sync whenever present so a zeroed input_tokens_details never wipes
+		// out previously received cache counters.
+		if gjson.Get(raw, "input_tokens_details").IsObject() {
+			set("input_tokens_details.cached_tokens", cacheRead)
+			set("input_tokens_details.cache_creation_tokens", cacheCreation)
+			if gjson.Get(raw, "input_tokens_details.cache_write_tokens").Exists() {
+				set("input_tokens_details.cache_write_tokens", cacheCreation)
+			}
+		}
+		if reasoning := max(uReasoning, mReasoning); reasoning > 0 {
+			if gjson.Get(raw, "completion_tokens_details").IsObject() || (!gjson.Get(raw, "output_tokens_details").IsObject() && !gjson.Get(raw, "reasoning_tokens").Exists()) {
+				set("completion_tokens_details.reasoning_tokens", reasoning)
+			}
+			if gjson.Get(raw, "output_tokens_details").IsObject() {
+				set("output_tokens_details.reasoning_tokens", reasoning)
+			}
+			if gjson.Get(raw, "reasoning_tokens").Exists() {
+				set("reasoning_tokens", reasoning)
+			}
+		}
 	}
 	m.raw = strings.Clone(raw)
 	m.usage, _ = openAIUsageFromGJSON(gjson.Parse(raw))

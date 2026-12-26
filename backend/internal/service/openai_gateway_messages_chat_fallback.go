@@ -51,6 +51,7 @@ func (s *OpenAIGatewayService) forwardAnthropicViaRawChatCompletions(
 	}
 	applyOpenAICompatModelNormalization(&anthropicReq)
 	clientStream := anthropicReq.Stream
+	upstreamStream := clientStream || account.IsRaccoon()
 
 	// 2. Anthropic → Chat Completions (direct, no Responses intermediary)
 	chatReq, err := apicompat.AnthropicToChatCompletionsRequestWithMinOutputTokens(
@@ -83,8 +84,8 @@ func (s *OpenAIGatewayService) forwardAnthropicViaRawChatCompletions(
 	} else {
 		chatReq.ReasoningEffort = openAICompatAnthropicReasoningEffort(&anthropicReq, upstreamModel, chatReq.ReasoningEffort)
 	}
-	chatReq.Stream = clientStream
-	if clientStream {
+	chatReq.Stream = upstreamStream
+	if upstreamStream {
 		chatReq.StreamOptions = &apicompat.ChatStreamOptions{IncludeUsage: true}
 	}
 
@@ -140,6 +141,7 @@ func (s *OpenAIGatewayService) forwardAnthropicViaRawChatCompletions(
 		zap.String("billing_model", billingModel),
 		zap.String("upstream_model", upstreamModel),
 		zap.Bool("stream", clientStream),
+		zap.Bool("upstream_stream", upstreamStream),
 	)
 
 	// 3. Build and send upstream request via the shared CC pipeline
@@ -150,7 +152,11 @@ func (s *OpenAIGatewayService) forwardAnthropicViaRawChatCompletions(
 	// 发送前记录最终映射模型（端点由 sendCCUpstreamRequest 统一记录），
 	// 失败路径的错误日志才能带上真实的 account-mapped model。
 	SetOpsUpstreamModel(c, upstreamModel)
-	resp, attempt, err := s.sendCCUpstreamRequest(ctx, c, account, targetURL, chatBody, clientStream, apiKey, account.GetOpenAIUserAgent(), "")
+	if clientStream && (account.IsRaccoon() || account.IsOpenAIApiKey()) && s.cfg != nil {
+		stop := startOpenAISSEKeepalive(c, time.Duration(s.cfg.Gateway.StreamKeepaliveInterval)*time.Second)
+		defer stop()
+	}
+	resp, attempt, err := s.sendCCUpstreamRequest(ctx, c, account, targetURL, chatBody, upstreamStream, apiKey, account.GetOpenAIUserAgent(), "")
 	if err != nil {
 		return nil, err
 	}
@@ -186,15 +192,34 @@ func (s *OpenAIGatewayService) bufferChatCompletionsAsAnthropic(
 	startTime time.Time,
 ) (*OpenAIForwardResult, error) {
 	requestID := resp.Header.Get("x-request-id")
-	ccResp, usage, err := s.readCCUpstreamJSONResponse(c, resp, account, upstreamModel, writeAnthropicError)
-	if err != nil {
-		return nil, err
+	var ccResp *apicompat.ChatCompletionsResponse
+	var usage OpenAIUsage
+	var firstTokenMs *int
+	var firstDataMs *int
+	if account.IsRaccoon() {
+		buffered, err := s.readRaccoonBufferedChatResponse(c, resp, account, upstreamModel, startTime, writeAnthropicError)
+		if err != nil {
+			return nil, err
+		}
+		ccResp = buffered.Response
+		usage = buffered.Usage
+		firstTokenMs = buffered.FirstTokenMs
+		firstDataMs = buffered.FirstDataMs
+	} else {
+		var err error
+		ccResp, usage, err = s.readCCUpstreamJSONResponse(c, resp, account, upstreamModel, writeAnthropicError)
+		if err != nil {
+			return nil, err
+		}
 	}
 	clientModel := chatClientResponseModel(c, account, compositeClientModel(c.Request.Context(), originalModel))
 	anthropicResp := apicompat.ChatCompletionsResponseToAnthropic(ccResp, clientModel)
 
 	if s.responseHeaderFilter != nil {
 		responseheaders.WriteFilteredHeaders(c.Writer.Header(), resp.Header, s.responseHeaderFilter)
+	}
+	if account.IsRaccoon() {
+		c.Writer.Header().Set("Content-Type", "application/json; charset=utf-8")
 	}
 	c.JSON(http.StatusOK, anthropicResp)
 
@@ -212,6 +237,8 @@ func (s *OpenAIGatewayService) bufferChatCompletionsAsAnthropic(
 		ServiceTier:                   resolvedOpenAIUpstreamServiceTier(c, serviceTier),
 		Stream:                        false,
 		Duration:                      time.Since(startTime),
+		FirstTokenMs:                  firstTokenMs,
+		RawChatFirstDataMs:            firstDataMs,
 	}, nil
 }
 

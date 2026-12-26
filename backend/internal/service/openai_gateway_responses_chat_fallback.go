@@ -51,6 +51,7 @@ func (s *OpenAIGatewayService) forwardResponsesViaRawChatCompletions(
 	}
 
 	clientStream := responsesReq.Stream
+	upstreamStream := clientStream || account.IsRaccoon()
 	// custom 工具（如 codex 的 exec）降级为 function 工具转发，回程需按名字还原为
 	// custom_tool_call 项，先记下名字集合；tool_search 工具同理，回程还原为
 	// tool_search_call 项；namespace 子工具（如 MCP 工具）摊平转发，回程按映射还原
@@ -110,7 +111,8 @@ func (s *OpenAIGatewayService) forwardResponsesViaRawChatCompletions(
 		chatReq.Temperature = nil
 		chatReq.TopP = nil
 	}
-	if clientStream {
+	chatReq.Stream = upstreamStream
+	if upstreamStream {
 		chatReq.StreamOptions = &apicompat.ChatStreamOptions{IncludeUsage: true}
 	}
 
@@ -146,6 +148,7 @@ func (s *OpenAIGatewayService) forwardResponsesViaRawChatCompletions(
 		zap.String("billing_model", billingModel),
 		zap.String("upstream_model", upstreamModel),
 		zap.Bool("stream", clientStream),
+		zap.Bool("upstream_stream", upstreamStream),
 	)
 	SetOpsUpstreamModel(c, upstreamModel)
 
@@ -154,7 +157,11 @@ func (s *OpenAIGatewayService) forwardResponsesViaRawChatCompletions(
 	if err != nil {
 		return nil, err
 	}
-	resp, attempt, err := s.sendCCUpstreamRequest(ctx, c, account, targetURL, chatBody, clientStream, apiKey, account.GetOpenAIUserAgent(), "")
+	if clientStream && (account.IsRaccoon() || account.IsOpenAIApiKey()) && s.cfg != nil {
+		stop := startOpenAISSEKeepalive(c, time.Duration(s.cfg.Gateway.StreamKeepaliveInterval)*time.Second)
+		defer stop()
+	}
+	resp, attempt, err := s.sendCCUpstreamRequest(ctx, c, account, targetURL, chatBody, upstreamStream, apiKey, account.GetOpenAIUserAgent(), "")
 	if err != nil {
 		return nil, err
 	}
@@ -164,6 +171,9 @@ func (s *OpenAIGatewayService) forwardResponsesViaRawChatCompletions(
 		respBody, upstreamMsg := s.readOpenAIUpstreamError(resp)
 		if foErr := s.failoverOpenAIUpstreamHTTPError(ctx, c, attempt, resp, respBody, upstreamMsg, upstreamModel); foErr != nil {
 			return nil, foErr
+		}
+		if clientStream && StopOpenAICompactSSEKeepaliveCommitted(c) {
+			return s.handleCompatErrorResponse(resp, c, account, writeOpenAIResponsesFallbackError, billingModel)
 		}
 		return s.handleErrorResponse(ctx, resp, c, account, chatBody, billingModel)
 	}
@@ -190,9 +200,25 @@ func (s *OpenAIGatewayService) bufferChatCompletionsAsResponses(
 	startTime time.Time,
 ) (*OpenAIForwardResult, error) {
 	requestID := resp.Header.Get("x-request-id")
-	ccResp, usage, err := s.readCCUpstreamJSONResponse(c, resp, account, upstreamModel, writeOpenAIResponsesFallbackError)
-	if err != nil {
-		return nil, err
+	var ccResp *apicompat.ChatCompletionsResponse
+	var usage OpenAIUsage
+	var firstTokenMs *int
+	var firstDataMs *int
+	if account.IsRaccoon() {
+		buffered, err := s.readRaccoonBufferedChatResponse(c, resp, account, upstreamModel, startTime, writeOpenAIResponsesFallbackError)
+		if err != nil {
+			return nil, err
+		}
+		ccResp = buffered.Response
+		usage = buffered.Usage
+		firstTokenMs = buffered.FirstTokenMs
+		firstDataMs = buffered.FirstDataMs
+	} else {
+		var err error
+		ccResp, usage, err = s.readCCUpstreamJSONResponse(c, resp, account, upstreamModel, writeOpenAIResponsesFallbackError)
+		if err != nil {
+			return nil, err
+		}
 	}
 	clientModel := chatClientResponseModel(c, account, originalModel)
 	responsesResp := apicompat.ChatCompletionsResponseToResponses(ccResp, clientModel, customTools, functionTools, toolSearch, namespaceTools)
@@ -200,6 +226,9 @@ func (s *OpenAIGatewayService) bufferChatCompletionsAsResponses(
 
 	if s.responseHeaderFilter != nil {
 		responseheaders.WriteFilteredHeaders(c.Writer.Header(), resp.Header, s.responseHeaderFilter)
+	}
+	if account.IsRaccoon() {
+		c.Writer.Header().Set("Content-Type", "application/json; charset=utf-8")
 	}
 	c.JSON(http.StatusOK, responsesResp)
 
@@ -217,6 +246,8 @@ func (s *OpenAIGatewayService) bufferChatCompletionsAsResponses(
 		ServiceTier:                   resolvedOpenAIUpstreamServiceTier(c, serviceTier),
 		Stream:                        false,
 		Duration:                      time.Since(startTime),
+		FirstTokenMs:                  firstTokenMs,
+		RawChatFirstDataMs:            firstDataMs,
 	}, nil
 }
 

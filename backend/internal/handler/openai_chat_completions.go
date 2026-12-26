@@ -173,6 +173,8 @@ func (h *OpenAIGatewayHandler) ChatCompletions(c *gin.Context) {
 	failedAccountIDs := make(map[int64]struct{})
 	sameAccountRetryCount := make(map[int64]int)
 	var lastFailoverErr *service.UpstreamFailoverError
+	var lastRaccoonEmptyAccountID int64
+	raccoonSingleAccountEmptyRetried := false
 	var oauth429FailoverState service.OpenAIOAuth429FailoverState
 
 	// 分组利润控制：chat completions 文本入口请求级装门并固定 pricingAt。
@@ -212,11 +214,17 @@ func (h *OpenAIGatewayHandler) ChatCompletions(c *gin.Context) {
 				reqLog.Info("openai_chat_completions.account_select_aborted_client_disconnected", zap.Error(err))
 				return
 			}
+			if retrySingleAccountRaccoonEmptyOutput(c.Request.Context(), failedAccountIDs, lastFailoverErr, lastRaccoonEmptyAccountID, &raccoonSingleAccountEmptyRetried) {
+				reqLog.Warn("openai_chat_completions.raccoon_single_account_empty_retry",
+					zap.Int64("account_id", lastRaccoonEmptyAccountID),
+				)
+				continue
+			}
 			reqLog.Warn("openai_chat_completions.account_select_failed",
 				zap.Error(openAICompatibleSelectionErrorForLog(err, requestPlatform)),
 				zap.Int("excluded_account_count", len(failedAccountIDs)),
 			)
-			if len(failedAccountIDs) == 0 {
+			if len(failedAccountIDs) == 0 && !raccoonSingleAccountEmptyRetried {
 				cls := classifyOpenAICompatibleNoAccountErrorFromGin(c, h.gatewayService, apiKey, reqModel, reqModel)
 				cls = classifySelectionFailureError(err, cls)
 				if !cls.ModelNotFound {
@@ -368,15 +376,11 @@ func (h *OpenAIGatewayHandler) ChatCompletions(c *gin.Context) {
 		if err == nil && result != nil && result.FirstTokenMs != nil {
 			service.SetOpsLatencyMs(c, service.OpsTimeToFirstTokenMsKey, int64(*result.FirstTokenMs))
 		}
+		forwardErr := err
 		// #5148 对齐：错误返回携带的部分 result（流中断前上游已计量的 usage）照常
 		// 入账；failover 错误恒定 result=nil，不会重复计费。
 		submitChatUsage := func(res *service.OpenAIForwardResult) {
-			if res == nil {
-				return
-			}
-			// Partial replies with no provider metering still have a useful TTFT
-			// for Ops, but must not become successful 0/0 ledger entries.
-			if res.Stream && (account.IsRaccoon() || account.IsOpenAIApiKey()) && res.ImageCount == 0 && res.Usage == (service.OpenAIUsage{}) && (err != nil || res.ClientDisconnect || c.Request.Context().Err() != nil) {
+			if res == nil || service.ShouldSkipUnmeteredOpenAIZeroUsage(account, res, forwardErr, requestContextErr(c)) {
 				return
 			}
 			stampOpenAIRequestedReasoningEffort(res, c)
@@ -481,6 +485,11 @@ func (h *OpenAIGatewayHandler) ChatCompletions(c *gin.Context) {
 					h.gatewayService.RecordOpenAIAccountSwitch()
 					failedAccountIDs[account.ID] = struct{}{}
 					lastFailoverErr = failoverErr
+					if failoverErr.Reason == service.RaccoonEmptyOutputReason {
+						lastRaccoonEmptyAccountID = account.ID
+					} else {
+						lastRaccoonEmptyAccountID = 0
+					}
 					if switchCount >= maxAccountSwitches {
 						h.handleFailoverExhausted(c, failoverErr, streamStarted)
 						return

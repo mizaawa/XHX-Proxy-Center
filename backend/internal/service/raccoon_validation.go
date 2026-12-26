@@ -16,21 +16,77 @@ var errRaccoonToolArguments = errors.New("invalid or incomplete Raccoon tool arg
 
 var errRaccoonEmptyCompletion = fmt.Errorf("empty Raccoon completion: %w", errRawChatEmptyStream)
 
-// Role, empty reasoning placeholders, heartbeats and accounting frames are not
-// model output. Accept genuine reasoning, refusals and tool-only completions.
-func chatMessageHasOutput(message gjson.Result) bool {
-	for _, field := range []string{"reasoning_content", "reasoning", "thinking", "reasoning_summary", "refusal"} {
-		if value := message.Get(field); value.Type == gjson.String && value.String() != "" {
+var raccoonReasoningStringFields = []string{
+	"reasoning_content",
+	"reasoning",
+	"thinking",
+	"thought",
+	"thinking_content",
+	"reasoning_summary",
+}
+
+func raccoonReasoningDetailsText(details gjson.Result) string {
+	if details.Type == gjson.String {
+		return details.Str
+	}
+	if !details.IsArray() {
+		return ""
+	}
+	var b strings.Builder
+	details.ForEach(func(_, item gjson.Result) bool {
+		switch {
+		case item.Type == gjson.String:
+			_, _ = b.WriteString(item.Str)
+		case item.IsObject():
+			if text := item.Get("text"); text.Type == gjson.String && text.Str != "" {
+				_, _ = b.WriteString(text.Str)
+			} else if summary := item.Get("summary"); summary.Type == gjson.String && summary.Str != "" {
+				_, _ = b.WriteString(summary.Str)
+			}
+		}
+		return true
+	})
+	return b.String()
+}
+
+func chatMessageReasoningText(message gjson.Result) string {
+	for _, field := range raccoonReasoningStringFields {
+		if value := message.Get(field); value.Type == gjson.String && value.Str != "" {
+			return value.Str
+		}
+	}
+	return raccoonReasoningDetailsText(message.Get("reasoning_details"))
+}
+
+func chatMessageHasVisibleReasoning(message gjson.Result) bool {
+	for _, field := range raccoonReasoningStringFields {
+		if value := message.Get(field); value.Type == gjson.String && strings.TrimSpace(value.Str) != "" {
 			return true
 		}
 	}
-	content := message.Get("content")
-	if content.Type == gjson.String && content.String() != "" {
+	return strings.TrimSpace(raccoonReasoningDetailsText(message.Get("reasoning_details"))) != ""
+}
+
+// Role, empty reasoning placeholders, heartbeats and accounting frames are not
+// model output. Accept genuine reasoning, refusals and tool-only completions.
+func chatMessageHasOutput(message gjson.Result) bool {
+	if chatMessageReasoningText(message) != "" {
 		return true
 	}
-	for _, part := range content.Array() {
-		if part.Get("text").String() != "" || part.Get("refusal").String() != "" {
-			return true
+	if refusal := message.Get("refusal"); refusal.Type == gjson.String && refusal.Str != "" {
+		return true
+	}
+	content := message.Get("content")
+	if content.Type == gjson.String && content.Str != "" {
+		return true
+	}
+	if content.IsArray() {
+		for _, part := range content.Array() {
+			if (part.Get("text").Type == gjson.String && part.Get("text").Str != "") ||
+				(part.Get("output_text").Type == gjson.String && part.Get("output_text").Str != "") ||
+				(part.Get("refusal").Type == gjson.String && part.Get("refusal").Str != "") {
+				return true
+			}
 		}
 	}
 	return chatMessageHasNonTextReply(message)
@@ -60,7 +116,7 @@ func chatMessageReply(message gjson.Result) (visibleText, reply bool) {
 	}
 	if content.IsArray() {
 		for _, part := range content.Array() {
-			if visible(part.Get("text")) || visible(part.Get("refusal")) {
+			if visible(part.Get("text")) || visible(part.Get("output_text")) || visible(part.Get("refusal")) {
 				return true, true
 			}
 		}
@@ -92,11 +148,8 @@ func chatPayloadHasOutput(payload string) bool {
 // model reasoning delta. Share the same predicate for validation and dispatch.
 func raccoonPayloadHasReasoning(payload string) bool {
 	for _, choice := range gjson.Get(payload, "choices").Array() {
-		delta := choice.Get("delta")
-		for _, key := range []string{"reasoning_content", "reasoning", "thinking", "reasoning_summary"} {
-			if v := delta.Get(key); v.Type == gjson.String && strings.TrimSpace(v.Str) != "" {
-				return true
-			}
+		if chatMessageHasVisibleReasoning(choice.Get("delta")) {
+			return true
 		}
 	}
 	return false
@@ -105,7 +158,12 @@ func raccoonPayloadHasReasoning(payload string) bool {
 // Preserve provider reasoning, but do not manufacture a reasoning token for a
 // start notification. Its client-visible text marker is emitted separately.
 func normalizeRaccoonThinking(payload string) string {
-	if !strings.Contains(payload, `"thinking"`) && !strings.Contains(payload, `"reasoning"`) && !strings.Contains(payload, `"reasoning_summary"`) {
+	if !strings.Contains(payload, `"thinking"`) &&
+		!strings.Contains(payload, `"reasoning"`) &&
+		!strings.Contains(payload, `"thought"`) &&
+		!strings.Contains(payload, `"thinking_content"`) &&
+		!strings.Contains(payload, `"reasoning_summary"`) &&
+		!strings.Contains(payload, `"reasoning_details"`) {
 		return payload
 	}
 	for i, choice := range gjson.Get(payload, "choices").Array() {
@@ -113,12 +171,19 @@ func normalizeRaccoonThinking(payload string) string {
 		if !d.IsObject() || d.Get("reasoning_content").Str != "" {
 			continue
 		}
-		for _, key := range []string{"reasoning", "thinking", "reasoning_summary"} {
+		text := ""
+		for _, key := range []string{"reasoning", "thinking", "thought", "thinking_content", "reasoning_summary"} {
 			if v := d.Get(key); v.Type == gjson.String && v.Str != "" {
-				if fixed, e := sjson.Set(payload, "choices."+strconv.Itoa(i)+".delta.reasoning_content", v.Str); e == nil {
-					payload = fixed
-				}
+				text = v.Str
 				break
+			}
+		}
+		if text == "" {
+			text = raccoonReasoningDetailsText(d.Get("reasoning_details"))
+		}
+		if text != "" {
+			if fixed, e := sjson.Set(payload, "choices."+strconv.Itoa(i)+".delta.reasoning_content", text); e == nil {
+				payload = fixed
 			}
 		}
 	}
@@ -133,8 +198,19 @@ type raccoonStreamValidator struct {
 	tools                                     map[[2]int]*raccoonToolParts
 	finished                                  map[int]bool
 	bytes                                     int
+	sawAnyDelta                               bool
 	sawOutput, meteredOutput, explicitNonStop bool
 	sawReply, sawVisibleText                  bool
+}
+
+type raccoonValidatorDelta struct {
+	ToolCalls []apicompat.ChatToolCall `json:"tool_calls"`
+}
+
+type raccoonValidatorChoice struct {
+	Index        int                   `json:"index"`
+	Delta        raccoonValidatorDelta `json:"delta"`
+	FinishReason *string               `json:"finish_reason"`
 }
 
 func raccoonValidToolArguments(raw string) bool {
@@ -152,9 +228,10 @@ func (v *raccoonStreamValidator) observe(payload string) error {
 		return v.finish()
 	}
 	var chunk *struct {
-		apicompat.ChatCompletionsChunk
-		Error json.RawMessage `json:"error"`
-		Type  string          `json:"type"`
+		Choices []raccoonValidatorChoice `json:"choices"`
+		Usage   json.RawMessage          `json:"usage"`
+		Error   json.RawMessage          `json:"error"`
+		Type    string                   `json:"type"`
 	}
 	if json.Unmarshal([]byte(payload), &chunk) != nil || chunk == nil {
 		return errors.New("invalid Raccoon stream chunk")
@@ -166,9 +243,12 @@ func (v *raccoonStreamValidator) observe(payload string) error {
 		v.tools = make(map[[2]int]*raccoonToolParts)
 		v.finished = make(map[int]bool)
 	}
-	if !v.meteredOutput && chunk.Usage != nil {
+	if !v.meteredOutput && len(chunk.Usage) != 0 && string(chunk.Usage) != "null" {
 		u, _ := openAIUsageFromGJSON(gjson.Get(payload, "usage"))
 		v.meteredOutput = u.OutputTokens > 0
+	}
+	if !v.sawAnyDelta {
+		v.sawAnyDelta = chatPayloadHasOutput(payload)
 	}
 	if !v.sawVisibleText {
 		text, reply := chatPayloadReply(payload)

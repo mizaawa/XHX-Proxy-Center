@@ -484,6 +484,110 @@ func parseAnthropicSSEField(line, field string) (string, bool) {
 	return strings.TrimSpace(strings.TrimPrefix(line, prefix)), true
 }
 
+// anthropicBufferedTTFT tracks time-to-first-token for buffered Anthropic SSE
+// streams. Leading pings, SSE comments, and stream errors are ignored; the
+// first real model output event records firstTokenMs, with fallback to the
+// first block start or non-ping event when the stream completes with output
+// tokens.
+type anthropicBufferedTTFT struct {
+	firstTokenMs      *int
+	firstBlockStartMs *int
+	firstNonPingMs    *int
+}
+
+func (t *anthropicBufferedTTFT) observe(eventType string, event *apicompat.AnthropicStreamEvent, startTime time.Time) {
+	if event == nil || (t.firstTokenMs != nil && t.firstNonPingMs != nil) {
+		return
+	}
+	trimmedEventType := strings.TrimSpace(eventType)
+	typ := strings.TrimSpace(event.Type)
+	if typ == "" {
+		typ = trimmedEventType
+	}
+	if strings.EqualFold(typ, "ping") || strings.EqualFold(trimmedEventType, "ping") ||
+		strings.EqualFold(typ, "error") || strings.EqualFold(trimmedEventType, "error") {
+		return
+	}
+	elapsed := int(time.Since(startTime).Milliseconds())
+	if t.firstNonPingMs == nil {
+		ms := elapsed
+		t.firstNonPingMs = &ms
+	}
+	if t.firstTokenMs != nil {
+		return
+	}
+	switch typ {
+	case "message_start":
+		if event.Message != nil {
+			for _, block := range event.Message.Content {
+				if anthropicContentBlockHasOutput(block) {
+					ms := elapsed
+					t.firstTokenMs = &ms
+					break
+				}
+			}
+		}
+	case "content_block_start":
+		if t.firstBlockStartMs == nil {
+			ms := elapsed
+			t.firstBlockStartMs = &ms
+		}
+		if event.ContentBlock != nil && anthropicContentBlockHasOutput(*event.ContentBlock) {
+			ms := elapsed
+			t.firstTokenMs = &ms
+		}
+	case "content_block_delta":
+		if event.Delta != nil && anthropicDeltaHasOutput(*event.Delta) {
+			ms := elapsed
+			t.firstTokenMs = &ms
+		}
+	}
+}
+
+func (t *anthropicBufferedTTFT) resolve(usage ClaudeUsage) *int {
+	if t.firstTokenMs != nil {
+		return t.firstTokenMs
+	}
+	outTokens, _ := usage.clientOutputTokens()
+	if outTokens <= 0 {
+		return nil
+	}
+	if t.firstBlockStartMs != nil {
+		return t.firstBlockStartMs
+	}
+	return t.firstNonPingMs
+}
+
+func anthropicContentBlockHasOutput(block apicompat.AnthropicContentBlock) bool {
+	switch block.Type {
+	case "text":
+		return block.Text != ""
+	case "thinking":
+		return block.Thinking != "" || block.Signature != ""
+	case "redacted_thinking":
+		return block.Data != ""
+	case "tool_use", "server_tool_use":
+		return block.Name != "" || block.ID != "" || len(bytes.TrimSpace(block.Input)) > 0
+	default:
+		return strings.TrimSpace(block.Type) != ""
+	}
+}
+
+func anthropicDeltaHasOutput(delta apicompat.AnthropicDelta) bool {
+	switch delta.Type {
+	case "text_delta":
+		return delta.Text != ""
+	case "thinking_delta":
+		return delta.Thinking != ""
+	case "input_json_delta":
+		return delta.PartialJSON != ""
+	case "signature_delta":
+		return delta.Signature != ""
+	default:
+		return strings.TrimSpace(delta.Type) != ""
+	}
+}
+
 // handleResponsesBufferedStreamingResponse reads all Anthropic SSE events from
 // the upstream streaming response, assembles them into a complete Anthropic
 // response, converts to Responses API JSON format, and writes it to the client.
@@ -510,6 +614,7 @@ func (s *GatewayService) handleResponsesBufferedStreamingResponse(
 	// Accumulate the final Anthropic response from streaming events
 	var finalResp *apicompat.AnthropicResponse
 	var usage ClaudeUsage
+	var ttft anthropicBufferedTTFT
 	streamStatus := &anthropicCompatStream{body: resp.Body}
 
 	for scanner.Scan() {
@@ -544,6 +649,7 @@ func (s *GatewayService) handleResponsesBufferedStreamingResponse(
 		if streamStatus.upstreamErrType != "" {
 			break
 		}
+		ttft.observe(eventType, &event, startTime)
 
 		// message_start carries the initial response structure
 		if event.Type == "message_start" && event.Message != nil {
@@ -601,7 +707,8 @@ func (s *GatewayService) handleResponsesBufferedStreamingResponse(
 			UpstreamResponseServiceTier:   observer.ServiceTier(),
 			RequestID:                     requestID, UpstreamHeaders: resp.Header, Usage: usage,
 			Model: originalModel, UpstreamModel: mappedModel, ReasoningEffort: reasoningEffort,
-			Duration: time.Since(startTime),
+			Duration:     time.Since(startTime),
+			FirstTokenMs: ttft.firstTokenMs,
 		}, failure.err
 	}
 
@@ -652,6 +759,7 @@ func (s *GatewayService) handleResponsesBufferedStreamingResponse(
 		ReasoningEffort:               reasoningEffort,
 		Stream:                        false,
 		Duration:                      time.Since(startTime),
+		FirstTokenMs:                  ttft.resolve(usage),
 	}, nil
 }
 

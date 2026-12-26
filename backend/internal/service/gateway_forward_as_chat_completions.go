@@ -301,13 +301,15 @@ func (s *GatewayService) handleCCBufferedFromAnthropic(
 
 	var finalResp *apicompat.AnthropicResponse
 	var usage ClaudeUsage
+	var ttft anthropicBufferedTTFT
 	streamStatus := &anthropicCompatStream{body: resp.Body}
 
 	for scanner.Scan() {
 		line := scanner.Text()
 		// SSE 规范允许 `event:xxx`（冒号后无空格）：Kimi 等 Anthropic 兼容上游
 		// 返回紧凑格式，严格匹配 "event: " 会丢弃全部事件（#4653 同根因）。
-		if _, ok := extractOpenAISSEEventLine(line); !ok {
+		eventType, ok := extractOpenAISSEEventLine(line)
+		if !ok {
 			continue
 		}
 
@@ -329,6 +331,7 @@ func (s *GatewayService) handleCCBufferedFromAnthropic(
 		if streamStatus.upstreamErrType != "" {
 			break
 		}
+		ttft.observe(eventType, &event, startTime)
 
 		// message_start carries the initial response structure and cache usage
 		if event.Type == "message_start" && event.Message != nil {
@@ -382,7 +385,8 @@ func (s *GatewayService) handleCCBufferedFromAnthropic(
 			UpstreamResponseServiceTier:   observer.ServiceTier(),
 			RequestID:                     requestID, UpstreamHeaders: resp.Header, Usage: usage,
 			Model: originalModel, UpstreamModel: mappedModel, ReasoningEffort: reasoningEffort,
-			Duration: time.Since(startTime),
+			Duration:     time.Since(startTime),
+			FirstTokenMs: ttft.firstTokenMs,
 		}, failure.err
 	}
 
@@ -428,6 +432,7 @@ func (s *GatewayService) handleCCBufferedFromAnthropic(
 		ReasoningEffort:               reasoningEffort,
 		Stream:                        false,
 		Duration:                      time.Since(startTime),
+		FirstTokenMs:                  ttft.resolve(usage),
 	}, nil
 }
 

@@ -432,3 +432,53 @@ func TestRaccoonConversionAndAdminOutcomes(t *testing.T) {
 	_, _, validationErr := prepareRaccoonClientJSON(bad, "m")
 	require.ErrorIs(t, validationErr, errRawChatEmptyStream)
 }
+
+func TestIsOpenAIChatUsageOnlyStreamChunkVariants(t *testing.T) {
+	require.True(t, isOpenAIChatUsageOnlyStreamChunk(`{"choices":[],"usage":{"prompt_tokens":1,"completion_tokens":2}}`))
+	require.True(t, isOpenAIChatUsageOnlyStreamChunk(`{"usage":{"prompt_tokens":1,"completion_tokens":2}}`))
+	require.True(t, isOpenAIChatUsageOnlyStreamChunk(`{"choices":null,"usage":{"prompt_tokens":1,"completion_tokens":2}}`))
+	require.False(t, isOpenAIChatUsageOnlyStreamChunk(`{"choices":[],"usage":null}`))
+	require.False(t, isOpenAIChatUsageOnlyStreamChunk(`{"choices":[{"index":0}],"usage":{"prompt_tokens":1,"completion_tokens":2}}`))
+	require.False(t, isOpenAIChatUsageOnlyStreamChunk(`{"choices":[]}`))
+	require.False(t, isOpenAIChatUsageOnlyStreamChunk(``))
+}
+
+func TestRawChatStreamPartialReconcileTotalOnError(t *testing.T) {
+	for _, tc := range []struct {
+		name, usage string
+		wantOut     int
+	}{
+		{"total_minus_input", `{"prompt_tokens":100,"total_tokens":140}`, 40},
+		{"reasoning_tokens", `{"prompt_tokens":100,"completion_tokens":0,"completion_tokens_details":{"reasoning_tokens":35}}`, 35},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			wire := `data: {"choices":[{"index":0,"delta":{"reasoning_content":"step"}}],"usage":` + tc.usage + "}\n\n"
+			resp := racoonSSE(wire)
+			resp.Body = &openAIChatStreamReadErrorCloser{payload: []byte(wire), err: io.ErrUnexpectedEOF}
+			w := httptest.NewRecorder()
+			c, _ := gin.CreateTestContext(w)
+			c.Request = httptest.NewRequest("POST", "/v1/chat/completions", nil)
+			svc := &OpenAIGatewayService{cfg: rawChatCompletionsTestConfig()}
+			res, err := svc.streamRawChatCompletions(c, resp, raccoonTestAccount(), "m", "m", "m", nil, nil, time.Now(), 64)
+			require.Error(t, err)
+			require.NotNil(t, res)
+			require.Equal(t, 100, res.Usage.InputTokens)
+			require.Equal(t, tc.wantOut, res.Usage.OutputTokens)
+		})
+	}
+}
+
+func TestRawChatOpenAIAPIKeyMonotonicUsageMerge(t *testing.T) {
+	wire := `data: {"choices":[{"index":0,"delta":{"content":"hi"}}],"usage":{"prompt_tokens":50,"completion_tokens":0}}` + "\n\n" +
+		`data: {"choices":[{"index":0,"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":0,"completion_tokens":12}}` + "\n\n" +
+		"data: [DONE]\n\n"
+	w := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(w)
+	c.Request = httptest.NewRequest("POST", "/v1/chat/completions", nil)
+	svc := &OpenAIGatewayService{cfg: rawChatCompletionsTestConfig()}
+	res, err := svc.streamRawChatCompletions(c, racoonSSE(wire), rawChatCompletionsTestAccount(), "m", "m", "m", nil, nil, time.Now(), 64)
+	require.NoError(t, err)
+	require.NotNil(t, res)
+	require.Equal(t, 50, res.Usage.InputTokens)
+	require.Equal(t, 12, res.Usage.OutputTokens)
+}

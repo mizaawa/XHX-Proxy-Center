@@ -126,6 +126,7 @@ func NewGatewayHandler(
 // Messages handles Claude API compatible messages endpoint
 // POST /v1/messages
 func (h *GatewayHandler) Messages(c *gin.Context) {
+	requestStart := time.Now()
 	// 从context获取apiKey和user（ApiKeyAuth中间件已设置）
 	apiKey, ok := middleware2.GetAPIKeyFromContext(c)
 	if !ok {
@@ -699,6 +700,8 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 	for {
 		fs := NewFailoverState(h.maxAccountSwitches, hasBoundSession)
 		var lastPolicyFailure compositePoolAttemptPolicyFailure
+		var lastRaccoonEmptyAccountID int64
+		raccoonSingleAccountEmptyRetried := false
 		retryWithFallback := false
 		schedAPIKey := currentAPIKey
 		schedChannelMapping := channelMapping
@@ -727,13 +730,15 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 					selectCtx = maskedCtx
 				}
 			}
+			selectionStart := time.Now()
 			selection, err := h.gatewayService.SelectAccountWithLoadAwareness(selectCtx, schedAPIKey.GroupID, sessionKey, schedReqModel, fs.FailedAccountIDs, parsedReq.MetadataUserID, subject.UserID)
+			selectionMs := time.Since(selectionStart).Milliseconds()
 			if err != nil {
 				if failoverClientGone(c) {
 					reqLog.Info("gateway.account_select_aborted_client_disconnected", zap.Error(err))
 					return
 				}
-				if len(fs.FailedAccountIDs) == 0 {
+				if len(fs.FailedAccountIDs) == 0 && !raccoonSingleAccountEmptyRetried {
 					cls := classifyNoAccountErrorFromGin(c, h.gatewayService, currentAPIKey, reqModel, reqModel, platform)
 					if !cls.ModelNotFound {
 						markOpsRoutingCapacityLimitedIfNoAvailable(c, err)
@@ -763,6 +768,10 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 					failoverClientGone(c)
 					return
 				default: // FailoverExhausted
+					if retrySingleAccountRaccoonEmptyOutput(c.Request.Context(), fs.FailedAccountIDs, fs.LastFailoverErr, lastRaccoonEmptyAccountID, &raccoonSingleAccountEmptyRetried) {
+						reqLog.Warn("gateway.raccoon_single_account_empty_retry", zap.Int64("account_id", lastRaccoonEmptyAccountID))
+						continue
+					}
 					if fs.LastFailoverErr != nil {
 						h.handleFailoverExhausted(c, fs.LastFailoverErr, platform, streamStarted)
 					} else if lastPolicyFailure.denied() {
@@ -897,6 +906,7 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 			}
 
 			// 3. 获取账号并发槽位
+			slotStart := time.Now()
 			accountReleaseFunc := selection.ReleaseFunc
 			if !selection.Acquired {
 				if selection.WaitPlan == nil {
@@ -948,6 +958,7 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 				// Slot acquired: no longer waiting in queue.
 				releaseWait()
 			}
+			slotMs := time.Since(slotStart).Milliseconds()
 			// 终检与准入后绑定使用选号结果携带的门（见 responses 同名注释）。
 			admissionCtx := service.ContextWithSelectionProfitGate(c.Request.Context(), selection)
 			latest, vetoed, reason := h.gatewayService.GatewayProfitControlVetoLatest(admissionCtx, account)
@@ -1083,8 +1094,9 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 				attemptedAccountIDs = append(attemptedAccountIDs, account.ID)
 			}
 			canCrossFamilyDispatch := compositeOrPoolDispatchActive(isPoolRequest, schedAPIKey)
-			// 记录 Forward 前已写入字节数，Forward 后若增加则说明 SSE 内容已发，禁止 failover
-			writerSizeBeforeForward := c.Writer.Size()
+			forwardStart := time.Now()
+			// 记录 Forward 前已写入字节数（排除非语义心跳），Forward 后若增加则说明 SSE 内容已发，禁止 failover
+			writerSizeBeforeForward := service.OpenAICompactKeepaliveAdjustedWrittenSize(c)
 			if account.Platform == service.PlatformAntigravity && account.Type != service.AccountTypeAPIKey {
 				result, err = h.antigravityGatewayService.Forward(requestCtx, c, account, attemptBody, hasBoundSession)
 			} else if canCrossFamilyDispatch && account.Platform == service.PlatformGemini {
@@ -1101,6 +1113,9 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 				// failover 错误信封都由该链完成，错误信封已是 Anthropic 风格，不再二次包装。
 				// promptCacheKey 传 ""（内部按 cache_control / metadata 会话种子兜底）；
 				// defaultMappedModel 与 OpenAI handler Messages 路径同源。
+				if account.IsRaccoon() {
+					service.BeginRaccoonDispatchTiming(c, forwardStart, reqStream)
+				}
 				openAIResult, delegateErr := h.openAIGatewayService.ForwardAsAnthropic(
 					requestCtx, c, account, attemptBody, "",
 					strings.TrimSpace(resolveOpenAIMessagesDispatchMappedModel(c, schedAPIKey, reqModel)))
@@ -1123,9 +1138,11 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 				accountReleaseFunc()
 			}
 			if delegated {
+				observeDelegatedOpenAIForwardTiming(c, reqLog, account, fs.SwitchCount, len(attemptBody), selectionMs, slotMs, requestStart, forwardStart, delegatedResult, err)
 				h.recordDelegatedCyberPolicyIfMarked(c, currentAPIKey, account, currentSubscription, reqModel, err != nil, attemptBody, clientRequestedUsageFields(c, billingChannelMapping, reqModel, ""))
 			}
 
+			forwardErr := err
 			// 提交 usage 记录。成功路径与"流中断但 Forward 已观测到 usage 的部分结果"
 			// 错误路径共用：后者若不入账，上游已计量的请求会完全漏记漏计费（#5148）。
 			submitForwardUsage := func(result *service.ForwardResult) {
@@ -1136,6 +1153,7 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 					}
 					h.submitDelegatedOpenAIUsage(c, delegatedOpenAIUsage{
 						Result:             delegatedResult,
+						ForwardErr:         forwardErr,
 						APIKey:             currentAPIKey,
 						Account:            account,
 						Subscription:       currentSubscription,
@@ -1276,9 +1294,17 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 				var failoverErr *service.UpstreamFailoverError
 				if errors.As(err, &failoverErr) {
 					// 流式内容已写入客户端，无法撤销，禁止 failover 以防止流拼接腐化
-					if c.Writer.Size() != writerSizeBeforeForward {
+					if !compositePoolForwardMayFailover(c, delegated, account, writerSizeBeforeForward, failoverErr) {
 						h.handleFailoverExhausted(c, failoverErr, account.Platform, true)
 						return
+					}
+					if c.Writer.Written() {
+						streamStarted = true
+					}
+					if failoverErr.Reason == service.RaccoonEmptyOutputReason {
+						lastRaccoonEmptyAccountID = account.ID
+					} else {
+						lastRaccoonEmptyAccountID = 0
 					}
 					action := fs.HandleFailoverError(c.Request.Context(), h.gatewayService, account.ID, account.Platform, account.GetPoolModeRetryCount(), failoverErr)
 					switch action {

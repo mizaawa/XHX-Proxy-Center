@@ -83,6 +83,7 @@ func (s *OpenAIGatewayService) forwardAsRawChatCompletionsWithStartTime(
 		return nil, fmt.Errorf("missing model in request")
 	}
 	clientStream := gjson.GetBytes(body, "stream").Bool()
+	upstreamStream := clientStream || account.IsRaccoon()
 
 	// 2. Resolve model mapping (same as ForwardAsChatCompletions)
 	billingModel := resolveOpenAIForwardModel(account, originalModel, defaultMappedModel)
@@ -170,7 +171,14 @@ func (s *OpenAIGatewayService) forwardAsRawChatCompletionsWithStartTime(
 		}
 	}
 
-	if clientStream {
+	if upstreamStream {
+		if !clientStream {
+			var streamSetErr error
+			upstreamBody, streamSetErr = sjson.SetBytes(upstreamBody, "stream", true)
+			if streamSetErr != nil {
+				return nil, fmt.Errorf("enable upstream stream: %w", streamSetErr)
+			}
+		}
 		var usageErr error
 		upstreamBody, usageErr = ensureOpenAIChatStreamUsage(upstreamBody)
 		if usageErr != nil {
@@ -200,6 +208,7 @@ func (s *OpenAIGatewayService) forwardAsRawChatCompletionsWithStartTime(
 		zap.String("billing_model", billingModel),
 		zap.String("upstream_model", upstreamModel),
 		zap.Bool("stream", clientStream),
+		zap.Bool("upstream_stream", upstreamStream),
 	)
 
 	// 5. Build and send upstream request via the shared CC pipeline
@@ -231,7 +240,7 @@ func (s *OpenAIGatewayService) forwardAsRawChatCompletionsWithStartTime(
 		stop := startOpenAISSEKeepalive(c, time.Duration(s.cfg.Gateway.StreamKeepaliveInterval)*time.Second)
 		defer stop()
 	}
-	resp, attempt, err := s.sendCCUpstreamRequest(ctx, c, account, targetURL, upstreamBody, clientStream, token, customUA, grokCacheIdentity)
+	resp, attempt, err := s.sendCCUpstreamRequest(ctx, c, account, targetURL, upstreamBody, upstreamStream, token, customUA, grokCacheIdentity)
 	if err != nil {
 		return nil, err
 	}
@@ -365,7 +374,7 @@ func (s *OpenAIGatewayService) streamRawChatCompletions(
 	terminal := openAIRawStreamTerminalState{requireUsageTrailer: semanticStream}
 	flushFirstEvent := semanticStream
 	firstOutputPending := false
-	var firstDataMs, firstOutputFlushMs, firstTextFlushMs *int
+	var firstDataMs, firstAnyDataMs, firstDeltaMs, firstOutputFlushMs, firstTextFlushMs *int
 	firstTextPending := false
 	holdUnconfirmedStop := false
 	var lastTransportPing time.Time
@@ -504,6 +513,10 @@ func (s *OpenAIGatewayService) streamRawChatCompletions(
 					elapsed := int(time.Since(startTime).Milliseconds())
 					firstDataMs = &elapsed
 				}
+				if firstDeltaMs == nil && raccoonValidation.sawAnyDelta {
+					elapsed := int(time.Since(startTime).Milliseconds())
+					firstDeltaMs = &elapsed
+				}
 				if firstTokenMs == nil && trimmedPayload != "[DONE]" {
 					if lead := prelude.lead(payload, clientModel); lead != nil {
 						raw, e := json.Marshal(lead)
@@ -513,6 +526,7 @@ func (s *OpenAIGatewayService) streamRawChatCompletions(
 						}
 						ms := int(time.Since(startTime).Milliseconds())
 						firstTokenMs = &ms
+						pendingLines, pendingBytes = filterPendingRaccoonRoleOpeners(pendingLines)
 						writeNow("data: " + string(raw))
 						writeNow("")
 						flushToClient()
@@ -527,6 +541,10 @@ func (s *OpenAIGatewayService) streamRawChatCompletions(
 				break
 			}
 			if trimmedPayload != "[DONE]" {
+				if semanticStream && !isRaccoon && firstAnyDataMs == nil && trimmedPayload != "" {
+					elapsed := int(time.Since(startTime).Milliseconds())
+					firstAnyDataMs = &elapsed
+				}
 				observer.ObserveOpenAI([]byte(payload), strings.TrimSpace(gjson.Get(payload, "type").String()))
 				usageOnlyChunk := isOpenAIChatUsageOnlyStreamChunk(payload)
 				rawUsage := gjson.Get(payload, "usage")
@@ -535,9 +553,25 @@ func (s *OpenAIGatewayService) streamRawChatCompletions(
 						sawZeroMeter = sawZeroMeter || explicitZeroChatTokenPair(rawUsage)
 					}
 					if !semanticStream || next != (OpenAIUsage{}) || usage == (OpenAIUsage{}) {
+						if semanticStream && !isRaccoon && usage != (OpenAIUsage{}) && next != (OpenAIUsage{}) {
+							next = mergeOpenAIUsageSnapshot(usage, next)
+						}
 						usage = next
 						if semanticStream && next != (OpenAIUsage{}) {
-							lastWireUsage = strings.Clone(rawUsage.Raw)
+							wireRaw := rawUsage.Raw
+							if !isRaccoon {
+								if next.InputTokens > 0 && rawUsage.Get("prompt_tokens").Int() == 0 && rawUsage.Get("input_tokens").Int() == 0 {
+									if patched, setErr := sjson.Set(wireRaw, "prompt_tokens", next.InputTokens); setErr == nil {
+										wireRaw = patched
+									}
+								}
+								if next.OutputTokens > 0 && rawUsage.Get("completion_tokens").Int() == 0 && rawUsage.Get("output_tokens").Int() == 0 {
+									if patched, setErr := sjson.Set(wireRaw, "completion_tokens", next.OutputTokens); setErr == nil {
+										wireRaw = patched
+									}
+								}
+							}
+							lastWireUsage = strings.Clone(wireRaw)
 						}
 					} else if rawUsage.Get("total_tokens").Int() == 0 {
 						// Preserve the provider's actual snapshot on the wire too. A downstream
@@ -687,6 +721,13 @@ func (s *OpenAIGatewayService) streamRawChatCompletions(
 	}
 	flushToClient()
 
+	if isRaccoon {
+		nativeMeter.reconcileTotal()
+		if nativeMeter.usage != (OpenAIUsage{}) {
+			usage = nativeMeter.usage
+		}
+	}
+
 	resultWithUsage := func() *OpenAIForwardResult {
 		return &OpenAIForwardResult{
 			RequestID:                     requestID,
@@ -796,10 +837,137 @@ func (s *OpenAIGatewayService) streamRawChatCompletions(
 		}
 	}
 
+	if semanticStream && firstTokenMs == nil && (usage.OutputTokens > 0 || (isRaccoon && raccoonValidation.sawAnyDelta)) {
+		switch {
+		case firstDeltaMs != nil:
+			firstTokenMs = firstDeltaMs
+		case firstDataMs != nil:
+			firstTokenMs = firstDataMs
+		case firstAnyDataMs != nil:
+			firstTokenMs = firstAnyDataMs
+		default:
+			ms := int(time.Since(startTime).Milliseconds())
+			firstTokenMs = &ms
+		}
+	}
+
 	if terminal.sawDone {
 		raccoonOfferStreamBodyForReuse(resp)
 	}
 	return resultWithUsage(), nil
+}
+
+func mergeOpenAIUsageSnapshot(prev, next OpenAIUsage) OpenAIUsage {
+	if next.InputTokens == 0 {
+		next.InputTokens = prev.InputTokens
+	}
+	if next.OutputTokens == 0 {
+		next.OutputTokens = prev.OutputTokens
+	}
+	if next.CacheReadInputTokens == 0 {
+		next.CacheReadInputTokens = prev.CacheReadInputTokens
+	}
+	if next.CacheCreationInputTokens == 0 {
+		next.CacheCreationInputTokens = prev.CacheCreationInputTokens
+		if !next.cacheCreationInputTokensPresent {
+			next.cacheCreationInputTokensPresent = prev.cacheCreationInputTokensPresent
+		}
+	}
+	if next.CacheCreation5mTokens == 0 {
+		next.CacheCreation5mTokens = prev.CacheCreation5mTokens
+	}
+	if next.CacheCreation1hTokens == 0 {
+		next.CacheCreation1hTokens = prev.CacheCreation1hTokens
+	}
+	if next.CacheCreation30mInputTokens == 0 {
+		next.CacheCreation30mInputTokens = prev.CacheCreation30mInputTokens
+	}
+	if next.CacheCreation12hInputTokens == 0 {
+		next.CacheCreation12hInputTokens = prev.CacheCreation12hInputTokens
+	}
+	if next.ImageInputTokens == 0 {
+		next.ImageInputTokens = prev.ImageInputTokens
+	}
+	if next.ImageCacheReadTokens == 0 {
+		next.ImageCacheReadTokens = prev.ImageCacheReadTokens
+	}
+	if next.ImageOutputTokens == 0 {
+		next.ImageOutputTokens = prev.ImageOutputTokens
+	}
+	return next
+}
+
+func isPureRaccoonRoleOrEmptyDeltaChunk(payload string) bool {
+	trimmed := strings.TrimSpace(payload)
+	if trimmed == "" || trimmed == "[DONE]" {
+		return false
+	}
+	if gjson.Get(trimmed, "usage").IsObject() {
+		return false
+	}
+	choices := gjson.Get(trimmed, "choices")
+	if !choices.IsArray() {
+		return false
+	}
+	arr := choices.Array()
+	if len(arr) == 0 {
+		return true
+	}
+	for _, choice := range arr {
+		if strings.TrimSpace(choice.Get("finish_reason").String()) != "" {
+			return false
+		}
+		delta := choice.Get("delta")
+		if role := delta.Get("role").String(); role != "" && role != "assistant" {
+			return false
+		}
+		if chatMessageHasOutput(delta) {
+			return false
+		}
+	}
+	return true
+}
+
+func filterPendingRaccoonRoleOpeners(lines []string) ([]string, int) {
+	if len(lines) == 0 {
+		return lines, 0
+	}
+	kept := make([]string, 0, len(lines))
+	bytesCount := 0
+	flushBlock := func(block []string) {
+		if len(block) == 0 {
+			return
+		}
+		hasData := false
+		allPureRoleOrEmpty := true
+		for _, l := range block {
+			if p, ok := extractOpenAISSEDataLine(l); ok {
+				hasData = true
+				if !isPureRaccoonRoleOrEmptyDeltaChunk(p) {
+					allPureRoleOrEmpty = false
+					break
+				}
+			}
+		}
+		if hasData && allPureRoleOrEmpty {
+			return
+		}
+		for _, l := range block {
+			kept = append(kept, l)
+			bytesCount += len(l) + 1
+		}
+	}
+	start := 0
+	for i, l := range lines {
+		if l == "" {
+			flushBlock(lines[start : i+1])
+			start = i + 1
+		}
+	}
+	if start < len(lines) {
+		flushBlock(lines[start:])
+	}
+	return kept, bytesCount
 }
 
 // ensureOpenAIChatStreamUsage 确保 raw Chat Completions 流式请求会让上游返回 usage。
@@ -822,11 +990,12 @@ func isOpenAIChatUsageOnlyStreamChunk(payload string) bool {
 	if strings.TrimSpace(payload) == "" {
 		return false
 	}
-	if !gjson.Get(payload, "usage").Exists() {
+	usage := gjson.Get(payload, "usage")
+	if !usage.Exists() || !usage.IsObject() {
 		return false
 	}
 	choices := gjson.Get(payload, "choices")
-	return choices.Exists() && choices.IsArray() && len(choices.Array()) == 0
+	return !choices.Exists() || choices.Type == gjson.Null || (choices.IsArray() && len(choices.Array()) == 0)
 }
 
 // extractCCStreamUsage 从单个 CC 流式 chunk 的 payload 中提取 usage 字段。
@@ -858,33 +1027,36 @@ func (s *OpenAIGatewayService) bufferRawChatCompletions(
 ) (*OpenAIForwardResult, error) {
 	requestID := resp.Header.Get("x-request-id")
 
-	respBody, err := ReadUpstreamResponseBody(resp.Body, s.cfg, c, openAITooLargeError)
-	if err != nil {
-		if !errors.Is(err, ErrUpstreamResponseBodyTooLarge) {
-			writeChatCompletionsError(c, http.StatusBadGateway, "api_error", "Failed to read upstream response")
-		}
-		return nil, fmt.Errorf("read upstream body: %w", err)
-	}
-	observer := upstreamResponseModelObserverFromContext(c)
-	if observer == nil {
-		observer = beginUpstreamResponseModelObservation(c)
-	}
+	var respBody []byte
 	var usage OpenAIUsage
+	var firstTokenMs *int
+	var firstDataMs *int
 	if account.IsRaccoon() {
-		respBody, usage, err = prepareRaccoonClientJSON(respBody, upstreamModel)
+		buffered, err := s.readRaccoonBufferedChatResponse(c, resp, account, upstreamModel, startTime, writeChatCompletionsError)
 		if err != nil {
-			if retry := raccoonEmptyFailover(c, account, requestID, err, false, false); retry != nil {
-				return nil, retry
-			}
-			writeChatCompletionsError(c, http.StatusBadGateway, "api_error", err.Error())
 			return nil, err
 		}
-	}
-	observer.ObserveOpenAI(respBody, strings.TrimSpace(gjson.GetBytes(respBody, "type").String()))
-
-	if !account.IsRaccoon() {
+		respBody = buffered.RawJSON
+		usage = buffered.Usage
+		firstTokenMs = buffered.FirstTokenMs
+		firstDataMs = buffered.FirstDataMs
+	} else {
+		var err error
+		respBody, err = ReadUpstreamResponseBody(resp.Body, s.cfg, c, openAITooLargeError)
+		if err != nil {
+			if !errors.Is(err, ErrUpstreamResponseBodyTooLarge) {
+				writeChatCompletionsError(c, http.StatusBadGateway, "api_error", "Failed to read upstream response")
+			}
+			return nil, fmt.Errorf("read upstream body: %w", err)
+		}
+		observer := upstreamResponseModelObserverFromContext(c)
+		if observer == nil {
+			observer = beginUpstreamResponseModelObservation(c)
+		}
+		observer.ObserveOpenAI(respBody, strings.TrimSpace(gjson.GetBytes(respBody, "type").String()))
 		usage, _ = extractOpenAIUsageFromJSONBytes(respBody)
 	}
+
 	responseModel := gjson.GetBytes(respBody, "model").String()
 	if requiresBillableGrokChatUsage(account, billingModel, upstreamModel, responseModel) && !hasBillableGrokChatUsage(usage) {
 		upstreamRequestID := firstNonEmpty(requestID, resp.Header.Get("xai-request-id"))
@@ -900,7 +1072,9 @@ func (s *OpenAIGatewayService) bufferRawChatCompletions(
 	if s.responseHeaderFilter != nil {
 		responseheaders.WriteFilteredHeaders(c.Writer.Header(), resp.Header, s.responseHeaderFilter)
 	}
-	if ct := resp.Header.Get("Content-Type"); ct != "" {
+	if account.IsRaccoon() {
+		c.Writer.Header().Set("Content-Type", "application/json; charset=utf-8")
+	} else if ct := resp.Header.Get("Content-Type"); ct != "" {
 		c.Writer.Header().Set("Content-Type", ct)
 	} else {
 		c.Writer.Header().Set("Content-Type", "application/json")
@@ -922,6 +1096,8 @@ func (s *OpenAIGatewayService) bufferRawChatCompletions(
 		ServiceTier:                   resolvedOpenAIUpstreamServiceTier(c, serviceTier),
 		Stream:                        false,
 		Duration:                      time.Since(startTime),
+		FirstTokenMs:                  firstTokenMs,
+		RawChatFirstDataMs:            firstDataMs,
 	}, nil
 }
 

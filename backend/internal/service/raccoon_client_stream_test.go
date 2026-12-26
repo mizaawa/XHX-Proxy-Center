@@ -215,3 +215,40 @@ func TestRaccoonBufferedEmptyUsesSchedulerWithoutWriting(t *testing.T) {
 		})
 	}
 }
+
+func TestRaccoonNoDuplicateRoleOpenerBeforeThinkingStart(t *testing.T) {
+	wire := `: ping` + "\n\n" +
+		`data: {"choices":[{"index":0,"delta":{"role":"assistant","content":""}}]}` + "\n\n" +
+		`data: {"id":"fixture","choices":[{"index":0,"delta":{"type":"thinking_start"}}]}` + "\n\n" +
+		`data: {"id":"fixture","choices":[{"index":0,"delta":{"reasoning_content":"step"}}]}` + "\n\n" +
+		`data: {"id":"fixture","choices":[{"index":0,"delta":{"content":"answer"},"finish_reason":"stop"}],"usage":{"prompt_tokens":9,"completion_tokens":3}}` + "\n\n" +
+		"data: [DONE]\n\n"
+
+	w := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(w)
+	c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+	svc := &OpenAIGatewayService{cfg: rawChatCompletionsTestConfig()}
+	res, err := svc.streamRawChatCompletions(c, racoonSSE(wire), raccoonTestAccount(), "m", "m", "m", nil, nil, time.Now(), 64)
+	require.NoError(t, err)
+	require.NotNil(t, res)
+	require.NotNil(t, res.FirstTokenMs)
+	require.Equal(t, 9, res.Usage.InputTokens)
+	require.Equal(t, 3, res.Usage.OutputTokens)
+
+	roleFrames := 0
+	var reasoning, content strings.Builder
+	for line := range strings.SplitSeq(w.Body.String(), "\n") {
+		payload, ok := extractOpenAISSEDataLine(line)
+		if !ok || strings.TrimSpace(payload) == "[DONE]" {
+			continue
+		}
+		if gjson.Get(payload, "choices.0.delta.role").Str == "assistant" {
+			roleFrames++
+		}
+		_, _ = reasoning.WriteString(gjson.Get(payload, "choices.0.delta.reasoning_content").Str)
+		_, _ = content.WriteString(gjson.Get(payload, "choices.0.delta.content").Str)
+	}
+	require.Equal(t, 1, roleFrames, "role opener must not be duplicated when role precedes thinking_start: %s", w.Body.String())
+	require.Equal(t, "step", reasoning.String())
+	require.Equal(t, "answer", content.String())
+}

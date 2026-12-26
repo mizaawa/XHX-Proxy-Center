@@ -330,3 +330,12 @@ Chat 的停止帧和 `[DONE]` 前的 `choices: []` 用量帧兼容两种客户�
 - Chat Completions、Responses、Messages 在可重试且未提交有效输出时，沿用原请求的切换上限，排除耗尽账号，不在该账号上重放。后台单账号测试只报告所选账号。管理员可从“积分已用尽”状态查看冷却截止时间。
 - 小浣熊分组在协议转换前统一提取会话信号。调度键及兼容键按本站 API Key ID 隔离；原生会话还包含上游账号与组织身份。UA、请求 ID、轮次 ID 不用作会话边界。若多个终端用户共用一个 API Key，应为每段独立对话指定不同的 `X-Session-ID`，后续轮次保持不变，并发送需要的完整历史。避免复用同一 `prompt_cache_key` 代替每个会话的 ID。无显式标识时只能按用户字段、模型、系统/工具前缀和首条用户消息等推断；这些信息相同的对话无法可靠区分，粘性也不等于上游保存了对话历史。
 - 会话键使用新命名空间。上线后已有会话可能首次重新选路、缓存重新预热，无需清空 Redis。验证时先确认一个会话在变更或移除 UA 后仍命中同一账号和上游会话，再验证积分不足切换后后续轮次留在新账号。不要把上游真实命中率与模拟用量或单次是否有缓存读取混为一谈。
+
+## v0.2.55：首字计时补齐与 0 Token 泄漏修复
+
+- **非流式改走上游 SSE 并记录首字耗时。** 小浣熊非流式请求（Chat Completions、Responses、Messages 三个入口）出站统一改为 `stream: true` + `stream_options.include_usage: true`，同样启用 `Accept-Encoding: identity` 与 egress 用量策略预取。网关通过 `readRaccoonBufferedChatResponse` 实时消费上游 SSE 并记录首个有效输出的 `first_token_ms`（上游直接返回 JSON 时自动回退原解析路径），聚合还原完整响应并显式返回 `Content-Type: application/json; charset=utf-8`，`[DONE]` 后继续回收连接复用；空完成或截断与流式一致触发故障转移。
+- **流式首字、推理字段、前导空白、角色去重与心跳报错修复。** 输出与推理识别扩展支持 `thought`、`thinking_content`、`reasoning_details`（字符串或 `{text, summary}` 数组）及 `content` 数组中的 `output_text`；新增 `sawAnyDelta` 追踪并在成功产出有效输出或增量时按 `firstDeltaMs → firstDataMs` 兜底记录首字耗时。直转 Chat 首帧已写出 `role=assistant` 时自动去重缓冲区内重复的纯角色空帧；转换流保留首个有效输出前最多 16 条非空增量，避免吞掉前导空白。Responses 与 Messages 转换流在发起上游请求前启动 SSE 心跳；若心跳已提交而上游返回错误，原子停止心跳并按协议发送合法的 SSE 错误事件（`response.failed` / `error`）。
+- **用量合并与兜底对账修复。** `mergeUsage` 同步更新 `input_tokens_details` 与 `prompt_tokens_details` 的缓存读写和推理计数，防止零值 `input_tokens_details` 覆盖已观测的 `cached_tokens`；`reconcileTotal()` 在 `total_tokens == 0` 时同样从 `completion_tokens_details.reasoning_tokens`、`output_tokens_details.reasoning_tokens` 或顶层 `reasoning_tokens` 恢复输出计数，并在流中断/断开路径同步执行以保留已收到的部分用量；非小浣熊 OpenAI API Key 流采用单调合并，并统一仅用量帧判定（`usage` 为对象且 `choices` 缺失/为空）。
+- **直连与混合池统一拦截未计费 0/0 用量日志。** 直连 Chat/Responses/Messages 与混合分组池（Composite Pool）四个入账入口统一接入 `ShouldSkipUnmeteredOpenAIZeroUsage`，同时将 `IsUnmeteredChatReadFailure` 扩展为检查 `FirstTokenMs != nil || RawChatFirstTextFlushMs != nil`，避免仅输出推理或工具调用后读流失败、转发报错或客户端断开时生成 0/0 用量记录，已收到的真实部分用量照常保留。
+- **混合分组池故障转移与单账号空输出重试。** 混合分组池接入小浣熊调度计时与 Ops 首字观测，允许在仅写出心跳或非语义 `role=assistant` 首帧后继续换号；候选耗尽时按流状态写出 SSE 错误并记录 Ops 流失败。`/v1/responses` 的 `RaccoonEmptyOutputReason` 解除 1 次切换限制，与其他入口一致按 `maxAccountSwitches` 切换；直连与混合池 6 条转发回路在单账号池因空输出耗尽时允许最多 1 次带可取消 100 ms 间隔的同账号重试，不改变多账号池的换号调度。
+- **级联缓冲流式补齐首字耗时。** Responses 承载的 Chat/Messages 缓冲流及 Anthropic 承载的 Chat/Responses 缓冲流统一观测 `first_token_ms`，跳过注释、心跳与空占位并在首个真实模型输出事件处记录首字耗时。

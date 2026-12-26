@@ -424,6 +424,7 @@ func adaptOpenAIForwardResultToForwardResult(src *service.OpenAIForwardResult) *
 // delegatedOpenAIUsage 是池委派结果入账所需的请求级信息（handler 在请求 ctx 内算定）。
 type delegatedOpenAIUsage struct {
 	Result             *service.OpenAIForwardResult
+	ForwardErr         error
 	APIKey             *service.APIKey
 	Account            *service.Account
 	Subscription       *service.UserSubscription
@@ -432,6 +433,47 @@ type delegatedOpenAIUsage struct {
 	RequestPayloadHash string
 	ChannelUsageFields service.ChannelUsageFields
 	LogComponent       string
+}
+
+// compositePoolForwardMayFailover reports whether a failed attempt in the
+// composite-pool loop may safely fail over to another account. Delegated
+// OpenAI/Raccoon attempts share openAIForwardMayFailover so pre-header SSE
+// keepalives and resumable Raccoon opener markers do not block failover.
+func compositePoolForwardMayFailover(
+	c *gin.Context,
+	delegated bool,
+	account *service.Account,
+	writerSizeBeforeForward int,
+	failoverErr *service.UpstreamFailoverError,
+) bool {
+	if delegated || (account != nil && account.IsRaccoon() && failoverErr != nil && failoverErr.SafeToFailoverAfterWrite) {
+		return openAIForwardMayFailover(c, writerSizeBeforeForward, failoverErr)
+	}
+	return service.OpenAICompactKeepaliveAdjustedWrittenSize(c) == writerSizeBeforeForward
+}
+
+// observeDelegatedOpenAIForwardTiming propagates Ops TTFT and Raccoon timing
+// telemetry for composite-pool attempts delegated to OpenAIGatewayService.
+func observeDelegatedOpenAIForwardTiming(
+	c *gin.Context,
+	reqLog *zap.Logger,
+	account *service.Account,
+	switchCount int,
+	requestBytes int,
+	selectionMs int64,
+	slotMs int64,
+	requestStart time.Time,
+	forwardStart time.Time,
+	delegatedResult *service.OpenAIForwardResult,
+	forwardErr error,
+) {
+	if account != nil && account.IsRaccoon() {
+		forwardDurationMs := time.Since(forwardStart).Milliseconds()
+		logRaccoonStreamTiming(c, reqLog, account.ID, "composite_pool", switchCount, requestBytes, selectionMs, slotMs, forwardStart.Sub(requestStart).Milliseconds(), forwardDurationMs, delegatedResult)
+	}
+	if forwardErr == nil && delegatedResult != nil && delegatedResult.FirstTokenMs != nil {
+		service.SetOpsLatencyMs(c, service.OpsTimeToFirstTokenMsKey, int64(*delegatedResult.FirstTokenMs))
+	}
 }
 
 // rejectCompositePoolCyberSessionBlocked 在账号池选号前按 OpenAI handler 同语义拒绝
@@ -471,6 +513,9 @@ func compositePoolDelegatedForwardErrorAlreadyCommunicated(c *gin.Context, deleg
 func (h *GatewayHandler) submitDelegatedOpenAIUsage(c *gin.Context, in delegatedOpenAIUsage) {
 	res := in.Result
 	if res == nil || in.APIKey == nil || in.Account == nil || h.openAIGatewayService == nil {
+		return
+	}
+	if service.ShouldSkipUnmeteredOpenAIZeroUsage(in.Account, res, in.ForwardErr, requestContextErr(c)) {
 		return
 	}
 	stampOpenAIRequestedReasoningEffort(res, c)

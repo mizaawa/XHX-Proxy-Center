@@ -477,6 +477,22 @@ func (s *OpenAIGatewayService) scanCCStream(
 	checkOutcome := native || account.IsOpenAIApiKey()
 	terminal := openAIRawStreamTerminalState{requireUsageTrailer: checkOutcome}
 	var sawReply, sawZeroMeter bool
+	var firstDeltaMs, firstAnyDataMs *int
+	const maxPendingRaccoonContentChunks = 16
+	var pendingContentChunks []*apicompat.ChatCompletionsChunk
+	flushPendingContentChunks := func() {
+		if len(pendingContentChunks) == 0 {
+			return
+		}
+		for _, buffered := range pendingContentChunks {
+			if prelude != nil && prelude.id != "" {
+				buffered.ID = prelude.id
+			}
+			emit(buffered)
+		}
+		clear(pendingContentChunks)
+		pendingContentChunks = pendingContentChunks[:0]
+	}
 
 	var body io.Reader = resp.Body
 	var tick func()
@@ -532,6 +548,10 @@ func (s *OpenAIGatewayService) scanCCStream(
 				st.Err = errRawChatErrorEvent
 				break
 			}
+			if !native && firstAnyDataMs == nil && payload != "[DONE]" {
+				ms := int(time.Since(startTime).Milliseconds())
+				firstAnyDataMs = &ms
+			}
 		}
 		if native {
 			if st.FirstDataMs == nil && payload != "[DONE]" {
@@ -544,10 +564,18 @@ func (s *OpenAIGatewayService) scanCCStream(
 				st.Err = err
 				break
 			}
+			if firstDeltaMs == nil && raccoonValidation.sawAnyDelta {
+				ms := int(time.Since(startTime).Milliseconds())
+				firstDeltaMs = &ms
+			}
 		}
 		if payload == "[DONE]" {
 			if native {
+				st.RaccoonOutputCommitted = raccoonValidation.sawOutput || raccoonValidation.meteredOutput || raccoonValidation.explicitNonStop
 				st.Usage = nativeMeter.usage
+				if st.RaccoonOutputCommitted {
+					flushPendingContentChunks()
+				}
 				if raw := nativeMeter.clientUsage(upstreamModel, raccoonValidation.sawReply); raw != "" {
 					var u apicompat.ChatUsage
 					if err := json.Unmarshal([]byte(raw), &u); err != nil {
@@ -577,7 +605,11 @@ func (s *OpenAIGatewayService) scanCCStream(
 			}
 			ignoreZeroTrailer = placeholder && st.Usage != (OpenAIUsage{})
 			if !ignoreZeroTrailer {
-				st.Usage = *u
+				next := *u
+				if checkOutcome && !native && st.Usage != (OpenAIUsage{}) && next != (OpenAIUsage{}) {
+					next = mergeOpenAIUsageSnapshot(st.Usage, next)
+				}
+				st.Usage = next
 			}
 		}
 
@@ -616,10 +648,17 @@ func (s *OpenAIGatewayService) scanCCStream(
 				}
 			}
 			// A role/usage-only chunk would otherwise start a Responses/Anthropic
-			// envelope from a failed account. Only the generated text marker is resumable.
+			// envelope from a failed account. Buffer early non-empty content chunks
+			// (e.g. leading whitespace) until output is committed; keep pure role/empty
+			// metadata suppressed.
 			if !st.RaccoonOutputCommitted {
+				if chatChunkHasNonEmptyContent(&chunk) && len(pendingContentChunks) < maxPendingRaccoonContentChunks {
+					buffered := chunk
+					pendingContentChunks = append(pendingContentChunks, &buffered)
+				}
 				continue
 			}
+			flushPendingContentChunks()
 			if prelude.id != "" {
 				chunk.ID = prelude.id
 			}
@@ -645,6 +684,13 @@ func (s *OpenAIGatewayService) scanCCStream(
 		emit(&chunk)
 	}
 
+	if native {
+		nativeMeter.reconcileTotal()
+		if nativeMeter.usage != (OpenAIUsage{}) {
+			st.Usage = nativeMeter.usage
+		}
+	}
+
 	if err := scanner.Err(); err != nil {
 		if !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) {
 			logger.L().Warn(logPrefix+": stream read error",
@@ -664,10 +710,35 @@ func (s *OpenAIGatewayService) scanCCStream(
 			st.Err = errRawChatEmptyStream
 		}
 	}
+	if checkOutcome && st.Err == nil && st.FirstTokenMs == nil && (st.Usage.OutputTokens > 0 || (native && raccoonValidation.sawAnyDelta)) {
+		switch {
+		case firstDeltaMs != nil:
+			st.FirstTokenMs = firstDeltaMs
+		case st.FirstDataMs != nil:
+			st.FirstTokenMs = st.FirstDataMs
+		case firstAnyDataMs != nil:
+			st.FirstTokenMs = firstAnyDataMs
+		default:
+			ms := int(time.Since(startTime).Milliseconds())
+			st.FirstTokenMs = &ms
+		}
+	}
 	if st.SawDone && st.Err == nil {
 		raccoonOfferStreamBodyForReuse(resp)
 	}
 	return st
+}
+
+func chatChunkHasNonEmptyContent(chunk *apicompat.ChatCompletionsChunk) bool {
+	if chunk == nil {
+		return false
+	}
+	for _, choice := range chunk.Choices {
+		if choice.Delta.Content != nil && *choice.Delta.Content != "" {
+			return true
+		}
+	}
+	return false
 }
 
 // Chat decoding recognizes prompt/completion names while billing also accepts
@@ -721,9 +792,10 @@ func convertedChatHeartbeat(c *gin.Context, headers func(), disconnected *bool) 
 // preamble is not proof of success. Do not echo the upstream body or replay it.
 func failConvertedChatStream(c *gin.Context, account *Account, id string, cause error, disconnected bool, write func(code, message string)) error {
 	if !disconnected && (c.Request == nil || c.Request.Context().Err() == nil) {
+		keepaliveCommitted := StopOpenAICompactSSEKeepaliveCommitted(c)
 		recordOpenAIRawStreamTruncation(c, account, id, cause, "http_error")
 		code, message := classifyOpenAIUpstreamStreamReadError(cause)
-		if c.Writer.Written() {
+		if keepaliveCommitted || c.Writer.Written() {
 			MarkOpsStreamFailure(c, "upstream_error", code, message, http.StatusBadGateway)
 		}
 		write(code, message)
@@ -793,10 +865,15 @@ func (s *OpenAIGatewayService) readCCUpstreamJSONResponse(
 	return &ccResp, usage, nil
 }
 
-// writeOpenAIResponsesFallbackError 以 /v1/responses 回退路径的既有错误格式回写
-// （裸 error 对象；不调用 MarkResponseCommitted，与原内联写法保持一致）。
+// writeOpenAIResponsesFallbackError 以 /v1/responses 回退路径的既有错误格式回写；
+// 若 pre-header SSE keepalive 或流式响应头已提交，则降级为 response.failed 终止事件，
+// 避免把裸 JSON 写进已开启的 text/event-stream 流。
 func writeOpenAIResponsesFallbackError(c *gin.Context, statusCode int, errType, message string) {
 	MarkResponseCommitted(c)
+	if StopOpenAICompactSSEKeepaliveCommitted(c) || (c.Writer.Written() && strings.HasPrefix(c.Writer.Header().Get("Content-Type"), "text/event-stream")) {
+		writeOpenAICompactSSEFailureMessage(c, statusCode, errType, message)
+		return
+	}
 	c.JSON(statusCode, gin.H{
 		"error": gin.H{
 			"type":    errType,
