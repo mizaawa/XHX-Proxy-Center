@@ -288,3 +288,34 @@ func TestAsyncImageHandlerDisabledReturns404(t *testing.T) {
 	// No task was created / persisted.
 	require.Empty(t, store.tasks)
 }
+
+func TestAsyncImageHandlerRaccoonSubmitAccepted(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	store := &asyncImageMemoryStore{tasks: make(map[string]*service.ImageTaskRecord)}
+	tasks := service.NewImageTaskServiceWithUploader(store, nil, time.Hour, time.Minute)
+	h := &AsyncImageHandler{tasks: tasks}
+	platforms := make(chan string, 1)
+	h.execute = func(platform string, c *gin.Context) {
+		platforms <- platform
+		c.JSON(http.StatusOK, gin.H{"created": 123, "data": []gin.H{{"b64_json": "aGk="}}})
+	}
+	router := gin.New()
+	router.Use(func(c *gin.Context) {
+		groupID := int64(4)
+		c.Set(string(middleware2.ContextKeyAPIKey), &service.APIKey{
+			ID:      10,
+			UserID:  8,
+			GroupID: &groupID,
+			Group:   &service.Group{ID: groupID, Platform: service.PlatformRaccoon, AllowImageGeneration: true},
+		})
+		c.Next()
+	})
+	router.POST("/v1/images/generations/async", h.Submit)
+
+	req := httptest.NewRequest(http.MethodPost, "/v1/images/generations/async", strings.NewReader(`{"model":"gpt-image-1","prompt":"cat"}`))
+	req.Header.Set("Content-Type", "application/json")
+	w := httptest.NewRecorder()
+	router.ServeHTTP(w, req)
+	require.Equal(t, http.StatusAccepted, w.Code)
+	require.Equal(t, service.PlatformRaccoon, <-platforms)
+}

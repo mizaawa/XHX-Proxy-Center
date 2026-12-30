@@ -36,12 +36,19 @@ func TestPrepareChatAttachmentsTextAndOriginalPreservation(t *testing.T) {
 	}
 }
 
-func TestPrepareChatAttachmentsBinaryUntouched(t *testing.T) {
+func TestPrepareChatAttachmentsInvalidDocumentsRejected(t *testing.T) {
 	for _, data := range []string{"data:application/pdf;base64,JVBERi0xLjQ=", "data:application/vnd.openxmlformats-officedocument.wordprocessingml.document;base64,UEs="} {
+		raw := attachmentRequest(data, "", "user")
+		if _, err := PrepareChatAttachments(raw); err == nil {
+			t.Fatal("corrupt document payload accepted")
+		}
+	}
+	// Unknown binary parts are left untouched for the upstream to validate.
+	for _, data := range []string{"data:application/octet-stream;base64,AAECAw==", "data:image/png;base64,iVBORw0KGgo="} {
 		raw := attachmentRequest(data, "", "user")
 		got, err := PrepareChatAttachments(raw)
 		if err != nil || !bytes.Equal(raw, got) {
-			t.Fatal("binary payload changed")
+			t.Fatal("unknown binary payload changed")
 		}
 	}
 	raw := []byte(`{ "messages": [{"role":"user","content":"Hello"}], "foo": 1 }`)

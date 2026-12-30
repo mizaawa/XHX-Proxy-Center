@@ -252,7 +252,56 @@ func raccoonConversationIDsForSeed(account *Account, inbound http.Header, body [
 	return ids
 }
 
-func applyRaccoonConversationHeaders(req *http.Request, account *Account, inbound http.Header, body []byte) {
+const raccoonDefaultRequestTitle = "Box-Agent"
+
+var raccoonAllowedCallKinds = map[string]struct{}{
+	"title_generate":         {},
+	"context_summary":        {},
+	"utility":                {},
+	"subagent_step":          {},
+	"memory_extract":         {},
+	"memory_experience":      {},
+	"experience_extract":     {},
+	"experience_consolidate": {},
+}
+
+func raccoonSanitizedHeaderValue(headers http.Header, name string) string {
+	if headers == nil {
+		return ""
+	}
+	value := strings.TrimSpace(headers.Get(name))
+	if value == "" || len(value) > 256 {
+		return ""
+	}
+	cleaned := strings.Map(func(r rune) rune {
+		if r == '\r' || r == '\n' || r == 0 || r < 0x20 && r != '\t' {
+			return -1
+		}
+		return r
+	}, value)
+	cleaned = strings.TrimSpace(cleaned)
+	if cleaned == "" || len(cleaned) > 256 {
+		return ""
+	}
+	return cleaned
+}
+
+func raccoonRequestTitle(inbound http.Header) string {
+	if title := raccoonSanitizedHeaderValue(inbound, raccoonTitleHeader); title != "" {
+		return title
+	}
+	return raccoonDefaultRequestTitle
+}
+
+func raccoonRequestCallKind(inbound http.Header) string {
+	kind := raccoonSanitizedHeaderValue(inbound, raccoonCallKindHeader)
+	if _, ok := raccoonAllowedCallKinds[kind]; !ok {
+		return ""
+	}
+	return kind
+}
+
+func applyRaccoonCorrelationHeaders(req *http.Request, account *Account, inbound http.Header, body []byte, passCallKind bool) {
 	if req == nil {
 		return
 	}
@@ -270,8 +319,22 @@ func applyRaccoonConversationHeaders(req *http.Request, account *Account, inboun
 		req.Header.Set(raccoonTurnIDHeader, ids.Turn)
 	}
 	if ids.Session != "" || ids.Turn != "" {
-		// Every official main-chat request carries the call kind; the gateway
-		// uses it alongside the session pair to classify the request.
-		req.Header.Set(raccoonCallKindHeader, raccoonCallKindMainChat)
+		req.Header.Set(raccoonTitleHeader, raccoonRequestTitle(inbound))
 	}
+	if passCallKind {
+		if kind := raccoonRequestCallKind(inbound); kind != "" {
+			req.Header.Set(raccoonCallKindHeader, kind)
+		} else {
+			req.Header.Del(raccoonCallKindHeader)
+		}
+	} else {
+		req.Header.Del(raccoonCallKindHeader)
+	}
+}
+
+func applyRaccoonConversationHeaders(req *http.Request, account *Account, inbound http.Header, body []byte) {
+	// 1.3.9 box-agent main-chat turns carry no X-RACCOON-Call-Kind; only
+	// utility/background calls stamp a known kind, and every turn carries a
+	// title (default "Box-Agent").
+	applyRaccoonCorrelationHeaders(req, account, inbound, body, true)
 }

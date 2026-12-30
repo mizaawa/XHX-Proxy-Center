@@ -223,6 +223,103 @@ func TestRaccoon200109After401CoolsOnlyRetriedCredential(t *testing.T) {
 	}
 }
 
+func TestRaccoonChat200003RefreshesAndRetries(t *testing.T) {
+	a := raccoonTestAccount()
+	a.Credentials = map[string]any{"access_token": raccoonTestToken(false, 3600), "refresh_token": "first-grant"}
+	selected := snapshotOAuthRefreshAccount(a)
+	repo := &raccoonRestrictionRepo{refreshAPIAccountRepo: refreshAPIAccountRepo{account: a}}
+	next := raccoonTestToken(false, 7200)
+	rotation, err := json.Marshal(map[string]any{"code": 0, "data": map[string]string{"access_token": next, "refresh_token": "rotated-grant"}})
+	require.NoError(t, err)
+	rejected := raccoonBalanceResponse(200, `{"code":200003,"message":"authorization_verify_error"}`)
+	rejected.Header.Set("Content-Type", "application/json")
+	okResp := raccoonBalanceResponse(200, `{"id":"chatcmpl","choices":[{"index":0,"message":{"role":"assistant","content":"OK"},"finish_reason":"stop"}]}`)
+	okResp.Header.Set("Content-Type", "application/json")
+	up := &httpUpstreamSequenceRecorder{responses: []*http.Response{rejected, raccoonBalanceResponse(200, string(rotation)), okResp}}
+	svc := &OpenAIGatewayService{cfg: rawChatCompletionsTestConfig(), accountRepo: repo, httpUpstream: up}
+	body := []byte(`{"model":"fixture","messages":[{"role":"user","content":"fixture"}]}`)
+	c := adaptiveProtocolTestContext("/v1/chat/completions", body)
+	resp, attempt, err := svc.sendCCUpstreamRequest(context.Background(), c, selected, RaccoonChatURL, body, false, "", "", "")
+	require.NoError(t, err)
+	defer resp.Body.Close()
+	require.Equal(t, http.StatusOK, resp.StatusCode)
+	raw, err := io.ReadAll(resp.Body)
+	require.NoError(t, err)
+	require.Contains(t, string(raw), `"content":"OK"`)
+	require.Len(t, up.reqs, 3)
+	require.Equal(t, "Bearer "+next, up.reqs[2].Header.Get("Authorization"))
+	require.Equal(t, next, attempt.GetCredential("access_token"))
+}
+
+func TestRaccoonChatSecond200003Becomes401(t *testing.T) {
+	a := raccoonTestAccount()
+	a.Credentials = map[string]any{"access_token": raccoonTestToken(false, 3600), "refresh_token": "first-grant"}
+	selected := snapshotOAuthRefreshAccount(a)
+	repo := &raccoonRestrictionRepo{refreshAPIAccountRepo: refreshAPIAccountRepo{account: a}}
+	next := raccoonTestToken(false, 7200)
+	rotation, err := json.Marshal(map[string]any{"code": 0, "data": map[string]string{"access_token": next, "refresh_token": "rotated-grant"}})
+	require.NoError(t, err)
+	first := raccoonBalanceResponse(200, `{"code":"200003","message":"authorization_verify_error"}`)
+	second := raccoonBalanceResponse(200, `{"code":200003,"message":"authorization_verify_error"}`)
+	up := &httpUpstreamSequenceRecorder{responses: []*http.Response{first, raccoonBalanceResponse(200, string(rotation)), second}}
+	svc := &OpenAIGatewayService{cfg: rawChatCompletionsTestConfig(), accountRepo: repo, httpUpstream: up}
+	body := []byte(`{"model":"fixture","messages":[{"role":"user","content":"fixture"}]}`)
+	c := adaptiveProtocolTestContext("/v1/chat/completions", body)
+	resp, _, err := svc.sendCCUpstreamRequest(context.Background(), c, selected, RaccoonChatURL, body, false, "", "", "")
+	require.NoError(t, err)
+	defer resp.Body.Close()
+	require.Equal(t, http.StatusUnauthorized, resp.StatusCode)
+	raw, err := io.ReadAll(resp.Body)
+	require.NoError(t, err)
+	require.Contains(t, string(raw), "200003")
+	require.Len(t, up.reqs, 3)
+}
+
+func TestRaccoonChat200003WithoutRefreshReturns401(t *testing.T) {
+	a := raccoonTestAccount()
+	selected := snapshotOAuthRefreshAccount(a)
+	repo := &raccoonRestrictionRepo{refreshAPIAccountRepo: refreshAPIAccountRepo{account: a}}
+	up := &httpUpstreamSequenceRecorder{responses: []*http.Response{raccoonBalanceResponse(200, `{"code":200003,"message":"token expired"}`)}}
+	svc := &OpenAIGatewayService{cfg: rawChatCompletionsTestConfig(), accountRepo: repo, httpUpstream: up}
+	body := []byte(`{"model":"fixture","messages":[{"role":"user","content":"fixture"}]}`)
+	c := adaptiveProtocolTestContext("/v1/chat/completions", body)
+	resp, _, err := svc.sendCCUpstreamRequest(context.Background(), c, selected, RaccoonChatURL, body, false, "", "", "")
+	require.NoError(t, err)
+	defer resp.Body.Close()
+	require.Equal(t, http.StatusUnauthorized, resp.StatusCode)
+	raw, err := io.ReadAll(resp.Body)
+	require.NoError(t, err)
+	require.Contains(t, string(raw), "200003")
+	require.Len(t, up.reqs, 1)
+}
+
+func TestRaccoonChat200ResponseIsNotMistakenForAuthRejection(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		body string
+	}{
+		{"content mentions code", `{"id":"chatcmpl","choices":[{"index":0,"message":{"role":"assistant","content":"token 200003"},"finish_reason":"stop"}]}`},
+		{"gateway rate limit code", `{"code":200109,"message":"rate limited"}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			a := raccoonTestAccount()
+			selected := snapshotOAuthRefreshAccount(a)
+			up := &httpUpstreamSequenceRecorder{responses: []*http.Response{raccoonBalanceResponse(200, tc.body)}}
+			svc := &OpenAIGatewayService{cfg: rawChatCompletionsTestConfig(), httpUpstream: up}
+			body := []byte(`{"model":"fixture","messages":[{"role":"user","content":"fixture"}]}`)
+			c := adaptiveProtocolTestContext("/v1/chat/completions", body)
+			resp, _, err := svc.sendCCUpstreamRequest(context.Background(), c, selected, RaccoonChatURL, body, false, "", "", "")
+			require.NoError(t, err)
+			defer resp.Body.Close()
+			require.Equal(t, http.StatusOK, resp.StatusCode)
+			raw, err := io.ReadAll(resp.Body)
+			require.NoError(t, err)
+			require.Equal(t, tc.body, string(raw))
+			require.Len(t, up.reqs, 1)
+		})
+	}
+}
+
 func TestRaccoonBackgroundRefreshRenews200109ThroughRateGate(t *testing.T) {
 	a := raccoonTestAccount()
 	past := time.Now().Add(-time.Minute)

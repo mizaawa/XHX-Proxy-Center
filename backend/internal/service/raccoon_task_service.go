@@ -188,7 +188,7 @@ func NewRaccoonTaskService(
 		httpUpstream:     httpUpstream,
 		now:              time.Now,
 		location:         shanghaiLocation,
-		pollInterval:     2 * time.Second,
+		pollInterval:     0, // use the desktop [2s,10s,20s,30s,60s] backoff by default
 		completionWindow: 240 * time.Second,
 		tickInterval:     raccoonTaskScheduleTick,
 	}

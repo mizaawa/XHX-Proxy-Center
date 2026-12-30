@@ -13,7 +13,7 @@ import (
 	"github.com/Wei-Shaw/sub2api/internal/pkg/raccoonoauth"
 )
 
-const raccoonModelCatalogURL = RaccoonBaseURL + "/model_catalog"
+const raccoonModelCatalogURL = RaccoonBaseURL + "/model_catalog?include_upgrade_model_previews=true"
 
 // fetchRaccoonModelCatalog is an explicit single-account, read-only catalog
 // request. It uses the existing credential lifecycle and proxy, never alternate
@@ -29,7 +29,7 @@ func (s *AccountTestService) fetchRaccoonModelCatalog(ctx context.Context, accou
 	if account.ProxyID != nil && account.Proxy == nil {
 		return nil, newUpstreamModelSyncConfigError("Configured Raccoon proxy is unavailable", nil)
 	}
-	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
 	attempt, token, err := s.openaiGatewayService.raccoonDispatchCredential(ctx, account, "")
 	if err != nil {

@@ -1,6 +1,6 @@
 # 商汤小浣熊原生 OAuth 接入
 
-协议依据：桌面客户端 1.2.9 / box-agent 1.0.6。文末记录了实际验证的账号范围、模型和能力。
+协议依据：桌面客户端 1.3.9（`@raccoon/office-desktop` 1.3.9、box-agent 1.0.10、openai-python 2.8.0、CPython 3.12.16）。文末记录了实际验证的账号范围、模型和能力。
 
 ## 账号管理
 
@@ -36,10 +36,11 @@
 
 | 输入 | 行为 |
 |---|---|
-| Chat Completions | 保留未知请求字段、明确的 0/false、大整数；支持工具调用和结果续写 |
+| Chat Completions | 保留未知请求字段、明确的 0/false、大整数；支持工具调用和结果续写；1.3.9 主对话不发送 `X-RACCOON-Call-Kind`，发送 `X-RACCOON-Title`（默认 `Box-Agent`） |
 | Responses | 复用原有桥；input_image 保留 detail，input_file 保留附件；conversation 状态引用显式拒绝 |
 | Anthropic Messages | 复用原有桥；保留 stop_sequences；转换 image/document、tool_use/tool_result |
-| 图片/文件 | 支持已有 inline/data URL 路径；文本文件转文本；不解析任意本机路径，不下载 URL，不猜测未解析 file_id |
+| 图片生成/编辑 | 原生 `/api/web/llm/v2/images/gen`（JSON）与 `/api/web/llm/v2/images/edits`（multipart，无 model 字段）；尺寸归一化与 OpenAI Images 响应规范化 |
+| 文档附件 | 文本文件直接转文本；PDF/DOCX/XLSX/PPTX 在网关内提取正文后转为文本再发给上游；不解析任意本机路径，不下载 URL，不猜测未解析 file_id |
 | SSE | 严格检查结束与工具参数，不用伪造成功事件掩盖截断或坏 JSON |
 
 工具参数累计上限 4 MiB、128 个调用，超出显式失败。Responses 持久化/previous_response_id/conversation、原生文件托管、图片生成、独立搜索、实时音视频不等价于 Chat。Stateless fallback 不能宣传成上述功能全部实现。
@@ -69,15 +70,15 @@ go test -tags unit -count=1 ./internal/service -run 'TestRaccoon|TestFrontendBui
 
 真实验收必须分别记录 Chat Completions、Responses、Anthropic Messages 的流式与非流式结果，以及工具调用和附件能力。一个模型或账号通过不代表所有模型都有图片、PDF 或工具权限；服务器返回 200 也不能代替内容和终止事件校验。
 
-### 本次验收中已知的 PDF 能力边界
+### 历史 PDF 能力边界与 v0.2.56 起的变化
 
-同一个有效账号、同一个模型的 inline PDF 请求出现过成功响应，也出现过上游 `400 invalid_request_error` / `The current model does not support PDF file input.`。因此不能声明该模型的 PDF 路径稳定可用，更不能把普通文本、图片与工具的通过结果外推为 PDF 全通过。
+2026-12-09 验收时，同一个有效账号、同一个模型的 inline PDF 请求出现过成功响应，也出现过上游 `400 invalid_request_error` / `The current model does not support PDF file input.`。因此当时代理层保留 PDF 原始附件字段并原样传递能力错误，不能声明该模型的 PDF 路径稳定可用。
 
-适配层保留 PDF 原始附件字段并原样传递能力错误；不静默丢弃附件、不改成仅文本输入、不自动换模型、账号或重试。需要使用 PDF 时，必须先确认所选上游模型和当前授权支持这一输入类型。对应回归同时覆盖流式和非流式的成功 / 400 响应、单次调用和账号仍可调度。
+自 v0.2.56 起，小浣熊原生 Chat 边界在调用上游前把内联 PDF、DOCX、XLSX、PPTX 提取为文本（单文件上限 32 MiB、提取文本总上限 4 MiB；仅 user 消息；无法解析或超限时返回明确的附件错误），不再把二进制文档块直接发给不支持它的模型。图片输入、工具调用与提取后的文档已分别在 Chat Completions、Responses、Anthropic Messages 三个入口真实请求验证；扫描版或无法提取文本的 PDF 会显式失败，不会静默丢弃。
 
 ## 编辑账号拉取模型
 
-“同步最新支持模型”只填充本地目录；旁边的“拉取模型”使用当前已保存账号和代理，通过现有 `POST /api/v1/admin/accounts/:id/models/sync-upstream` 读取原生 `GET /api/web/llm/v2/model_catalog`。
+“同步最新支持模型”只填充本地目录；旁边的“拉取模型”使用当前已保存账号和代理，通过现有 `POST /api/v1/admin/accounts/:id/models/sync-upstream` 读取原生 `GET /api/web/llm/v2/model_catalog?include_upgrade_model_previews=true`（10 秒超时）。
 解析 `data.categories[].models[]`（也支持根级 categories），按 name / model_name 取原生 ID，过滤空 ID 和 visible=false，去重合并到当前白名单，不清空已有选择。点击“更新”后才保存白名单。
 目录失败、账号过期、限流或限制时不返回默认模型冒充成功，不换号、不试探聊天、不向公共注册表补造小浣熊权限。限制沿用现有暂停调度处理。未保存账号需先完成凭证校验和保存；模型目录可见不等于已确认该账号对每个模型的推理权限。
 
@@ -278,11 +279,11 @@ Chat 的停止帧和 `[DONE]` 前的 `choices: []` 用量帧兼容两种客户�
 
 **回归验证。** 模拟数据库读取延迟 200 ms 的本机 HTTP 测试覆盖三种协议，确认设置在上游产生首帧前已完成预取，并验证客户端逐事件读取、后续帧和用量仍正常。该结果隔离并验证网关冷缓存等待，不代表生产账号的端到端延迟。另有缓存并发合并及请求取消测试；可在 `backend` 下运行 `go test -tags=unit ./internal/service ./internal/handler -run 'TestEgressUsagePrefetch|TestRaccoonHTTPEventDelivery' -count=1`。
 
-### v0.2.49：对齐桌面客户端 1.3.3 的聊天客户端身份头
+### v0.2.49：对齐桌面客户端 1.3.3 的聊天客户端身份头（v0.2.56 已按 1.3.9 调整 Call-Kind/Title 与版本号）
 
 **协议依据。** 解包 `商汤小浣熊-1.3.3-amd64.deb` 后，`resources/app.asar` 内的 `box-agent` 1.0.8（openai-python 2.8.0 / 内置 CPython 3.12.16）在主对话出站请求上除 `Authorization`、`X-RACCOON-Session-ID`、`X-RACCOON-Turn-ID` 外，还固定携带 `X-RACCOON-Call-Kind: main_chat`、Stainless SDK 头（`User-Agent: AsyncOpenAI/Python 2.8.0`、`X-Stainless-*`）和桌面身份头（`X-Client-Name: @raccoon/office-desktop`、`X-Client-Platform: desktop-<os>-<arch>`、`X-Client-Version: v1.3.3`、`X-Client-Channel: official`，有真实值时还有 `X-Client-OS-Version`）。流式调用同样发送 `Accept: application/json`，是否 SSE 由 body 的 `stream: true` 决定。此前网关只补了会话和轮次两个头，其余沿用普通 Go HTTP 客户端的默认值。
 
-**修复。** `sendCCUpstreamRequest` 的小浣熊分支在账号头覆写之后写入上述客户端身份头和 `main_chat` 调用类型，`Accept` 与官方 SDK 一致；`X-Client-OS-Version` 取 Linux `/proc/sys/kernel/osrelease`，取不到则省略该可选头。官方客户端还会发送 `x-client-device-id`，本网关不伪造设备标识，因此不发。后台连接测试的小浣熊聊天请求也补齐会话/轮次/调用类型和客户端身份头，与真实转发保持一致。
+**修复（历史，v0.2.56 已调整）。** `sendCCUpstreamRequest` 的小浣熊分支在账号头覆写之后写入上述客户端身份头和 `main_chat` 调用类型，`Accept` 与官方 SDK 一致；`X-Client-OS-Version` 取 Linux `/proc/sys/kernel/osrelease`，取不到则省略该可选头。官方客户端还会发送 `x-client-device-id`，本网关不伪造设备标识，因此不发。后台连接测试的小浣熊聊天请求也补齐会话/轮次/调用类型和客户端身份头，与真实转发保持一致。
 
 **验证。** 单测覆盖头值、不覆盖 `Authorization` / `X-Org-Code`、非小浣熊账号不写 `X-RACCOON-Call-Kind`，以及 dispatch 实际出站头。真实凭证探针（同一账号、合成 14.8 万 Token 文档、DeepSeek Flash 1017、`raccoon_thinking_level=off`）：带会话头的多轮对话第 1 轮 `cached_tokens=0`，第 2、3 轮 `cached_tokens=147968`（首字约 1.9 秒）；不带会话头时第 2 轮 `cached_tokens=0`、第 3 轮无 `prompt_tokens_details`。官方 1.3.3 头、仅会话头和无头三组的冷/热首字处于同一量级，说明前缀缓存命中仍取决于稳定的会话/轮次头，客户端身份头不改变缓存行为。以上是单账号单次观测，不代表生产延迟。回归：在 `backend` 下运行 `go test ./internal/service -run 'TestRaccoonClientHeaders|TestApplyRaccoonConversationHeaders|TestRaccoonChatDispatchCarriesStableSessionHeaders' -count=1`。
 
@@ -313,7 +314,7 @@ Chat 的停止帧和 `[DONE]` 前的 `choices: []` 用量帧兼容两种客户�
 
 `raccoon_stream_reuse_test.go` 的 `http.Flusher` 类型断言改成 comma-ok 形式，满足 golangci-lint `errcheck` 的 `check-type-assertions`。运行行为与 v0.2.51 相同。
 
-### v0.2.53：小浣熊账号每日任务（一键执行与北京时间定时）
+### v0.2.53：小浣熊账号每日任务（一键执行与北京时间定时，1.3.9 流程见 v0.2.56）
 
 **协议。** 从 `商汤小浣熊-1.3.3-amd64.deb` 逆向并实测 2026 冬季活动（`activity_code=2026-winter`）每日签到：`GET https://xiaohuanxiong.com/api/web/office/v3/activity_cases?activity_code=2026-winter&date=YYYY-MM-DD` 取当日题目；`GET https://community.xiaohuanxiong.com/api/web/community/v1/activities/2026-winter/checkin/calendar` 判断今日是否已签到；`POST .../winter/consent` 同意活动协议；`POST .../activity_cases/local_turns` 注册轮次（`session_id` 为新 UUIDv4，`turn_id = uuid5(NAMESPACE_URL, ["desktop-activity-first-turn", session_id, "2026-winter"])`）；向 `POST https://xiaohuanxiong.com/api/web/llm/v2/chat/completions`（模型 `raccoon-090dd3`、`stream: true`、`max_tokens: 80000`）以桌面 1.3.3 客户端身份头发送题目并读完 SSE；轮询 `local_turns/status` 得到 `first_success`（带 `receipt_id`）、`already_done` 或 `ineligible`，最后 `local_turns/complete`。签到请求不能带 `X-RACCOON-Call-Kind`，否则上游判定 `ineligible`。只允许直连或走账号代理访问两个官方域名，拒绝重定向。
 
@@ -339,3 +340,47 @@ Chat 的停止帧和 `[DONE]` 前的 `choices: []` 用量帧兼容两种客户�
 - **直连与混合池统一拦截未计费 0/0 用量日志。** 直连 Chat/Responses/Messages 与混合分组池（Composite Pool）四个入账入口统一接入 `ShouldSkipUnmeteredOpenAIZeroUsage`，同时将 `IsUnmeteredChatReadFailure` 扩展为检查 `FirstTokenMs != nil || RawChatFirstTextFlushMs != nil`，避免仅输出推理或工具调用后读流失败、转发报错或客户端断开时生成 0/0 用量记录，已收到的真实部分用量照常保留。
 - **混合分组池故障转移与单账号空输出重试。** 混合分组池接入小浣熊调度计时与 Ops 首字观测，允许在仅写出心跳或非语义 `role=assistant` 首帧后继续换号；候选耗尽时按流状态写出 SSE 错误并记录 Ops 流失败。`/v1/responses` 的 `RaccoonEmptyOutputReason` 解除 1 次切换限制，与其他入口一致按 `maxAccountSwitches` 切换；直连与混合池 6 条转发回路在单账号池因空输出耗尽时允许最多 1 次带可取消 100 ms 间隔的同账号重试，不改变多账号池的换号调度。
 - **级联缓冲流式补齐首字耗时。** Responses 承载的 Chat/Messages 缓冲流及 Anthropic 承载的 Chat/Responses 缓冲流统一观测 `first_token_ms`，跳过注释、心跳与空占位并在首个真实模型输出事件处记录首字耗时。
+
+
+## v0.2.56：对齐桌面客户端 1.3.9 的聊天、图片、文档与签到链路
+
+**协议依据。** 重新解包 `商汤小浣熊-1.3.9-amd64.deb`（`@raccoon/office-desktop` 1.3.9，内置 box-agent 1.0.10 / openai-python 2.8.0 / CPython 3.12.16）并做真实请求验证。六个链路（Chat Completions、Responses、Anthropic Messages、图片生成/编辑、文档/附件、签到/活动）均没有客户端请求签名、HMAC 负载签名或设备证明：请求只依赖 Bearer access token、可选 `X-Org-Code`、会话/轮次/标题头和客户端身份头；云文件上传/下载地址由服务端签发，客户端只校验并转发。唯一发现的 HMAC 派生头是桌面心跳 `GET /api/web/desktop/v1/runtime/hb` 的 `X-Raccoon-Runtime-Id`：`window = floor(nowMs / 300000)`，以账号 `user_info.uuid` 小写值作为 HMAC-SHA256 密钥对 `String(window)` 计算，取前 16 字节并设置 UUID v8/variant 位。该算法已实现为 `raccoonoauth.RuntimeID` 并用桌面测试向量（uuid `123e4567-e89b-12d3-a456-426614174000`、`nowMs=1700000000000` → `d5e8f6e2-5090-8cc5-b388-412cd02e9d95`）锁定；心跳不属于推理反代链路，网关不伪造 `X-Client-Device-Id`。
+
+**聊天协议 1.3.9。**
+
+- 客户端版本升为 `v1.3.9`；主对话不再发送 `X-RACCOON-Call-Kind`（旧版固定 `main_chat`，1.3.9 主对话省略该头；签到带 `main_chat` 会导致 `ineligible`）。仅当调用方显式提供已知内部类型（`title_generate`、`context_summary`、`utility`、`subagent_step`、`memory_extract`、`memory_experience`、`experience_extract`、`experience_consolidate`）时才透传。
+- 所有小浣熊聊天轮次发送 `X-RACCOON-Title`：优先使用入站头（去除控制字符、长度受限），否则默认 `Box-Agent`。
+- 补齐 OpenAI SDK 2.8.0 出站头：`X-Stainless-Raw-Response: raw`、`X-Stainless-Read-Timeout: 1200.0`，与既有 `User-Agent: AsyncOpenAI/Python 2.8.0`、`X-Stainless-*`、`X-Client-Name: @raccoon/office-desktop`、`X-Client-Platform: desktop-<os>-<arch>`、`X-Client-Version: v1.3.9`、`X-Client-Channel: official` 保持一致。流式请求继续使用 `Accept-Encoding: identity` 以稳定逐帧解析（官方 httpx 默认 `gzip, deflate`，这是网关侧刻意保留的传输差异）。
+- 认证刷新对齐 1.3.9：HTTP 401 或 HTTP 200 JSON 业务拒绝（顶层/错误 `code` 为 `200003`/`"200003"`，或错误文本含 `authorization_verify_error`/`200003`，且不是网关限流码 `200109`）时，使用被拒绝的令牌强制刷新一次并重放请求；重试后仍为业务拒绝则按 HTTP 401 路径处理。流式 SSE 与正常成功响应不扫描正文，正常回复内容即使包含数字 `200003` 也不会触发刷新。刷新沿用仓库既有的渲染器 Bearer 旧令牌 `/api/web/auth/v1/refresh` 流程（`lifecycle.go`），未改为 box-agent auth.json 的无 `Authorization` 刷新变体。
+- 请求体保持代理语义：客户端显式提供的 `max_tokens`、`reasoning_effort`、`thinking`、未知字段与工具定义原样保留，现有 `raccoonoauth` 归一化逻辑继续生效；不强制套用桌面按 catalog `raccoonThinking`/`maxTokens` 生成的默认值或裁剪，避免覆盖调用方显式参数。桌面 1.3.9 与该行为的差异属于网关有意保留的兼容选择。
+- 桌面存在两套身份：box-agent 推理请求用 `@raccoon/office-desktop` / `v1.3.9` / `desktop-<os>-<arch>`；Electron 渲染器请求用 `raccoon-work` / `1.3.9` / `desktop-<os>` / `X-Client-Page`。二者不混用。
+- 模型目录请求追加 `?include_upgrade_model_previews=true`，超时改为 10 秒；仍只返回可见模型，不换号或造假默认模型。
+
+**图片生成/编辑链路。**
+
+- 新增 `backend/internal/service/raccoon_images.go`，在网关 `/v1/images/generations`、`/v1/images/edits`（含根路径别名）中支持小浣熊 OAuth 账号：生成走 `POST https://xiaohuanxiong.com/api/web/llm/v2/images/gen`，JSON `{model, prompt, size, ...}`（默认模型 `gpt-image-1`，默认尺寸 `1024x1024`）；编辑走 `POST .../images/edits`，multipart 字段 `prompt`、`size`（及可选质量/背景/格式字段）和重复的 `image` 文件段，**不发送 `model` 字段**。若生成请求带参考图（multipart `image` 或 JSON data URL），自动改走编辑端点。
+- 请求头与 box-agent `GenerateImageTool` 一致：`Accept: application/json, image/*`、`Authorization: Bearer`、可选 `X-Org-Code`、`X-RACCOON-Session-ID`、`X-RACCOON-Turn-ID`、`X-RACCOON-Title`；不带 `X-RACCOON-Call-Kind`、不带 box-agent `X-Client-*` 推理身份头。
+- 尺寸归一化复刻 box-agent：生成端点按 16 像素网格对齐并保证至少 1024×1024 像素（规范比例 1:1、16:9、9:16、4:3、3:4、3:2、2:3、21:9 按单位网格放大；其他比例按像素预算放大后再向上取 16 的倍数）；编辑端点对已满足 1024×1024 像素的显式尺寸原样保留，否则等比放大。`auto`/空值使用 `1024x1024`。
+- 响应既支持原始 `image/*` 字节（网关封装为 `data[].b64_json`），也支持 OpenAI Images JSON 以及 `code==0` 信封中的 `b64_json`/`base64`/`image_base64`/`image`/`url`/`signed_url` 等字段；统一输出 `application/json; charset=utf-8` 的 OpenAI Images 形状并提取用量、图片数与输出尺寸。
+- 错误与生命周期：HTTP 401 或业务码 `200003`（数字或字符串）触发一次凭证刷新重试，第二次仍失败返回 401 `token_expired`；`200109` 按账号限制处理并进入冷却；`1000007` 按积分不足切换账号；未知业务码映射 502。`n>1`、`stream`、`response_format!=b64_json`、SVG/partial_images 等不支持选项显式返回 400；`mask` 与参考图支持 multipart 或 base64 data URL，拒绝远程 URL/非图片类型。
+- 路由、处理器、能力与调度：`/v1/images/*` 放行 `PlatformRaccoon`，`SupportsOpenAIImageCapability` 允许小浣熊 OAuth，图片调度按解析后的目标平台选择账号（兼容原有 OpenAI 调用），分组仍需开启 `allow_image_generation`。同一分组在开启异步图片任务（对象存储）时也可通过 `/v1/images/*/async` 提交小浣熊任务并轮询 `/v1/images/tasks/:id`。图片请求体在桌面字段之外透传客户端显式提供的质量/背景/格式等 OpenAI Images 可选字段（桌面只发送 `model`/`prompt`/`size`），未提供时请求体与桌面一致。
+
+**文档/附件链路。**
+
+- `raccoonoauth/document_extract.go` 新增纯 Go 文档文本提取：PDF（内容流与 ToUnicode CMap 尽力解析，压缩流上限 32 MiB）、DOCX（WordprocessingML）、XLSX（共享字符串、内联字符串、多工作表行）、PPTX（按页序提取）；文本规范化后作为文本块注入。无法提取（扫描件/损坏/无文本）或超限返回明确附件错误，不静默丢弃。
+- `PrepareChatAttachments` 现在覆盖 Chat `file` 内联文本与 PDF/DOCX/XLSX/PPTX data URL；Responses `input_file`、Anthropic `document` 经现有桥转换为 Chat `file` 后走同一路径；`file_id`、`file_url` 或非 user 附件继续显式拒绝。单文件 32 MiB、提取文本总上限 4 MiB；未知二进制类型（如图片文件块）保持原样。
+- 桌面本地聊天的文档实际通过 ACP `resource_link` + 本地工具读取，不走 HTTP 上传；网关的文档链路以 OpenAI/Responses/Anthropic 客户端附件为入口。桌面 1.3.9 额外包含的原生 agent 文件上传/绑定（`/api/web/office/v3/agent/files`、`/agent/sessions/{id}/binding`）与 Cloud Files（`/api/web/cloud_agent/v1/files`）协议已逆向记录，但本网关当前离线聊天转发不代理这些管理/云端存储端点。
+
+**自动签到链路 1.3.9。**
+
+- 流程顺序对齐桌面：日历查询 → 当日题目 `activity_cases` → 社区协议 `GET /winter/consent`（`accepted` 必须为布尔值；false 时才 `POST {accepted:true}`）→ 注册 `local_turns` → 聊天完成 → 先调用 `local_turns/complete`，若仍为 `pending` 再按 `[2s, 10s, 20s, 30s, 60s]` 退避轮询 `local_turns/status`，直到 `first_success` / `already_done` / `ineligible`。
+- 请求头与超时：社区 calendar/consent 只带 `Authorization`（POST 加 JSON `Content-Type`），不发 `X-Org-Code`；`local_turns` 使用渲染器身份 `X-Client-Name: raccoon-work`、`X-Client-Version: 1.3.9`、`X-Client-Platform: desktop-<os>`、`X-Client-Page: background`，不发 `X-Org-Code`、`X-Client-Channel` 或设备号；所有活动/本地轮次请求 8 秒超时。仅 `local_turns` 创建在 502/503/504 或网络错误时重试一次，`complete`/`status` 不重试。
+- 聊天轮模型改为 1.3.9 builtin 自动路由默认 `raccoon-405a1c`、`max_tokens: 100000`，`X-RACCOON-Title` 取题目文本前 15 个 Unicode 码点（空白折叠、控制字符清理，空则回退题目名/`Box-Agent`），仍不发送 `X-RACCOON-Call-Kind`。`first_success` 不再因回执或日期字段缺失误判失败，回执/日期用于结果展示。
+- 真实凭证实测（3 个账号）：`POST /api/v1/admin/raccoon-tasks/run` 后三个账号均 `success`，回执 `1198669`、`1198670`、`1198671`；概览显示 3/3 已签到。测试轮刚结束的 `local_turns` 响应与桌面退避一致。
+
+**真实网关验证摘要（本机 PostgreSQL + Redis + 本次构建，独立测试分组/API Key）。**
+
+- Chat Completions / Responses / Anthropic Messages：非流式与流式文本、工具调用（Chat 工具续写、Responses flat tools、Messages tool_use）、图片输入识别、DOCX 附件（非流式三协议 + 流式三协议）全部 200 且内容/终止帧校验通过（矩阵 12/12）。
+- 图片：`/v1/images/generations`（512x512 归一化为 1024x1024，gpt-image-1，约 13.6s，返回 1 张 b64_json 与 usage）与 `/v1/images/edits`（multipart PNG，约 14.8s，返回 b64_json 与 image/text token usage）均 200。
+- 模型目录：三个账号同步均 200 并返回 10 个可见模型。
+- 单测：`./internal/pkg/raccoonoauth`、`./internal/pkg/apicompat`、`./internal/service -run TestRaccoon...`、`./internal/handler -run TestOpenAIImages|TestRaccoon|TestImageTask|TestImages` 通过。

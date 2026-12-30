@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/pkg/raccoonoauth"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/tlsfingerprint"
 	"github.com/stretchr/testify/require"
 )
 
@@ -24,16 +25,17 @@ import (
 // chat completion SSE response. It records each request for assertions.
 type raccoonCheckinMockUpstream struct {
 	HTTPUpstream
-	mu          sync.Mutex
-	requests    []*http.Request
-	bodies      map[string][]string
-	checkinBody string // status returned by local_turns/status, default pending→first_success
-	statusCalls int
-	calendar    string
-	noConsent   bool
-	caseNone    bool
-	chatStatus  int
-	chatBody    string
+	mu           sync.Mutex
+	requests     []*http.Request
+	bodies       map[string][]string
+	checkinBody  string // status returned by local_turns/status, default pending→first_success
+	statusCalls  int
+	calendar     string
+	noConsent    bool
+	completeBody string
+	caseNone     bool
+	chatStatus   int
+	chatBody     string
 }
 
 func (u *raccoonCheckinMockUpstream) Do(req *http.Request, proxyURL string, accountID int64, accountConcurrency int) (*http.Response, error) {
@@ -68,6 +70,9 @@ func (u *raccoonCheckinMockUpstream) Do(req *http.Request, proxyURL string, acco
 		}
 		return respond(200, `{"biz_code":"success","data":{"activity_status":"active","cycles":[{"days":[{"date":"2026-12-20","status":"`+status+`"}]}]}}`), nil
 	case req.URL.Host == "community.xiaohuanxiong.com" && strings.HasSuffix(req.URL.Path, "/winter/consent"):
+		if req.Method == http.MethodGet {
+			return respond(200, `{"biz_code":"success","data":{"accepted":false}}`), nil
+		}
 		if u.noConsent {
 			return respond(200, `{"biz_code":"success","data":{"accepted":false}}`), nil
 		}
@@ -82,7 +87,11 @@ func (u *raccoonCheckinMockUpstream) Do(req *http.Request, proxyURL string, acco
 		}
 		return respond(200, `{"biz_code":"OK","code":0,"data":{"activity_code":"2026-winter","session_id":"`+sessionFromBody(body)+`","turn_id":"`+turnFromBody(body)+`","checkin":`+checkin+`}}`), nil
 	case strings.HasSuffix(req.URL.Path, "/local_turns/complete"):
-		return respond(200, `{"biz_code":"OK","code":0,"data":{"activity_code":"2026-winter","session_id":"`+sessionFromBody(body)+`","turn_id":"`+turnFromBody(body)+`","checkin":{"status":"first_success","receipt_id":"777"}}}`), nil
+		checkin := u.completeBody
+		if checkin == "" {
+			checkin = `{"status":"pending"}`
+		}
+		return respond(200, `{"biz_code":"OK","code":0,"data":{"activity_code":"2026-winter","session_id":"`+sessionFromBody(body)+`","turn_id":"`+turnFromBody(body)+`","checkin":`+checkin+`}}`), nil
 	case req.URL.Path == "/api/web/office/v3/activity_cases/local_turns":
 		return respond(200, `{"biz_code":"OK","code":0,"data":{"activity_code":"2026-winter","session_id":"`+sessionFromBody(body)+`","turn_id":"`+turnFromBody(body)+`"}}`), nil
 	case req.URL.Path == "/api/web/llm/v2/chat/completions":
@@ -128,6 +137,7 @@ func newRaccoonTestClient(upstream HTTPUpstream, account *Account, now time.Time
 func TestRaccoonCheckinProtocolHeadersAndFlow(t *testing.T) {
 	upstream := &raccoonCheckinMockUpstream{}
 	account := raccoonTestAccount()
+	account.Credentials["office_identity"] = "org-checkin"
 	fixedNow := time.Date(2026, 12, 20, 1, 0, 0, 0, time.UTC)
 	client := newRaccoonTestClient(upstream, account, fixedNow)
 
@@ -137,23 +147,34 @@ func TestRaccoonCheckinProtocolHeadersAndFlow(t *testing.T) {
 	require.Equal(t, "777", result.ReceiptID)
 	require.Equal(t, "2026-12-20", result.CheckinDate)
 
-	// Order: calendar → consent → activity case → local turn register → chat → status → complete.
+	// Order: calendar → consent GET → consent POST → activity case → local turn register → chat → complete → status.
 	var paths []string
 	for _, req := range upstream.requests {
 		paths = append(paths, req.URL.Host+req.URL.Path)
 	}
 	require.Equal(t, []string{
 		"community.xiaohuanxiong.com/api/web/community/v1/activities/2026-winter/checkin/calendar",
-		"community.xiaohuanxiong.com/api/web/community/v1/winter/consent",
 		"xiaohuanxiong.com/api/web/office/v3/activity_cases",
+		"community.xiaohuanxiong.com/api/web/community/v1/winter/consent",
+		"community.xiaohuanxiong.com/api/web/community/v1/winter/consent",
 		"xiaohuanxiong.com/api/web/office/v3/activity_cases/local_turns",
 		"xiaohuanxiong.com/api/web/llm/v2/chat/completions",
-		"xiaohuanxiong.com/api/web/office/v3/activity_cases/local_turns/status",
 		"xiaohuanxiong.com/api/web/office/v3/activity_cases/local_turns/complete",
+		"xiaohuanxiong.com/api/web/office/v3/activity_cases/local_turns/status",
 	}, paths)
 
+	calendarReq := upstream.findRequest("community.xiaohuanxiong.com", "/api/web/community/v1/activities/2026-winter/checkin/calendar")
+	require.Empty(t, calendarReq.Header.Get("X-Org-Code"), "renderer community helper sends only Authorization")
+	consentReq := upstream.findRequest("community.xiaohuanxiong.com", "/api/web/community/v1/winter/consent")
+	require.Empty(t, consentReq.Header.Get("X-Org-Code"))
+
 	reg := upstream.findRequest("xiaohuanxiong.com", "/api/web/office/v3/activity_cases/local_turns")
-	require.Equal(t, raccoonDesktopClientName, reg.Header.Get("X-Client-Name"))
+	require.Equal(t, "raccoon-work", reg.Header.Get("X-Client-Name"))
+	require.Equal(t, "desktop-"+raccoonDesktopOS(), reg.Header.Get("X-Client-Platform"))
+	require.Equal(t, "1.3.9", reg.Header.Get("X-Client-Version"))
+	require.Equal(t, "background", reg.Header.Get("X-Client-Page"))
+	require.Empty(t, reg.Header.Get("X-Org-Code"))
+	require.Empty(t, reg.Header.Get("X-Client-Channel"))
 	var regPayload map[string]string
 	require.NoError(t, json.Unmarshal([]byte(upstream.bodies["xiaohuanxiong.com/api/web/office/v3/activity_cases/local_turns"][0]), &regPayload))
 	sessionID, turnID := regPayload["session_id"], regPayload["turn_id"]
@@ -163,18 +184,19 @@ func TestRaccoonCheckinProtocolHeadersAndFlow(t *testing.T) {
 	chat := upstream.findRequest("xiaohuanxiong.com", "/api/web/llm/v2/chat/completions")
 	require.Equal(t, sessionID, chat.Header.Get(raccoonSessionIDHeader))
 	require.Equal(t, turnID, chat.Header.Get(raccoonTurnIDHeader))
-	require.Equal(t, "生产班组交接待办表", chat.Header.Get(raccoonTitleHeader))
+	require.Equal(t, "请完成任务", chat.Header.Get(raccoonTitleHeader))
 	// The check-in turn must NOT carry X-RACCOON-Call-Kind.
 	require.Empty(t, chat.Header.Get(raccoonCallKindHeader))
 	require.Equal(t, "AsyncOpenAI/Python 2.8.0", chat.Header.Get("User-Agent"))
-	require.Equal(t, "v1.3.3", chat.Header.Get("X-Client-Version"))
+	require.Equal(t, "v1.3.9", chat.Header.Get("X-Client-Version"))
+	require.Equal(t, "org-checkin", chat.Header.Get("X-Org-Code"))
 	require.Equal(t, "Bearer "+account.GetCredential("access_token"), chat.Header.Get("Authorization"))
 
 	var chatPayload map[string]any
 	require.NoError(t, json.Unmarshal([]byte(upstream.bodies["xiaohuanxiong.com/api/web/llm/v2/chat/completions"][0]), &chatPayload))
 	require.Equal(t, raccoonCheckinModel, chatPayload["model"])
 	require.Equal(t, true, chatPayload["stream"])
-	require.Equal(t, float64(80000), chatPayload["max_tokens"])
+	require.Equal(t, float64(100000), chatPayload["max_tokens"])
 	require.Equal(t, raccoonActivityCode, localTurnValue([]byte(upstream.bodies["xiaohuanxiong.com/api/web/office/v3/activity_cases/local_turns"][0]), "activity_code"))
 
 	// No header override leaked the call kind or cookie.
@@ -209,14 +231,20 @@ func TestRaccoonCheckinAlreadyDoneFromStatus(t *testing.T) {
 	require.NotNil(t, upstream.findRequest("xiaohuanxiong.com", "/api/web/office/v3/activity_cases/local_turns/complete"))
 }
 
-func TestRaccoonCheckinIneligibleDoesNotComplete(t *testing.T) {
+func TestRaccoonCheckinIneligibleCompletesOnceBeforeStatus(t *testing.T) {
 	upstream := &raccoonCheckinMockUpstream{checkinBody: `{"status":"ineligible"}`}
 	account := raccoonTestAccount()
 	client := newRaccoonTestClient(upstream, account, time.Date(2026, 12, 20, 1, 0, 0, 0, time.UTC))
 	result, err := client.runCheckin(context.Background(), account.GetCredential("access_token"))
 	require.NoError(t, err)
 	require.Equal(t, "ineligible", result.Status)
-	require.Nil(t, upstream.findRequest("xiaohuanxiong.com", "/api/web/office/v3/activity_cases/local_turns/complete"))
+	completeCalls := 0
+	for _, req := range upstream.requests {
+		if strings.HasSuffix(req.URL.Path, "/local_turns/complete") {
+			completeCalls++
+		}
+	}
+	require.Equal(t, 1, completeCalls, "desktop calls complete once before polling status")
 }
 
 func TestRaccoonCheckinPendingTimesOut(t *testing.T) {
@@ -816,11 +844,55 @@ func TestRaccoonCheckinInvalidCaseIsReported(t *testing.T) {
 	require.Contains(t, err.Error(), "activity case")
 }
 
-func TestRaccoonTaskClientHeadersDoNotIncludeCallKind(t *testing.T) {
+func TestRaccoonRendererHeadersUseDesktopWorkbenchProfile(t *testing.T) {
 	req := httptest.NewRequest(http.MethodPost, "https://xiaohuanxiong.com/api/web/office/v3/activity_cases/local_turns", nil)
-	applyRaccoonTaskClientHeaders(req)
-	require.Equal(t, "@raccoon/office-desktop", req.Header.Get("X-Client-Name"))
-	require.Equal(t, "v1.3.3", req.Header.Get("X-Client-Version"))
-	require.Equal(t, "official", req.Header.Get("X-Client-Channel"))
+	applyRaccoonRendererHeaders(req)
+	require.Equal(t, "raccoon-work", req.Header.Get("X-Client-Name"))
+	require.Equal(t, "1.3.9", req.Header.Get("X-Client-Version"))
+	require.Equal(t, "desktop-"+raccoonDesktopOS(), req.Header.Get("X-Client-Platform"))
+	require.Equal(t, "background", req.Header.Get("X-Client-Page"))
+	require.Empty(t, req.Header.Get("X-Client-Channel"))
+	require.Empty(t, req.Header.Get("X-Client-Device-ID"))
 	require.Empty(t, req.Header.Get(raccoonCallKindHeader))
+}
+
+type raccoonUpstreamFunc func(req *http.Request, proxyURL string, accountID int64, accountConcurrency int) (*http.Response, error)
+
+func (f raccoonUpstreamFunc) Do(req *http.Request, proxyURL string, accountID int64, accountConcurrency int) (*http.Response, error) {
+	return f(req, proxyURL, accountID, accountConcurrency)
+}
+
+func (f raccoonUpstreamFunc) DoWithTLS(req *http.Request, proxyURL string, accountID int64, accountConcurrency int, _ *tlsfingerprint.Profile) (*http.Response, error) {
+	return f(req, proxyURL, accountID, accountConcurrency)
+}
+
+func TestRaccoonLocalTurnCreateRetriesOnceOnTransientFailure(t *testing.T) {
+	var attempts int
+	upstream := raccoonUpstreamFunc(func(req *http.Request, proxyURL string, accountID int64, accountConcurrency int) (*http.Response, error) {
+		attempts++
+		status := http.StatusServiceUnavailable
+		if attempts > 1 {
+			status = http.StatusOK
+		}
+		body := `{"biz_code":"OK","code":0,"data":{"activity_code":"2026-winter","session_id":"s","turn_id":"t"}}`
+		return &http.Response{StatusCode: status, Header: http.Header{"Content-Type": []string{"application/json"}}, Body: io.NopCloser(strings.NewReader(body))}, nil
+	})
+	account := raccoonTestAccount()
+	client := newRaccoonTestClient(upstream, account, time.Date(2026, 12, 20, 1, 0, 0, 0, time.UTC))
+	_, err := client.localTurn(context.Background(), "token", "", "s", "t")
+	require.NoError(t, err)
+	require.Equal(t, 2, attempts)
+
+	// complete/status are never retried.
+	for _, action := range []string{"complete", "status"} {
+		attempts = 0
+		upstream := raccoonUpstreamFunc(func(req *http.Request, proxyURL string, accountID int64, accountConcurrency int) (*http.Response, error) {
+			attempts++
+			return &http.Response{StatusCode: http.StatusServiceUnavailable, Header: http.Header{"Content-Type": []string{"application/json"}}, Body: io.NopCloser(strings.NewReader("{}"))}, nil
+		})
+		client := newRaccoonTestClient(upstream, account, time.Date(2026, 12, 20, 1, 0, 0, 0, time.UTC))
+		_, err := client.localTurn(context.Background(), "token", action, "s", "t")
+		require.Error(t, err)
+		require.Equal(t, 1, attempts, action)
+	}
 }

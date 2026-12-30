@@ -163,14 +163,30 @@ func TestApplyRaccoonConversationHeaders(t *testing.T) {
 	uuidPattern := regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-5[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$`)
 	require.Regexp(t, uuidPattern, req.Header.Get("X-RACCOON-Session-ID"))
 	require.Regexp(t, uuidPattern, req.Header.Get("X-RACCOON-Turn-ID"))
-	require.Equal(t, "main_chat", req.Header.Get("X-RACCOON-Call-Kind"))
+	require.Empty(t, req.Header.Get("X-RACCOON-Call-Kind"))
+	require.Equal(t, "Box-Agent", req.Header.Get("X-RACCOON-Title"))
 	require.Equal(t, req.Header.Get("X-RACCOON-Session-ID"), deriveRaccoonConversationIDs(raccoonSessionTestAccount(7), inbound, raccoonSessionBody(`{"role":"user","content":"different"}`)).Session)
+
+	utilityHeaders := http.Header{}
+	utilityHeaders.Set("X-RACCOON-Title", "  My Chat  ")
+	utilityHeaders.Set("X-RACCOON-Call-Kind", "context_summary")
+	utility := httptest.NewRequest(http.MethodPost, RaccoonChatURL, nil)
+	applyRaccoonConversationHeaders(utility, raccoonSessionTestAccount(7), utilityHeaders, body)
+	require.Equal(t, "My Chat", utility.Header.Get("X-RACCOON-Title"))
+	require.Equal(t, "context_summary", utility.Header.Get("X-RACCOON-Call-Kind"))
+
+	rejectedHeaders := http.Header{}
+	rejectedHeaders.Set("X-RACCOON-Call-Kind", "main_chat")
+	rejectedKind := httptest.NewRequest(http.MethodPost, RaccoonChatURL, nil)
+	applyRaccoonConversationHeaders(rejectedKind, raccoonSessionTestAccount(7), rejectedHeaders, body)
+	require.Empty(t, rejectedKind.Header.Get("X-RACCOON-Call-Kind"))
 
 	other := httptest.NewRequest(http.MethodPost, RaccoonChatURL, nil)
 	applyRaccoonConversationHeaders(other, &Account{ID: 7, Platform: "openai"}, inbound, body)
 	require.Empty(t, other.Header.Get("X-RACCOON-Session-ID"))
 	require.Empty(t, other.Header.Get("X-RACCOON-Turn-ID"))
 	require.Empty(t, other.Header.Get("X-RACCOON-Call-Kind"))
+	require.Empty(t, other.Header.Get("X-RACCOON-Title"))
 }
 
 func TestRaccoonChatDispatchCarriesStableSessionHeaders(t *testing.T) {
@@ -195,9 +211,10 @@ func TestRaccoonChatDispatchCarriesStableSessionHeaders(t *testing.T) {
 	firstTurn := upstream.lastReq.Header.Get("X-RACCOON-Turn-ID")
 	require.NotEmpty(t, firstSession)
 	require.NotEmpty(t, firstTurn)
-	require.Equal(t, "main_chat", upstream.lastReq.Header.Get("X-RACCOON-Call-Kind"))
+	require.Empty(t, upstream.lastReq.Header.Get("X-RACCOON-Call-Kind"))
+	require.Equal(t, "Box-Agent", upstream.lastReq.Header.Get("X-RACCOON-Title"))
 	require.Equal(t, "@raccoon/office-desktop", upstream.lastReq.Header.Get("X-Client-Name"))
-	require.Equal(t, "v1.3.3", upstream.lastReq.Header.Get("X-Client-Version"))
+	require.Equal(t, "v1.3.9", upstream.lastReq.Header.Get("X-Client-Version"))
 	require.Equal(t, "official", upstream.lastReq.Header.Get("X-Client-Channel"))
 	require.Equal(t, "AsyncOpenAI/Python 2.8.0", upstream.lastReq.Header.Get("User-Agent"))
 	require.Equal(t, "python", upstream.lastReq.Header.Get("X-Stainless-Lang"))

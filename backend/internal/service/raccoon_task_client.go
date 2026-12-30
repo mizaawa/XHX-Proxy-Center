@@ -17,17 +17,28 @@ import (
 	"github.com/google/uuid"
 )
 
-// Official Raccoon 1.3.3 daily activity ("2026-winter" 21-day check-in).
-// The desktop client opens the activity, fetches today's case and submits one
-// LLM turn registered as a local activity turn. The server grants the daily
-// check-in when that turn completes with the official client shape.
+// Official Raccoon 1.3.9 daily activity ("2026-winter" 21-day check-in).
+// The desktop client opens the activity, checks consent, fetches today's case
+// and submits one LLM turn registered as a local activity turn. Once the turn
+// stream ends the client calls local_turns/complete, then polls
+// local_turns/status with the desktop backoff schedule [2s, 10s, 20s, 30s,
+// 60s] until the check-in settles. The server grants the daily check-in when
+// that turn completes with the official client shape.
 const (
 	raccoonActivityCode         = "2026-winter"
-	raccoonCheckinModel         = "raccoon-090dd3"
-	raccoonCheckinMaxTokens     = 80000
+	raccoonCheckinModel         = "raccoon-405a1c"
+	raccoonCheckinMaxTokens     = 100000
 	raccoonCheckinMaxSSEBytes   = 8 << 20
 	raccoonCheckinDefaultPrompt = "完成今天的活动任务"
 )
+
+var raccoonCheckinPollBackoff = []time.Duration{
+	2 * time.Second,
+	10 * time.Second,
+	20 * time.Second,
+	30 * time.Second,
+	60 * time.Second,
+}
 
 var (
 	raccoonTaskOfficeOrigin    = "https://xiaohuanxiong.com"
@@ -89,18 +100,20 @@ type raccoonClient struct {
 	requestTimeout   time.Duration
 	completionWindow time.Duration
 	pollInterval     time.Duration
+	pollBackoff      []time.Duration
 	now              func() time.Time
 }
 
 func newRaccoonCheckinClient(upstream HTTPUpstream, account *Account) *raccoonClient {
+	backoff := append([]time.Duration(nil), raccoonCheckinPollBackoff...)
 	return &raccoonClient{
 		upstream:         upstream,
 		account:          account,
 		officeOrigin:     raccoonTaskOfficeOrigin,
 		communityOrigin:  raccoonTaskCommunityOrigin,
-		requestTimeout:   30 * time.Second,
+		requestTimeout:   8 * time.Second,
 		completionWindow: 240 * time.Second,
-		pollInterval:     2 * time.Second,
+		pollBackoff:      backoff,
 		now:              time.Now,
 	}
 }
@@ -133,20 +146,6 @@ func (t raccoonTaskTransport) RoundTrip(req *http.Request) (*http.Response, erro
 	}
 	clone := req.Clone(WithHTTPUpstreamRedirectsDisabled(req.Context()))
 	return t.upstream.Do(clone, proxy, t.account.ID, t.account.Concurrency)
-}
-
-func applyRaccoonTaskClientHeaders(req *http.Request) {
-	if req == nil {
-		return
-	}
-	headers := req.Header
-	headers.Set("X-Client-Name", raccoonDesktopClientName)
-	headers.Set("X-Client-Platform", "desktop-"+raccoonDesktopOS()+"-"+raccoonDesktopArch())
-	headers.Set("X-Client-Version", raccoonDesktopClientVersion)
-	headers.Set("X-Client-Channel", raccoonDesktopClientChannel)
-	if version := raccoonClientOSVersion(); version != "" {
-		headers.Set("X-Client-OS-Version", version)
-	}
 }
 
 func (c *raccoonClient) doJSON(ctx context.Context, req *http.Request, maxBytes int64) (int, []byte, error) {
@@ -221,9 +220,7 @@ func (c *raccoonClient) calendarTodayStatus(ctx context.Context, token, date str
 	}
 	req.Header.Set("Accept", "application/json")
 	req.Header.Set("Authorization", "Bearer "+token)
-	if err := applyRaccoonIdentity(req, c.account); err != nil {
-		return "", err
-	}
+	stripRaccoonCredentialHeaders(req)
 	reqCtx, cancel := context.WithTimeout(ctx, c.requestTimeout)
 	defer cancel()
 	status, body, err := c.doJSON(reqCtx, req, 1<<20)
@@ -261,30 +258,40 @@ func (c *raccoonClient) calendarTodayStatus(ctx context.Context, token, date str
 	return "", errors.New("raccoon calendar has no entry for today")
 }
 
-func (c *raccoonClient) allowConsent(ctx context.Context, token string) error {
-	payload, err := json.Marshal(map[string]bool{"accepted": true})
-	if err != nil {
-		return errors.New("raccoon consent request unavailable")
+func (c *raccoonClient) consentRequest(ctx context.Context, token string, accept bool) (bool, error) {
+	var payload []byte
+	if accept {
+		var err error
+		payload, err = json.Marshal(map[string]bool{"accepted": true})
+		if err != nil {
+			return false, errors.New("raccoon consent request unavailable")
+		}
 	}
 	u := c.communityOrigin + "/api/web/community/v1/winter/consent"
-	req, err := http.NewRequest(http.MethodPost, u, bytes.NewReader(payload))
+	var bodyReader io.Reader
+	method := http.MethodGet
+	if accept {
+		method = http.MethodPost
+		bodyReader = bytes.NewReader(payload)
+	}
+	req, err := http.NewRequest(method, u, bodyReader)
 	if err != nil {
-		return errors.New("raccoon consent request unavailable")
+		return false, errors.New("raccoon consent request unavailable")
 	}
 	req.Header.Set("Accept", "application/json")
-	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("Authorization", "Bearer "+token)
-	if err := applyRaccoonIdentity(req, c.account); err != nil {
-		return err
+	if accept {
+		req.Header.Set("Content-Type", "application/json")
 	}
+	req.Header.Set("Authorization", "Bearer "+token)
+	stripRaccoonCredentialHeaders(req)
 	reqCtx, cancel := context.WithTimeout(ctx, c.requestTimeout)
 	defer cancel()
 	status, body, err := c.doJSON(reqCtx, req, 1<<20)
 	if err != nil {
-		return errors.New("raccoon consent request failed")
+		return false, errors.New("raccoon consent request failed")
 	}
 	if status != http.StatusOK {
-		return fmt.Errorf("raccoon consent HTTP %d", status)
+		return false, fmt.Errorf("raccoon consent HTTP %d", status)
 	}
 	var envelope struct {
 		BizCode string `json:"biz_code"`
@@ -292,7 +299,25 @@ func (c *raccoonClient) allowConsent(ctx context.Context, token string) error {
 			Accepted *bool `json:"accepted"`
 		} `json:"data"`
 	}
-	if json.Unmarshal(body, &envelope) != nil || envelope.BizCode != "success" || envelope.Data.Accepted == nil || !*envelope.Data.Accepted {
+	if json.Unmarshal(body, &envelope) != nil || envelope.BizCode != "success" || envelope.Data.Accepted == nil {
+		return false, errors.New("raccoon consent response invalid")
+	}
+	return *envelope.Data.Accepted, nil
+}
+
+func (c *raccoonClient) consentAccepted(ctx context.Context, token string) (bool, error) {
+	return c.consentRequest(ctx, token, false)
+}
+
+func (c *raccoonClient) allowConsent(ctx context.Context, token string) error {
+	accepted, err := c.consentRequest(ctx, token, true)
+	if err != nil {
+		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+			return err
+		}
+		return errors.New("raccoon consent was rejected")
+	}
+	if !accepted {
 		return errors.New("raccoon consent was rejected")
 	}
 	return nil
@@ -311,20 +336,36 @@ func (c *raccoonClient) localTurn(ctx context.Context, token, action, sessionID,
 	if action != "" {
 		u += "/" + action
 	}
-	req, err := http.NewRequest(http.MethodPost, u, bytes.NewReader(payload))
-	if err != nil {
-		return nil, errors.New("raccoon local turn request unavailable")
+	var (
+		status   int
+		body     []byte
+		attempts = 1
+	)
+	if action == "" {
+		// Only local_turns create is retried by the desktop renderer, once, on
+		// 502/503/504 or a fetch TypeError; complete/status are not retried.
+		attempts = 2
 	}
-	req.Header.Set("Accept", "application/json")
-	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("Authorization", "Bearer "+token)
-	if err := applyRaccoonIdentity(req, c.account); err != nil {
-		return nil, err
+	for attempt := 0; attempt < attempts; attempt++ {
+		req, reqErr := http.NewRequest(http.MethodPost, u, bytes.NewReader(payload))
+		if reqErr != nil {
+			return nil, errors.New("raccoon local turn request unavailable")
+		}
+		req.Header.Set("Accept", "application/json")
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Authorization", "Bearer "+token)
+		stripRaccoonCredentialHeaders(req)
+		applyRaccoonRendererHeaders(req)
+		reqCtx, cancel := context.WithTimeout(ctx, c.requestTimeout)
+		status, body, err = c.doJSON(reqCtx, req, 1<<20)
+		cancel()
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		if err == nil && status != http.StatusBadGateway && status != http.StatusServiceUnavailable && status != http.StatusGatewayTimeout {
+			break
+		}
 	}
-	applyRaccoonTaskClientHeaders(req)
-	reqCtx, cancel := context.WithTimeout(ctx, c.requestTimeout)
-	defer cancel()
-	status, body, err := c.doJSON(reqCtx, req, 1<<20)
 	if err != nil {
 		return nil, errors.New("raccoon local turn request failed")
 	}
@@ -377,13 +418,7 @@ func (c *raccoonClient) submitCheckinTurn(ctx context.Context, token string, ite
 	applyRaccoonClientHeaders(req)
 	req.Header.Set(raccoonSessionIDHeader, sessionID)
 	req.Header.Set(raccoonTurnIDHeader, turnID)
-	title := strings.TrimSpace(item.Name)
-	title = strings.Map(func(r rune) rune {
-		if r < 0x20 || r == 0x7f {
-			return -1
-		}
-		return r
-	}, title)
+	title := raccoonCheckinTitle(item.Prompt, item.Name)
 	if title != "" {
 		req.Header.Set(raccoonTitleHeader, title)
 	}
@@ -427,12 +462,18 @@ func (c *raccoonClient) runCheckin(ctx context.Context, token string) (*raccoonC
 		return &raccoonCheckinStatus{Status: "already_done", CheckinDate: date}, nil
 	}
 
-	if err := c.allowConsent(ctx, token); err != nil {
-		return nil, err
-	}
 	item, err := c.fetchActivityCase(ctx, date)
 	if err != nil {
 		return nil, err
+	}
+	accepted, err := c.consentAccepted(ctx, token)
+	if err != nil {
+		return nil, err
+	}
+	if !accepted {
+		if err := c.allowConsent(ctx, token); err != nil {
+			return nil, err
+		}
 	}
 	sessionID := uuid.NewString()
 	turnID := raccoonActivityTurnID(sessionID, raccoonActivityCode)
@@ -446,34 +487,89 @@ func (c *raccoonClient) runCheckin(ctx context.Context, token string) (*raccoonC
 		return nil, err
 	}
 
+	// Desktop pending runner calls complete first, then polls status with the
+	// [2s, 10s, 20s, 30s, 60s] backoff schedule until the check-in settles.
 	deadline := time.Now().Add(c.completionWindow)
 	lastStatus := "pending"
-	for {
-		checkin, err := c.localTurn(ctx, token, "status", sessionID, turnID)
-		if err != nil {
-			return nil, err
+	if completeCheckin, err := c.localTurn(ctx, token, "complete", sessionID, turnID); err == nil && completeCheckin != nil {
+		lastStatus = completeCheckin.Status
+		if completeCheckin.Status != "pending" {
+			return c.finalizeCheckin(completeCheckin, date)
 		}
-		if checkin != nil {
-			lastStatus = checkin.Status
-			switch checkin.Status {
-			case "first_success", "already_done":
-				// Finalize server-side bookkeeping; ignore its duplicate result.
-				_, _ = c.localTurn(ctx, token, "complete", sessionID, turnID)
-				return checkin, nil
-			case "ineligible":
-				return checkin, nil
-			}
+	}
+	backoff := c.pollBackoff
+	if len(backoff) == 0 {
+		backoff = raccoonCheckinPollBackoff
+	}
+	if c.pollInterval > 0 {
+		backoff = make([]time.Duration, len(raccoonCheckinPollBackoff))
+		for i := range backoff {
+			backoff[i] = c.pollInterval
 		}
-		if time.Now().After(deadline) {
+	}
+	for attempt := 0; attempt < 5; attempt++ {
+		delay := backoff[attempt%len(backoff)]
+		if time.Now().Add(delay).After(deadline) {
 			break
 		}
 		select {
 		case <-ctx.Done():
 			return nil, ctx.Err()
-		case <-time.After(c.pollInterval):
+		case <-time.After(delay):
+		}
+		checkin, err := c.localTurn(ctx, token, "status", sessionID, turnID)
+		if err != nil {
+			return nil, err
+		}
+		if checkin == nil {
+			continue
+		}
+		lastStatus = checkin.Status
+		switch checkin.Status {
+		case "first_success", "already_done", "ineligible":
+			return c.finalizeCheckin(checkin, date)
 		}
 	}
 	return &raccoonCheckinStatus{Status: lastStatus, CheckinDate: date}, nil
+}
+
+func (c *raccoonClient) finalizeCheckin(checkin *raccoonCheckinStatus, _ string) (*raccoonCheckinStatus, error) {
+	if checkin == nil {
+		return nil, errors.New("raccoon check-in status unavailable")
+	}
+	// Desktop settles on first_success/already_done/ineligible regardless of
+	// receipt metadata; the receipt/date pair only gates the lottery toast.
+	return checkin, nil
+}
+
+// raccoonCheckinTitle mirrors the desktop title helper: collapse whitespace,
+// strip control characters, and keep the first 15 code points (falling back to
+// the case name and then the default Box-Agent title).
+func raccoonCheckinTitle(prompt, name string) string {
+	for _, candidate := range []string{prompt, name} {
+		fields := strings.Fields(strings.Map(func(r rune) rune {
+			if r < 0x20 || r == 0x7f {
+				return ' '
+			}
+			return r
+		}, candidate))
+		joined := strings.TrimSpace(strings.Join(fields, " "))
+		if joined == "" {
+			continue
+		}
+		runes := []rune(joined)
+		if len(runes) > 15 {
+			runes = runes[:15]
+		}
+		return string(runes)
+	}
+	return raccoonDefaultRequestTitle
+}
+
+func stripRaccoonCredentialHeaders(req *http.Request) {
+	req.Header.Del("Cookie")
+	req.Header.Del("X-Api-Key")
+	req.Header.Del("X-Org-Code")
 }
 
 // applyRaccoonIdentity sets the organization header without imposing the chat

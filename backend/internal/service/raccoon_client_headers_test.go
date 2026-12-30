@@ -27,7 +27,7 @@ func TestRaccoonClientHeadersMatchOfficialDesktopClient(t *testing.T) {
 	require.Equal(t, "0", h.Get("X-Stainless-Retry-Count"))
 	require.Equal(t, "@raccoon/office-desktop", h.Get("X-Client-Name"))
 	require.Equal(t, "desktop-"+raccoonDesktopOS()+"-"+raccoonDesktopArch(), h.Get("X-Client-Platform"))
-	require.Equal(t, "v1.3.3", h.Get("X-Client-Version"))
+	require.Equal(t, "v1.3.9", h.Get("X-Client-Version"))
 	require.Equal(t, "official", h.Get("X-Client-Channel"))
 
 	// Client identity never touches authentication or organization headers.

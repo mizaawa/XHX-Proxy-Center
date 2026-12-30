@@ -7,22 +7,40 @@ import (
 	"strings"
 )
 
-// The official desktop client 1.3.3 ("@raccoon/office-desktop") runs chat
-// traffic through box-agent 1.0.8: an openai-python 2.8.0 client on bundled
-// CPython 3.12.16. Every chat request carries that client identity plus the
-// per-request correlation headers (X-RACCOON-Session-ID / -Turn-ID /
-// -Call-Kind). The Raccoon gateway treats traffic without the desktop
-// identity as a bare third-party caller. Reproduce the same stable values
-// here so outbound requests match the official client shape; no device id is
-// fabricated and no account-specific client fingerprint is claimed.
+// The official desktop client 1.3.9 ("@raccoon/office-desktop") runs chat
+// traffic through box-agent 1.0.10: an openai-python 2.8.0 client on bundled
+// CPython 3.12. Every chat request carries that client identity plus the
+// per-request correlation headers (X-RACCOON-Session-ID / -Turn-ID / -Title;
+// ordinary main-chat turns leave -Call-Kind empty). The Raccoon gateway treats
+// traffic without the desktop identity as a bare third-party caller. Reproduce
+// the same stable values here so outbound requests match the official client
+// shape; no device id is fabricated and no account-specific client fingerprint
+// is claimed.
 const (
 	raccoonDesktopClientName    = "@raccoon/office-desktop"
-	raccoonDesktopClientVersion = "v1.3.3"
+	raccoonDesktopClientVersion = "v1.3.9"
 	raccoonDesktopClientChannel = "official"
 	raccoonDesktopSDKVersion    = "2.8.0"
 	raccoonDesktopPythonVersion = "3.12.16"
-	raccoonCallKindMainChat     = "main_chat"
+
+	// Electron/renderer HTTP requests (check-in local_turn calls and other
+	// workbench fetches) use the desktop workbench identity profile rather than
+	// the box-agent LLM profile.
+	raccoonRendererClientName    = "raccoon-work"
+	raccoonRendererClientVersion = "1.3.9"
+	raccoonRendererClientPage    = "background"
 )
+
+func applyRaccoonRendererHeaders(req *http.Request) {
+	if req == nil {
+		return
+	}
+	headers := req.Header
+	headers.Set("X-Client-Name", raccoonRendererClientName)
+	headers.Set("X-Client-Platform", "desktop-"+raccoonDesktopOS())
+	headers.Set("X-Client-Version", raccoonRendererClientVersion)
+	headers.Set("X-Client-Page", raccoonRendererClientPage)
+}
 
 func raccoonDesktopOS() string {
 	switch runtime.GOOS {
@@ -129,6 +147,8 @@ func applyRaccoonClientHeaders(req *http.Request) {
 	headers.Set("X-Stainless-Runtime-Version", raccoonDesktopPythonVersion)
 	headers.Set("X-Stainless-Async", "async:asyncio")
 	headers.Set("X-Stainless-Retry-Count", "0")
+	headers.Set("X-Stainless-Raw-Response", "raw")
+	headers.Set("X-Stainless-Read-Timeout", "1200.0")
 	headers.Set("X-Client-Name", raccoonDesktopClientName)
 	headers.Set("X-Client-Platform", "desktop-"+raccoonDesktopOS()+"-"+raccoonDesktopArch())
 	headers.Set("X-Client-Version", raccoonDesktopClientVersion)

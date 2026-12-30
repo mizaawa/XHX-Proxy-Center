@@ -2250,6 +2250,12 @@ func (a *Account) SupportsOpenAIImageCapability(capability OpenAIImagesCapabilit
 	if capability == "" {
 		return true
 	}
+	if a.IsRaccoon() {
+		// Native Raccoon OAuth accounts expose generation and edit through
+		// /api/web/llm/v2/images/gen and /images/edits; the API-key-only
+		// Gemini fence must still exclude them.
+		return a.Type == AccountTypeOAuth && capability != OpenAIImagesCapabilityAPIKey
+	}
 	if !a.IsOpenAI() {
 		return false
 	}

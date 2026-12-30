@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/tls"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -400,28 +401,54 @@ func (s *OpenAIGatewayService) sendCCUpstreamRequest(
 	}
 	headersStart := time.Now()
 	resp, err := dispatch(upstreamReq)
-	if err == nil && account.IsRaccoon() && resp.StatusCode == http.StatusUnauthorized {
-		// Refresh a legacy credential once; IAM requires a new browser login.
-		started := time.Now()
-		next, token, refreshErr := s.raccoonDispatchCredential(ctx, account, bearerToken)
-		timing.retryCredential = time.Since(started)
-		if refreshErr == nil && token != bearerToken {
-			account = next
-			_ = resp.Body.Close()
-			if raccoonPointsPaused(account) {
-				return nil, nil, raccoonPointsFailover(c)
+	if err == nil && account.IsRaccoon() && resp != nil {
+		authRejected := resp.StatusCode == http.StatusUnauthorized
+		var rejectedBody []byte
+		if !authRejected && resp.StatusCode >= 200 && resp.StatusCode < 300 {
+			var peekErr error
+			authRejected, rejectedBody, peekErr = peekRaccoonAuthRejectedResponse(resp)
+			if peekErr != nil {
+				_ = resp.Body.Close()
+				return nil, nil, s.handleOpenAIUpstreamTransportError(ctx, c, account, peekErr, false)
 			}
-			retry := upstreamReq.Clone(upstreamReq.Context())
-			retry.Body = io.NopCloser(bytes.NewReader(body))
-			retry.Header.Set("Authorization", "Bearer "+token)
-			resp, err = dispatch(retry)
-		} else if errors.Is(refreshErr, raccoonoauth.ErrAccountRestricted) {
-			// Credential refresh itself was restricted. It persisted the 429;
-			// don't reclassify the original 401 or switch to another account.
-			_ = resp.Body.Close()
-			failure := s.newOpenAIAccountFailoverError(account, http.StatusTooManyRequests, nil, nil, RaccoonRestrictionMessage, true, false)
-			failure.NextAccountAction = NextAccountStop
-			return nil, nil, failure
+		}
+		if authRejected {
+			// Refresh a legacy credential once; IAM requires a new browser login.
+			started := time.Now()
+			next, token, refreshErr := s.raccoonDispatchCredential(ctx, account, bearerToken)
+			timing.retryCredential = time.Since(started)
+			if refreshErr == nil && token != bearerToken {
+				account = next
+				_ = resp.Body.Close()
+				if raccoonPointsPaused(account) {
+					return nil, nil, raccoonPointsFailover(c)
+				}
+				retry := upstreamReq.Clone(upstreamReq.Context())
+				retry.Body = io.NopCloser(bytes.NewReader(body))
+				retry.Header.Set("Authorization", "Bearer "+token)
+				resp, err = dispatch(retry)
+				if err == nil && resp != nil && resp.StatusCode >= 200 && resp.StatusCode < 300 {
+					secondRejected, secondBody, peekErr := peekRaccoonAuthRejectedResponse(resp)
+					if peekErr != nil {
+						_ = resp.Body.Close()
+						return nil, nil, s.handleOpenAIUpstreamTransportError(ctx, c, account, peekErr, false)
+					}
+					if secondRejected {
+						resp = synthesizeRaccoonAuthRejectedResponse(resp, secondBody)
+					}
+				}
+			} else if errors.Is(refreshErr, raccoonoauth.ErrAccountRestricted) {
+				// Credential refresh itself was restricted. It persisted the 429;
+				// don't reclassify the original 401 or switch to another account.
+				_ = resp.Body.Close()
+				failure := s.newOpenAIAccountFailoverError(account, http.StatusTooManyRequests, nil, nil, RaccoonRestrictionMessage, true, false)
+				failure.NextAccountAction = NextAccountStop
+				return nil, nil, failure
+			} else if resp.StatusCode != http.StatusUnauthorized {
+				// HTTP 200 business rejection without a usable refresh is an auth
+				// failure too; expose it to the same 401 handling as a wire 401.
+				resp = synthesizeRaccoonAuthRejectedResponse(resp, rejectedBody)
+			}
 		}
 	}
 	if account.IsRaccoon() && err == nil && resp != nil {
@@ -431,6 +458,124 @@ func (s *OpenAIGatewayService) sendCCUpstreamRequest(
 		return nil, nil, s.handleOpenAIUpstreamTransportError(ctx, c, account, err, false)
 	}
 	return resp, account, nil
+}
+
+const raccoonAuthRejectionPeekLimit = 256 << 10
+
+type prefixedReadCloser struct {
+	io.Reader
+	io.Closer
+}
+
+// isRaccoonAuthRejectionBody recognizes the HTTP 200 business rejection the
+// 1.3.9 desktop refreshes for (code 200003 / authorization_verify_error)
+// without treating normal completion text or gateway 200109 as auth failures.
+func isRaccoonAuthRejectionBody(body []byte) bool {
+	if len(body) == 0 || !gjson.ValidBytes(body) {
+		return false
+	}
+	root := gjson.ParseBytes(body)
+	if !root.IsObject() {
+		return false
+	}
+	if root.Get("choices").Exists() || root.Get("output").Exists() || root.Get("data").Exists() {
+		return false
+	}
+	code := strings.Trim(strings.TrimSpace(root.Get("code").Raw), `"`)
+	if code == "200109" {
+		return false
+	}
+	if code == "200003" {
+		return true
+	}
+	if errValue := root.Get("error"); errValue.Exists() && errValue.Type != gjson.Null {
+		if errValue.IsObject() {
+			errCode := strings.Trim(strings.TrimSpace(errValue.Get("code").Raw), `"`)
+			if errCode == "200003" {
+				return true
+			}
+			if errCode == "200109" {
+				return false
+			}
+		}
+		haystack := strings.ToLower(errValue.String())
+		if strings.Contains(haystack, "authorization_verify_error") || strings.Contains(haystack, "200003") {
+			return true
+		}
+	}
+	if code != "" && code != "0" && !strings.EqualFold(code, "OK") && !strings.EqualFold(code, "success") {
+		return false
+	}
+	for _, field := range []string{"message", "msg", "detail"} {
+		value := root.Get(field)
+		if value.Exists() && value.Type == gjson.String {
+			text := strings.ToLower(value.String())
+			if strings.Contains(text, "authorization_verify_error") || strings.Contains(text, "200003") {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// peekRaccoonAuthRejectedResponse inspects a successful response without
+// losing bytes: SSE responses are left untouched, other bodies are buffered
+// up to a bounded prefix and restored through a MultiReader when not rejected.
+func peekRaccoonAuthRejectedResponse(resp *http.Response) (bool, []byte, error) {
+	if resp == nil || resp.Body == nil {
+		return false, nil, nil
+	}
+	if strings.Contains(strings.ToLower(resp.Header.Get("Content-Type")), "text/event-stream") {
+		return false, nil, nil
+	}
+	prefix, err := io.ReadAll(io.LimitReader(resp.Body, raccoonAuthRejectionPeekLimit+1))
+	if err != nil {
+		return false, nil, err
+	}
+	truncated := len(prefix) > raccoonAuthRejectionPeekLimit
+	check := prefix
+	if truncated {
+		check = prefix[:raccoonAuthRejectionPeekLimit]
+	}
+	if isRaccoonAuthRejectionBody(check) {
+		return true, check, nil
+	}
+	original := resp.Body
+	resp.Body = &prefixedReadCloser{Reader: io.MultiReader(bytes.NewReader(prefix), original), Closer: original}
+	return false, nil, nil
+}
+
+func synthesizeRaccoonAuthRejectedResponse(resp *http.Response, body []byte) *http.Response {
+	header := make(http.Header)
+	var request *http.Request
+	var proto string
+	var protoMajor, protoMinor int
+	var tlsState *tls.ConnectionState
+	if resp != nil {
+		if resp.Header != nil {
+			header = resp.Header.Clone()
+		}
+		request = resp.Request
+		proto, protoMajor, protoMinor, tlsState = resp.Proto, resp.ProtoMajor, resp.ProtoMinor, resp.TLS
+		if resp.Body != nil {
+			_ = resp.Body.Close()
+		}
+	}
+	if header.Get("Content-Type") == "" {
+		header.Set("Content-Type", "application/json")
+	}
+	return &http.Response{
+		StatusCode:    http.StatusUnauthorized,
+		Status:        "401 Unauthorized",
+		Proto:         proto,
+		ProtoMajor:    protoMajor,
+		ProtoMinor:    protoMinor,
+		Header:        header,
+		Body:          io.NopCloser(bytes.NewReader(body)),
+		ContentLength: int64(len(body)),
+		Request:       request,
+		TLS:           tlsState,
+	}
 }
 
 // ccStreamScanState 是 scanCCStream 返回的读取状态快照。

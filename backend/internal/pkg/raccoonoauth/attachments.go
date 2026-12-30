@@ -14,13 +14,14 @@ const maxInlineTextBytes = 1024 * 1024
 
 var ErrAttachment = errors.New("unsupported or invalid Raccoon attachment")
 
-// PrepareChatAttachments converts UTF-8 text files to user content before the
-// native Chat endpoint is called. PDF support is model-dependent; unsupported
-// input errors remain upstream errors. Raw text parts were rejected during
-// protocol verification. This function does not
-// fetch URLs, open paths, resolve file IDs, or mutate the supplied JSON bytes.
-// Binary formats remain untouched for the upstream to validate. A nil change
-// returns the original wire bytes so unknown fields and numbers remain intact.
+// PrepareChatAttachments converts inline user file parts to text before the
+// native Chat endpoint is called: UTF-8 text files are inlined directly, and
+// PDF/DOCX/XLSX/PPTX documents are reduced to their extracted text because the
+// upstream model does not accept binary document blocks. This function does not
+// fetch URLs, open paths, or resolve file IDs; unresolved IDs and unsupported
+// binary formats fail with ErrAttachment. Unknown non-document parts remain
+// untouched for the upstream to validate. A nil change returns the original
+// wire bytes so unknown fields and numbers remain intact.
 func PrepareChatAttachments(raw []byte) ([]byte, error) {
 	var root map[string]json.RawMessage
 	if json.Unmarshal(raw, &root) != nil || root == nil {
@@ -67,35 +68,66 @@ func PrepareChatAttachments(raw []byte) ([]byte, error) {
 				return nil, ErrAttachment
 			}
 			mediaType, parameters, _ := strings.Cut(header, ";")
-			mediaType = strings.ToLower(mediaType)
-			if !isInlineTextMIME(mediaType) {
+			mediaType = strings.ToLower(strings.TrimSpace(mediaType))
+			if parameters != "base64" {
+				if isInlineTextMIME(mediaType) || isExtractableDocumentMIME(mediaType) {
+					return nil, ErrAttachment
+				}
 				continue
 			}
-			if role != "user" || parameters != "base64" || len(data) > base64.StdEncoding.EncodedLen(maxInlineTextBytes) {
-				return nil, ErrAttachment
+			if isInlineTextMIME(mediaType) {
+				if role != "user" || len(data) > base64.StdEncoding.EncodedLen(maxInlineTextBytes) {
+					return nil, ErrAttachment
+				}
+				decoded, err := base64.StdEncoding.DecodeString(data)
+				if err != nil || !utf8.Valid(decoded) || bytes.IndexByte(decoded, 0) >= 0 {
+					return nil, ErrAttachment
+				}
+				totalText += len(decoded)
+				if totalText > maxInlineTextBytes {
+					return nil, ErrAttachment
+				}
+				name := validationAttachmentName(part.File.Filename)
+				if name == "" {
+					return nil, ErrAttachment
+				}
+				text := "[Attached text file: " + name + "]\n" + string(decoded) + "\n[End attached text file]"
+				replacement, err := json.Marshal(map[string]string{"type": "text", "text": text})
+				if err != nil {
+					return nil, ErrAttachment
+				}
+				parts[i] = replacement
+				messageChanged = true
+				continue
 			}
-			decoded, err := base64.StdEncoding.DecodeString(data)
-			if err != nil || !utf8.Valid(decoded) || bytes.IndexByte(decoded, 0) >= 0 {
-				return nil, ErrAttachment
+			if isExtractableDocumentMIME(mediaType) || documentNameOrMagicCandidate(mediaType, part.File.Filename, data) {
+				if role != "user" || len(data) > base64.StdEncoding.EncodedLen(maxInlineDocumentBytes) {
+					return nil, ErrAttachment
+				}
+				decoded, err := base64.StdEncoding.DecodeString(data)
+				if err != nil || len(decoded) == 0 {
+					return nil, ErrAttachment
+				}
+				name := validationAttachmentName(part.File.Filename)
+				if name == "" {
+					return nil, ErrAttachment
+				}
+				text, extractErr := extractDocumentText(mediaType, part.File.Filename, decoded)
+				if extractErr != nil {
+					return nil, fmt.Errorf("%w: %s", ErrAttachment, extractErr.Error())
+				}
+				totalText += len(text)
+				if totalText > maxExtractedTextBytes {
+					return nil, fmt.Errorf("%w: extracted attachment text exceeds the size limit", ErrAttachment)
+				}
+				wrapped := "[Attached document: " + name + "]\n" + text + "\n[End attached document]"
+				replacement, err := json.Marshal(map[string]string{"type": "text", "text": wrapped})
+				if err != nil {
+					return nil, ErrAttachment
+				}
+				parts[i] = replacement
+				messageChanged = true
 			}
-			totalText += len(decoded)
-			if totalText > maxInlineTextBytes {
-				return nil, ErrAttachment
-			}
-			name := part.File.Filename
-			if name == "" {
-				name = "attachment"
-			}
-			if len(name) > 256 || strings.ContainsAny(name, "\r\n\x00") {
-				return nil, ErrAttachment
-			}
-			text := "[Attached text file: " + name + "]\n" + string(decoded) + "\n[End attached text file]"
-			replacement, err := json.Marshal(map[string]string{"type": "text", "text": text})
-			if err != nil {
-				return nil, ErrAttachment
-			}
-			parts[i] = replacement
-			messageChanged = true
 		}
 		if messageChanged {
 			var err error
@@ -115,6 +147,29 @@ func PrepareChatAttachments(raw []byte) ([]byte, error) {
 		return nil, ErrAttachment
 	}
 	return json.Marshal(root)
+}
+
+func validationAttachmentName(filename string) string {
+	name := filename
+	if name == "" {
+		name = "attachment"
+	}
+	if len(name) > 256 || strings.ContainsAny(name, "\r\n\x00") {
+		return ""
+	}
+	return name
+}
+
+func documentNameOrMagicCandidate(mimeType, filename, base64Payload string) bool {
+	ext := documentExtension(filename)
+	if ext == "pdf" || ext == "docx" || ext == "xlsx" || ext == "pptx" {
+		return true
+	}
+	if strings.HasPrefix(base64Payload, "JVBERi0") || strings.HasPrefix(base64Payload, "UEsDB") {
+		return true
+	}
+	_ = mimeType
+	return false
 }
 
 func isInlineTextMIME(mime string) bool {
