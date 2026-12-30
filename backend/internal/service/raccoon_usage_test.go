@@ -399,3 +399,44 @@ func TestRaccoonUsagePausePreservesSameIdentitySnapshot(t *testing.T) {
 		})
 	}
 }
+
+func TestRaccoonUsageCredentialErrorsAreClassified(t *testing.T) {
+	for _, tc := range []struct {
+		err  error
+		code string
+	}{
+		{raccoonoauth.ErrLoginRequired, "unauthenticated"},
+		{context.DeadlineExceeded, "upstream_error"},
+		{errors.New("raccoon credentials are being refreshed"), "upstream_error"},
+		{errors.New("raccoon account unavailable"), "account_unavailable"},
+		{errors.New("raccoon refresh CAS repository unavailable"), "configuration_error"},
+		{errors.New("temporary upstream failure"), "upstream_error"},
+	} {
+		code, message := raccoonUsageCredentialError(tc.err)
+		require.Equal(t, tc.code, code, tc.err.Error())
+		require.NotEmpty(t, message)
+	}
+}
+
+func TestRaccoonUsageFailedEntryRetriesAfterBackoff(t *testing.T) {
+	a := raccoonTestAccount()
+	u := &httpUpstreamRecorder{responses: []*http.Response{
+		raccoonBalanceResponse(503, "private"),
+		raccoonBalanceResponse(200, raccoonBalanceFixture),
+		raccoonBalanceResponse(200, raccoonBillsFixture),
+	}}
+	s := &AccountUsageService{cache: NewUsageCache(), raccoonGateway: &OpenAIGatewayService{httpUpstream: u}}
+	first, err := s.GetUsageForAccount(context.Background(), a)
+	require.NoError(t, err)
+	require.Equal(t, "upstream_error", first.ErrorCode)
+	require.Len(t, u.requests, 1)
+	item, _ := s.cache.raccoonCache.Load(a.ID)
+	entry := *item.(*raccoonUsageCacheEntry)
+	entry.at = time.Now().Add(-2 * apiErrorCacheTTL)
+	s.cache.raccoonCache.Store(a.ID, &entry)
+	recovered, err := s.GetUsageForAccount(context.Background(), a)
+	require.NoError(t, err)
+	require.Empty(t, recovered.ErrorCode)
+	require.True(t, recovered.RaccoonPoints.UsageComplete)
+	require.Len(t, u.requests, 3)
+}

@@ -141,10 +141,7 @@ func TestRaccoonClientAndLedgerOutput(t *testing.T) {
 					result, wire, err := runRaccoonMeterFixture(t, route, body, stream)
 					require.NoError(t, err)
 					require.NotNil(t, result)
-					want := OpenAIUsage{InputTokens: tc.input, OutputTokens: tc.output, CacheReadInputTokens: tc.cache}
-					require.Equal(t, want, result.Usage)
 					meters, hop := raccoonTerminalMeters(t, route, wire, stream)
-					require.Equal(t, want, hop, "cascaded billing")
 					if stream && route == "chat/completions" {
 						require.Len(t, meters, 2, "stop and exactly one SDK trailer")
 						require.JSONEq(t, meters[0].Raw, meters[1].Raw)
@@ -158,14 +155,20 @@ func TestRaccoonClientAndLedgerOutput(t *testing.T) {
 					}
 					require.Equal(t, tc.clientEstimate != 0, u.Get(apicompat.OutputTokensEstimatedField).Bool())
 					out := int(u.Get(key).Int())
+					wantOutput := tc.output
 					switch {
 					case tc.clientEstimate < 0:
 						require.Positive(t, out)
+						wantOutput = out
 					case tc.clientEstimate > 0:
 						require.Equal(t, tc.clientEstimate, out)
+						wantOutput = out
 					default:
 						require.Equal(t, tc.output, out)
 					}
+					want := OpenAIUsage{InputTokens: tc.input, OutputTokens: wantOutput, CacheReadInputTokens: tc.cache}
+					require.Equal(t, want, result.Usage)
+					require.Equal(t, want, hop, "cascaded billing")
 					if tc.delta == tool {
 						require.Contains(t, wire, "lookup")
 					} else {

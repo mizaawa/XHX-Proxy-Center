@@ -16,7 +16,6 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/Wei-Shaw/sub2api/internal/pkg/apicompat"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/logger"
 	"github.com/Wei-Shaw/sub2api/internal/util/responseheaders"
 	"github.com/tidwall/gjson"
@@ -1392,7 +1391,7 @@ func (s *GatewayService) extractSSEUsagePatch(event map[string]any) *sseUsagePat
 		applyAnthropicCacheReadAliases(patch, usageObj)
 		// message_start 可能已带非零 output_tokens；流在 message_delta 前中断时它是
 		// 唯一已观测到的输出用量。message_delta 的 output_tokens 是累计值，后续覆盖即可。
-		if v, ok := parseSSEUsageInt(usageObj["output_tokens"]); ok && v > 0 && usageObj[apicompat.OutputTokensEstimatedField] != true {
+		if v, ok := parseSSEUsageInt(usageObj["output_tokens"]); ok && v > 0 {
 			patch.outputTokens = v
 			patch.hasOutputTokens = true
 		}
@@ -1419,7 +1418,7 @@ func (s *GatewayService) extractSSEUsagePatch(event map[string]any) *sseUsagePat
 			patch.inputTokens = v
 			patch.hasInputTokens = true
 		}
-		if v, ok := parseSSEUsageInt(usageObj["output_tokens"]); ok && v > 0 && usageObj[apicompat.OutputTokensEstimatedField] != true {
+		if v, ok := parseSSEUsageInt(usageObj["output_tokens"]); ok && v > 0 {
 			patch.outputTokens = v
 			patch.hasOutputTokens = true
 		}
@@ -1594,7 +1593,9 @@ func (s *GatewayService) handleNonStreamingResponse(ctx context.Context, resp *h
 	// 更新5h窗口状态
 	s.rateLimitService.UpdateSessionWindow(ctx, account, resp.Header)
 
-	body, err := ReadUpstreamResponseBody(resp.Body, s.cfg, c, anthropicTooLargeError)
+	timed := newFirstByteReader(resp.Body, forwardStartTime(c))
+	bindUpstreamFirstByteReader(c, timed)
+	body, err := ReadUpstreamResponseBody(timed, s.cfg, c, anthropicTooLargeError)
 	if err != nil {
 		return nil, err
 	}
@@ -1616,9 +1617,6 @@ func (s *GatewayService) handleNonStreamingResponse(ctx context.Context, resp *h
 	}
 
 	usageNode := gjson.GetBytes(body, "usage")
-	if usageNode.Get(apicompat.OutputTokensEstimatedField).Type == gjson.True {
-		response.Usage.OutputTokens = 0
-	}
 	mergeRawAnthropicCacheCreationUsage(usageNode, &response.Usage)
 	normalizeAnthropicCompatiblePromptUsage(usageNode, &response.Usage)
 
@@ -1666,6 +1664,9 @@ func (s *GatewayService) handleNonStreamingResponse(ctx context.Context, resp *h
 
 	// 写入响应
 	c.Data(resp.StatusCode, contentType, body)
+	if anthropicResponseHasOutput(body, response.Usage) {
+		storeComputedFirstTokenMs(c, timed.firstTokenMs())
+	}
 
 	return &response.Usage, nil
 }

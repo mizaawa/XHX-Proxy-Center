@@ -54,7 +54,17 @@ func scalars(s Sample, o object, keys ...string) {
 
 var writeKeys = []string{"cache_creation_input_tokens", "cache_write_input_tokens", "cache_write_tokens", "cache_creation_tokens"}
 var readKeys = []string{"cache_read_input_tokens", "cached_tokens", "prompt_cache_hit_tokens", "cache_read_tokens"}
-var ttlKeys = []string{"ephemeral_5m_input_tokens", "ephemeral_1h_input_tokens", "ephemeral_12h_input_tokens"}
+var ttlKeys = []string{
+	"ephemeral_5m_input_tokens",
+	"ephemeral_1h_input_tokens",
+	"ephemeral_30m_input_tokens",
+	"ephemeral_12h_input_tokens",
+	"ttl_5m_tokens",
+	"ttl_1h_tokens",
+	"ttl_30m_tokens",
+	"ttl_12h_tokens",
+}
+var cacheWriteDetailKeys = []string{"cache_write_tokens_details", "cache_creation_token_details"}
 
 type inputState struct {
 	n, r, w int64
@@ -233,14 +243,44 @@ func (p *Projector) open(o object, proto Protocol) bool {
 		if ttl != nil {
 			redistribute(ttl, ttlKeys, nw)
 		}
+		for _, d := range []object{o, pd, id} {
+			if d == nil {
+				continue
+			}
+			for _, key := range cacheWriteDetailKeys {
+				if details := sub(d, key); details != nil {
+					if s.miss {
+						redistribute(details, ttlKeys, 0)
+					} else if s.project {
+						redistribute(details, ttlKeys, nw)
+					} else {
+						scalars(s, details, ttlKeys...)
+					}
+				}
+			}
+		}
 	} else if hasR || hasW {
 		for _, d := range groups {
+			if d == nil {
+				continue
+			}
 			if s.miss {
 				setExisting(d, 0, readKeys...)
 				setExisting(d, 0, writeKeys...)
 			} else {
 				scalars(s, d, readKeys...)
 				scalars(s, d, writeKeys...)
+			}
+			for _, key := range cacheWriteDetailKeys {
+				if details := sub(d, key); details != nil {
+					if s.miss {
+						redistribute(details, ttlKeys, 0)
+					} else if s.project {
+						redistribute(details, ttlKeys, nw)
+					} else {
+						scalars(s, details, ttlKeys...)
+					}
+				}
 			}
 		}
 		if ttl != nil {

@@ -17,7 +17,6 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/Wei-Shaw/sub2api/internal/pkg/apicompat"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/logger"
 	"github.com/Wei-Shaw/sub2api/internal/util/responseheaders"
 	"github.com/tidwall/gjson"
@@ -111,6 +110,8 @@ func (s *GatewayService) forwardAnthropicAPIKeyPassthroughWithInput(
 		}
 
 		resp, err = s.httpUpstream.DoWithTLS(upstreamReq, proxyURL, account.ID, account.Concurrency, s.tlsFPProfileService.ResolveTLSProfile(account))
+
+		resp = wrapSimulatedUsageResponse(resp)
 		if err != nil {
 			if resp != nil && resp.Body != nil {
 				_ = resp.Body.Close()
@@ -254,6 +255,7 @@ func (s *GatewayService) forwardAnthropicAPIKeyPassthroughWithInput(
 	var usage *ClaudeUsage
 	var firstTokenMs *int
 	var clientDisconnect bool
+	setForwardStartTime(c, input.StartTime)
 	if input.RequestStream {
 		streamResult, err := s.handleStreamingResponseAnthropicAPIKeyPassthrough(ctx, resp, c, account, input.StartTime, input.RequestModel)
 		if err != nil {
@@ -272,6 +274,7 @@ func (s *GatewayService) forwardAnthropicAPIKeyPassthroughWithInput(
 		if err != nil {
 			return nil, err
 		}
+		firstTokenMs = computedFirstTokenMs(c)
 	}
 	if usage == nil {
 		usage = &ClaudeUsage{}
@@ -660,7 +663,7 @@ func parseSSEUsagePassthrough(data string, usage *ClaudeUsage) {
 		if msgUsage.Exists() {
 			usage.InputTokens = int(msgUsage.Get("input_tokens").Int())
 			// 与通用解析一致：保留 message_start 已上报的输出用量，message_delta 的累计值随后覆盖。
-			if v := msgUsage.Get("output_tokens").Int(); v > 0 && msgUsage.Get(apicompat.OutputTokensEstimatedField).Type != gjson.True {
+			if v := msgUsage.Get("output_tokens").Int(); v > 0 {
 				usage.OutputTokens = int(v)
 			}
 
@@ -672,7 +675,7 @@ func parseSSEUsagePassthrough(data string, usage *ClaudeUsage) {
 			if v := deltaUsage.Get("input_tokens").Int(); v > 0 {
 				usage.InputTokens = int(v)
 			}
-			if v := deltaUsage.Get("output_tokens").Int(); v > 0 && deltaUsage.Get(apicompat.OutputTokensEstimatedField).Type != gjson.True {
+			if v := deltaUsage.Get("output_tokens").Int(); v > 0 {
 				usage.OutputTokens = int(v)
 			}
 			mergeRawAnthropicCacheCreationUsage(deltaUsage, usage)
@@ -759,9 +762,7 @@ func parseClaudeUsageFromResponseBody(body []byte) *ClaudeUsage {
 	}
 
 	usage.InputTokens = int(usageNode.Get("input_tokens").Int())
-	if usageNode.Get(apicompat.OutputTokensEstimatedField).Type != gjson.True {
-		usage.OutputTokens = int(usageNode.Get("output_tokens").Int())
-	}
+	usage.OutputTokens = int(usageNode.Get("output_tokens").Int())
 	usage.CacheReadInputTokens = int(usageNode.Get("cache_read_input_tokens").Int())
 
 	mergeRawAnthropicCacheCreationUsage(usageNode, usage)
@@ -833,7 +834,9 @@ func (s *GatewayService) handleNonStreamingResponseAnthropicAPIKeyPassthrough(
 		s.rateLimitService.UpdateSessionWindow(ctx, account, resp.Header)
 	}
 
-	body, err := ReadUpstreamResponseBody(resp.Body, s.cfg, c, anthropicTooLargeError)
+	timed := newFirstByteReader(resp.Body, forwardStartTime(c))
+	bindUpstreamFirstByteReader(c, timed)
+	body, err := ReadUpstreamResponseBody(timed, s.cfg, c, anthropicTooLargeError)
 	if err != nil {
 		return nil, err
 	}
@@ -866,6 +869,9 @@ func (s *GatewayService) handleNonStreamingResponseAnthropicAPIKeyPassthrough(
 	body = restoreCompositeClientModel(ctx, body)
 	body = reverseToolNamesIfPresent(c, body)
 	c.Data(resp.StatusCode, contentType, body)
+	if anthropicResponseHasOutput(body, *usage) {
+		storeComputedFirstTokenMs(c, timed.firstTokenMs())
+	}
 	return usage, nil
 }
 

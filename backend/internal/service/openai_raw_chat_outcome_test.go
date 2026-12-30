@@ -482,3 +482,56 @@ func TestRawChatOpenAIAPIKeyMonotonicUsageMerge(t *testing.T) {
 	require.Equal(t, 50, res.Usage.InputTokens)
 	require.Equal(t, 12, res.Usage.OutputTokens)
 }
+
+func TestRaccoonRawUnmeteredFailureOrDisconnectIsNotEstimated(t *testing.T) {
+	const reply = `data: {"choices":[{"index":0,"delta":{"content":"half"}}]}` + "\n\n"
+	for _, tc := range []struct {
+		name    string
+		readErr error
+		cancel  bool
+		wantErr bool
+	}{
+		{"clean EOF truncation", nil, false, true},
+		{"reset truncation", io.ErrUnexpectedEOF, false, true},
+		{"client disconnect", nil, true, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			w := httptest.NewRecorder()
+			c, _ := gin.CreateTestContext(w)
+			c.Request = httptest.NewRequest("POST", "/v1/chat/completions", nil)
+			if tc.cancel {
+				ctx, cancel := context.WithCancel(c.Request.Context())
+				cancel()
+				c.Request = c.Request.WithContext(ctx)
+			}
+			resp := racoonSSE(reply)
+			if tc.readErr != nil {
+				resp.Body = &openAIChatStreamReadErrorCloser{payload: []byte(reply), err: tc.readErr}
+			}
+			svc := &OpenAIGatewayService{cfg: rawChatCompletionsTestConfig()}
+			res, err := svc.streamRawChatCompletions(c, resp, raccoonTestAccount(), "m", "m", "m", nil, nil, time.Now(), 64)
+			if tc.wantErr {
+				require.Error(t, err)
+			} else {
+				require.NoError(t, err)
+			}
+			require.NotNil(t, res)
+			require.Zero(t, res.Usage.OutputTokens, "unmetered failure or client disconnect must not be estimated")
+		})
+	}
+}
+
+func TestRaccoonRawOmittedUsageEstimateIsBillable(t *testing.T) {
+	wire := `data: {"choices":[{"index":0,"delta":{"content":"answer"}}]}` + "\n\n" +
+		`data: {"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}` + "\n\n" +
+		"data: [DONE]\n\n"
+	w := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(w)
+	c.Request = httptest.NewRequest("POST", "/v1/chat/completions", nil)
+	svc := &OpenAIGatewayService{cfg: rawChatCompletionsTestConfig()}
+	res, err := svc.streamRawChatCompletions(c, racoonSSE(wire), raccoonTestAccount(), "m", "m", "m", nil, nil, time.Now(), 64)
+	require.NoError(t, err)
+	require.NotNil(t, res)
+	require.Greater(t, res.Usage.OutputTokens, 0)
+	require.Contains(t, w.Body.String(), `"x_sub2api_output_tokens_estimated":true`)
+}

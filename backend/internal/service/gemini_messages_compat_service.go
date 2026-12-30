@@ -743,6 +743,8 @@ func (s *GeminiMessagesCompatService) Forward(ctx context.Context, c *gin.Contex
 		requestIDHeader = idHeader
 
 		resp, err = s.httpUpstream.Do(upstreamReq, proxyURL, account.ID, account.Concurrency)
+
+		resp = wrapSimulatedUsageResponse(resp)
 		if err != nil {
 			return nil, s.handleUpstreamTransportError(ctx, c, account, err)
 		}
@@ -1043,6 +1045,7 @@ func (s *GeminiMessagesCompatService) Forward(ctx context.Context, c *gin.Contex
 		streamFinished = streamRes.finished
 	} else {
 		if useUpstreamStream {
+			timed := wrapResponseBodyFirstByte(resp, startTime)
 			collected, usageObj, err := collectGeminiSSE(s.cfg, resp.Body, true)
 			if err != nil {
 				return nil, s.writeClaudeError(c, http.StatusBadGateway, "upstream_error", "Failed to read upstream stream")
@@ -1056,10 +1059,17 @@ func (s *GeminiMessagesCompatService) Forward(ctx context.Context, c *gin.Contex
 			if usageObj != nil && (usageObj.InputTokens > 0 || usageObj.OutputTokens > 0) {
 				usage = usageObj
 			}
+			if claudeUsageHasOutput(usage) {
+				firstTokenMs = timed.firstTokenMs()
+			}
 		} else {
+			timed := wrapResponseBodyFirstByte(resp, startTime)
 			usage, err = s.handleNonStreamingResponse(c, resp, originalModel, renderWithAntigravity)
 			if err != nil {
 				return nil, err
+			}
+			if claudeUsageHasOutput(usage) {
+				firstTokenMs = timed.firstTokenMs()
 			}
 		}
 	}
@@ -1305,6 +1315,8 @@ func (s *GeminiMessagesCompatService) ForwardNative(ctx context.Context, c *gin.
 		requestIDHeader = idHeader
 
 		resp, err = s.httpUpstream.Do(upstreamReq, proxyURL, account.ID, account.Concurrency)
+
+		resp = wrapSimulatedUsageResponse(resp)
 		if err != nil {
 			transportErr := s.handleUpstreamTransportError(ctx, c, account, err)
 			// countTokens 不因上游链路故障而失败：本地估算兜底，不换号。
@@ -1577,6 +1589,7 @@ func (s *GeminiMessagesCompatService) ForwardNative(ctx context.Context, c *gin.
 		streamFinished = streamRes.finished
 	} else {
 		if useUpstreamStream {
+			timed := wrapResponseBodyFirstByte(resp, startTime)
 			var best geminiResponseSignal
 			collected, usageObj, stats, err := collectGeminiSSEObserved(s.cfg, resp.Body, isOAuth, func(rawBytes []byte) {
 				if sig, ok := detectGeminiResponseSignal(rawBytes); ok && sig.Kind > best.Kind {
@@ -1592,12 +1605,19 @@ func (s *GeminiMessagesCompatService) ForwardNative(ctx context.Context, c *gin.
 			observeGeminiImageOutputs(c, b)
 			c.Data(http.StatusOK, "application/json", b)
 			usage = usageObj
+			if claudeUsageHasOutput(usage) {
+				firstTokenMs = timed.firstTokenMs()
+			}
 		} else {
+			timed := wrapResponseBodyFirstByte(resp, startTime)
 			usageResp, err := s.handleNativeNonStreamingResponse(c, resp, isOAuth, account, requestID)
 			if err != nil {
 				return nil, err
 			}
 			usage = usageResp
+			if claudeUsageHasOutput(usage) {
+				firstTokenMs = timed.firstTokenMs()
+			}
 		}
 	}
 

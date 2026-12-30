@@ -21,6 +21,13 @@ type PreparedRequest struct {
 // Like the existing CN Responses adapter it is stateless: conversation is an
 // error; previous_response_id/store are removed, and full history must be sent.
 func PrepareRequest(protocol string, raw []byte) (*PreparedRequest, error) {
+	return PrepareRequestWithOptions(protocol, raw, nil)
+}
+
+// PrepareRequestWithOptions applies per-account catalog capabilities before
+// encoding the native Chat request. A nil options value uses the built-in 1.3.9
+// catalog table and hosted max_tokens fallback.
+func PrepareRequestWithOptions(protocol string, raw []byte, opts *PrepareOptions) (*PreparedRequest, error) {
 	var root map[string]json.RawMessage
 	if json.Unmarshal(raw, &root) != nil || root == nil {
 		return nil, fmt.Errorf("request must be a JSON object")
@@ -30,7 +37,7 @@ func PrepareRequest(protocol string, raw []byte) (*PreparedRequest, error) {
 	var err error
 	switch protocol {
 	case "chat":
-		out.Body, err = normalizeChatReasoning(raw, root)
+		out.Body, err = normalizeChatRequest(raw, root, opts)
 	case "responses":
 		if v := root["conversation"]; len(v) > 0 && !bytes.Equal(bytes.TrimSpace(v), []byte("null")) {
 			return nil, fmt.Errorf("conversation is unsupported on the stateless Raccoon endpoint; send full input history")
@@ -71,7 +78,7 @@ func PrepareRequest(protocol string, raw []byte) (*PreparedRequest, error) {
 		}
 		var fields map[string]json.RawMessage
 		if err = json.Unmarshal(out.Body, &fields); err == nil {
-			out.Body, err = normalizeChatReasoning(out.Body, fields)
+			out.Body, err = normalizeChatRequest(out.Body, fields, opts)
 		}
 		if err != nil {
 			return nil, err

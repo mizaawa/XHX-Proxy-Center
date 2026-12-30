@@ -99,6 +99,7 @@ type raccoonStreamMeter struct {
 	usage            OpenAIUsage
 	sample           raccoonOutputSample
 	upstreamEstimate int // never merge a marked projection into the provider snapshot
+	estimatedOutput  bool
 }
 
 func raccoonUsageReasoningTokens(u gjson.Result) int {
@@ -134,6 +135,9 @@ func (m *raccoonStreamMeter) mergeUsage(u gjson.Result) {
 		u = gjson.Parse(raw)
 	}
 	n, _ := openAIUsageFromGJSON(u)
+	if n.OutputTokens > 0 {
+		m.estimatedOutput = false
+	}
 	uReasoning := raccoonUsageReasoningTokens(u)
 	mReasoning := raccoonUsageReasoningTokens(gjson.Parse(m.raw))
 	raw := u.Raw

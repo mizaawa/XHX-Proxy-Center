@@ -13,30 +13,55 @@ import (
 )
 
 func TestRaccoonModelCatalogParse(t *testing.T) {
-	body := `{"code":0,"data":{"categories":[{"models":[{"name":" sn-alpha ","display_description":"Alpha","context_window":1000,"params":{"context_window":2000,"max_tokens":200}},{"model_name":"sn-beta","params":{"context_window":3000}},{"name":"hidden","visible":false},{"name":"   "},{"name":"sn-alpha","context_window":999}]}]}}`
+	body := `{"code":0,"data":{"categories":[
+		{"type":"other","models":[{"name":"ignored"}]},
+		{"type":"chat","default_model":"raw-default","models":[
+			{"name":" raw-alpha ","model_name":"sn-alpha","display_description":"Alpha","context_window":1000,"tags":["Image","vision","  ", "bad\u0001", "a"],"ability_level":0,"reasoning_efforts":["high","low","bogus"],"params":{"context_window":2000,"max_tokens":200,"raccoon_thinking":{"managed":true,"supported":true,"can_disable":true,"display_levels":[{"value":"level_1","label":"Minimal"},{"value":"level_5","label":"Max"}],"default_level":"off"}}},
+			{"name":"raw-beta","model_name":"sn-beta","display_description":"Beta","params":{"context_window":3000}},
+			{"name":"raw-default","model_name":"raccoon-090dd3","visible":false,"params":{"max_tokens":100000}},
+			{"name":"hidden","visible":false},
+			{"name":"   "},
+			{"name":"sn-alpha","context_window":999}
+		]}
+	]}}`
 	catalog, err := parseRaccoonModelCatalog([]byte(body))
 	require.NoError(t, err)
 	require.Equal(t, []string{"sn-alpha", "sn-beta"}, catalog.Models)
+	require.Equal(t, "raccoon-090dd3", catalog.DefaultModel)
 	require.Equal(t, "upstream", catalog.DiscoverySource)
-	require.Equal(t, int64(1000), catalog.Metadata["sn-alpha"].ContextWindow)
+	require.Equal(t, int64(2000), catalog.Metadata["sn-alpha"].ContextWindow, "params.context_window wins over top-level")
 	require.Equal(t, int64(200), catalog.Metadata["sn-alpha"].MaxOutputTokens)
+	require.Equal(t, []string{"vision", "a"}, catalog.Metadata["sn-alpha"].Tags)
+	require.Equal(t, 1, catalog.Metadata["sn-alpha"].AbilityLevel)
+	require.Equal(t, []string{"high"}, catalog.Metadata["sn-alpha"].ReasoningEfforts)
+	require.NotNil(t, catalog.Metadata["sn-alpha"].RaccoonThinking)
+	require.True(t, catalog.Metadata["sn-alpha"].RaccoonThinking.CanDisable)
 	require.Equal(t, int64(3000), catalog.Metadata["sn-beta"].ContextWindow)
-	for _, body := range []string{`{"categories":[]}`, `{"data":null,"categories":[]}`, `{"data":{"categories":[{"models":[]}]}}`} {
+	require.Contains(t, catalog.Metadata, "raccoon-090dd3")
+	require.Contains(t, catalog.Metadata, "hidden")
+
+	for _, body := range []string{
+		`null`, `[]`, `{}`,
+		`{"code":200109,"message":"private-server-details","data":{"categories":[]}}`,
+		`{"code":0}`, `{"code":0,"data":null}`, `{"code":0,"data":{}}`,
+		`{"code":0,"data":{"categories":null}}`,
+		`{"code":0,"data":{"categories":"invalid"}}`,
+		`{"code":0,"data":{"categories":[]}}`,
+		`{"code":0,"data":{"categories":[{"type":"other","models":[{"name":"x"}]}]}}`,
+		`{"code":0,"data":{"categories":[{"type":"chat","models":[]}]}}`,
+		`{"code":0,"data":{"categories":[{"type":"chat","models":[{"name":99}]}]}}`,
+		`{"data":[{"id":"default"}]}`,
+		`<html>private</html>`,
+	} {
 		catalog, err := parseRaccoonModelCatalog([]byte(body))
-		require.NoError(t, err)
-		require.NotNil(t, catalog.Models)
-		require.Empty(t, catalog.Models)
-	}
-	for _, body := range []string{`null`, `[]`, `{}`, `{"code":200109,"message":"private-server-details","data":{"categories":[]}}`, `{"data":{"categories":null}}`, `{"data":{"categories":"invalid"}}`, `{"data":[{"id":"default"}]}`, `{"categories":[{"models":[{"name":99}]}]}`, `<html>private</html>`} {
-		catalog, err := parseRaccoonModelCatalog([]byte(body))
-		require.Error(t, err)
+		require.Error(t, err, body)
 		require.Nil(t, catalog)
 		require.NotContains(t, err.Error(), "private")
 	}
 }
 
 func TestRaccoonModelCatalogRequest(t *testing.T) {
-	upstream := &httpUpstreamRecorder{resp: &http.Response{StatusCode: 200, Header: http.Header{}, Body: io.NopCloser(strings.NewReader(`{"data":{"categories":[{"models":[{"name":"sn-live"}]}]}}`))}}
+	upstream := &httpUpstreamRecorder{resp: &http.Response{StatusCode: 200, Header: http.Header{}, Body: io.NopCloser(strings.NewReader(`{"code":0,"data":{"categories":[{"type":"chat","default_model":"sn-live","models":[{"name":"sn-live","visible":true}]}]}}`))}}
 	account := raccoonTestAccount()
 	account.Credentials["base_url"] = "https://foreign.invalid"
 	account.Credentials["office_identity"] = "fixture-org"
@@ -44,6 +69,7 @@ func TestRaccoonModelCatalogRequest(t *testing.T) {
 	catalog, err := svc.SyncUpstreamModelCatalog(context.Background(), account)
 	require.NoError(t, err)
 	require.Equal(t, []string{"sn-live"}, catalog.Models)
+	require.Equal(t, "sn-live", catalog.DefaultModel)
 	require.Equal(t, "upstream", catalog.DiscoverySource)
 	require.Len(t, upstream.requests, 1)
 	require.Equal(t, http.MethodGet, upstream.lastReq.Method)

@@ -44,6 +44,7 @@ type openaiStreamingResult struct {
 type openaiNonStreamingResult struct {
 	*OpenAIUsage
 	usage            *OpenAIUsage
+	firstTokenMs     *int
 	responseID       string
 	imageCount       int
 	imageOutputSizes []string
@@ -1757,11 +1758,8 @@ func openAIUsageFromGJSON(value gjson.Result) (OpenAIUsage, bool) {
 			inputTokens, outputTokens, value.Get("total_tokens").Int(), int64(reasoningTokens),
 		)
 	}
-	// A compatible gateway may project a display count when the provider omitted it.
-	// Leave its JSON alone; only this accounting snapshot excludes the estimate.
-	if value.Get(apicompat.OutputTokensEstimatedField).Type == gjson.True {
-		outputTokens = 0
-	}
+	// Bounded estimates are billable when the provider omitted output on a
+	// real reply; keep the marker in client JSON but do not discard the count.
 	cacheReadTokens := openAICacheReadTokensFromUsage(value)
 	cacheCreationTokens := openAICacheCreationTokensFromUsage(value)
 	cache30m, cache12h := openAICacheCreationTTLTokensFromUsage(value, cacheCreationTokens)
@@ -1789,15 +1787,16 @@ func openAIUsageFromGJSON(value gjson.Result) (OpenAIUsage, bool) {
 }
 
 func openAICacheReadTokensFromUsage(value gjson.Result) int {
-	for _, nested := range []gjson.Result{
-		value.Get("input_tokens_details.cached_tokens"),
-		value.Get("prompt_tokens_details.cached_tokens"),
+	for _, path := range []string{
+		"input_tokens_details.cached_tokens",
+		"prompt_tokens_details.cached_tokens",
+		"input_tokens_details.cache_read_tokens",
+		"prompt_tokens_details.cache_read_tokens",
 	} {
-		if nested.Exists() {
+		if nested := value.Get(path); nested.Exists() && nested.Type == gjson.Number {
 			return max(int(nested.Int()), 0)
 		}
 	}
-
 	return firstPositiveGJSONInt(
 		value.Get("cache_read_input_tokens"),
 		value.Get("cache_read_tokens"),
@@ -1817,7 +1816,6 @@ func openAICacheCreationTokensFromUsage(value gjson.Result) int {
 			return max(int(nested.Int()), 0)
 		}
 	}
-
 	return firstPositiveGJSONInt(
 		value.Get("cache_write_tokens"),
 		value.Get("cache_creation_input_tokens"),
@@ -1829,27 +1827,51 @@ func openAICacheCreationTokensFromUsage(value gjson.Result) int {
 // Only reported usage determines the lifetime. Missing, partial or inconsistent
 // details keep the aggregate's legacy price; request TTLs cannot prove writes.
 func openAICacheCreationTTLTokensFromUsage(value gjson.Result, aggregate int) (int, int) {
-	for _, path := range []string{"input_tokens_details", "prompt_tokens_details"} {
-		details := value.Get(path + ".cache_write_tokens_details")
-		if !details.Exists() {
-			continue
+	extract := func(details gjson.Result) (int, int, bool) {
+		if !details.IsObject() {
+			return 0, 0, false
 		}
-		short, long := details.Get("ttl_30m_tokens"), details.Get("ttl_12h_tokens")
-		if short.Type != gjson.Number || long.Type != gjson.Number {
+		type pair struct{ short, long string }
+		candidates := []pair{
+			{"ttl_30m_tokens", "ttl_12h_tokens"},
+			{"ephemeral_30m_input_tokens", "ephemeral_12h_input_tokens"},
+		}
+		for _, keys := range candidates {
+			short, long := details.Get(keys.short), details.Get(keys.long)
+			if short.Type != gjson.Number || long.Type != gjson.Number {
+				continue
+			}
+			a, b := short.Int(), long.Int()
+			if a < 0 || b < 0 || float64(a) != short.Float() || float64(b) != long.Float() ||
+				a > int64(aggregate) || b != int64(aggregate)-a {
+				continue
+			}
+			return int(a), int(b), true
+		}
+		return 0, 0, false
+	}
+	for _, path := range []string{
+		"input_tokens_details.cache_write_tokens_details",
+		"prompt_tokens_details.cache_write_tokens_details",
+		"input_tokens_details.cache_creation_token_details",
+		"prompt_tokens_details.cache_creation_token_details",
+		"cache_write_tokens_details",
+		"cache_creation_token_details",
+	} {
+		if details := value.Get(path); details.Exists() {
+			if a, b, ok := extract(details); ok {
+				return a, b
+			}
 			return 0, 0
 		}
-		a, b := short.Int(), long.Int()
-		if a < 0 || b < 0 || float64(a) != short.Float() || float64(b) != long.Float() ||
-			a > int64(aggregate) || b != int64(aggregate)-a {
-			return 0, 0
-		}
-		return int(a), int(b)
 	}
 	return 0, 0
 }
 
 func (s *OpenAIGatewayService) handleNonStreamingResponse(ctx context.Context, resp *http.Response, c *gin.Context, account *Account, originalModel, mappedModel string) (*openaiNonStreamingResult, error) {
-	body, err := ReadUpstreamResponseBody(resp.Body, s.cfg, c, openAITooLargeError)
+	timed := newFirstByteReader(resp.Body, forwardStartTime(c))
+	bindUpstreamFirstByteReader(c, timed)
+	body, err := ReadUpstreamResponseBody(timed, s.cfg, c, openAITooLargeError)
 	if err != nil {
 		return nil, err
 	}
@@ -1958,6 +1980,7 @@ func (s *OpenAIGatewayService) handleNonStreamingResponse(ctx context.Context, r
 	return &openaiNonStreamingResult{
 		OpenAIUsage:      usage,
 		usage:            usage,
+		firstTokenMs:     firstTokenFromUpstreamTiming(c, responsesBodyHasOutput(body, *usage)),
 		responseID:       extractOpenAIResponseIDFromJSONBytes(body),
 		imageCount:       countOpenAIResponseImageOutputsFromJSONBytes(body),
 		imageOutputSizes: collectOpenAIResponseImageOutputSizesFromJSONBytes(body),
@@ -2073,6 +2096,7 @@ func (s *OpenAIGatewayService) handleSSEToJSON(resp *http.Response, c *gin.Conte
 	return &openaiNonStreamingResult{
 		OpenAIUsage:      usage,
 		usage:            usage,
+		firstTokenMs:     firstTokenFromUpstreamTiming(c, responsesBodyHasOutput(body, *usage)),
 		responseID:       extractOpenAIResponseIDFromJSONBytes(body),
 		imageCount:       countOpenAIImageOutputsFromSSEBody(bodyText),
 		imageOutputSizes: collectOpenAIImageOutputSizesFromSSEBody(bodyText),

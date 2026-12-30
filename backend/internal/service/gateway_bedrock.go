@@ -63,6 +63,7 @@ func (s *GatewayService) forwardBedrock(
 	parsed *ParsedRequest,
 	startTime time.Time,
 ) (*ForwardResult, error) {
+	setForwardStartTime(c, startTime)
 	reqModel := parsed.Model
 	reqStream := parsed.Stream
 	body := parsed.Body.Bytes()
@@ -159,6 +160,7 @@ func (s *GatewayService) forwardBedrock(
 		if err != nil {
 			return nil, err
 		}
+		firstTokenMs = computedFirstTokenMs(c)
 	}
 	if usage == nil {
 		usage = &ClaudeUsage{}
@@ -205,6 +207,8 @@ func (s *GatewayService) executeBedrockUpstream(
 		}
 
 		resp, err = s.httpUpstream.DoWithTLS(upstreamReq, proxyURL, account.ID, account.Concurrency, nil)
+
+		resp = wrapSimulatedUsageResponse(resp)
 		if err != nil {
 			if resp != nil && resp.Body != nil {
 				_ = resp.Body.Close()
@@ -402,7 +406,9 @@ func (s *GatewayService) handleBedrockNonStreamingResponse(
 	c *gin.Context,
 	account *Account,
 ) (*ClaudeUsage, error) {
-	body, err := ReadUpstreamResponseBody(resp.Body, s.cfg, c, anthropicTooLargeError)
+	timed := newFirstByteReader(resp.Body, forwardStartTime(c))
+	bindUpstreamFirstByteReader(c, timed)
+	body, err := ReadUpstreamResponseBody(timed, s.cfg, c, anthropicTooLargeError)
 	if err != nil {
 		return nil, err
 	}
@@ -418,5 +424,8 @@ func (s *GatewayService) handleBedrockNonStreamingResponse(
 		c.Header("x-request-id", v)
 	}
 	c.Data(resp.StatusCode, "application/json", body)
+	if anthropicResponseHasOutput(body, *usage) {
+		storeComputedFirstTokenMs(c, timed.firstTokenMs())
+	}
 	return usage, nil
 }

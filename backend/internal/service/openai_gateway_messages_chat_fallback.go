@@ -54,9 +54,13 @@ func (s *OpenAIGatewayService) forwardAnthropicViaRawChatCompletions(
 	upstreamStream := clientStream || account.IsRaccoon()
 
 	// 2. Anthropic → Chat Completions (direct, no Responses intermediary)
+	minOutputTokens := configuredMinOutputTokens(s.cfg)
+	if account.IsRaccoon() {
+		minOutputTokens = 1
+	}
 	chatReq, err := apicompat.AnthropicToChatCompletionsRequestWithMinOutputTokens(
 		&anthropicReq,
-		configuredMinOutputTokens(s.cfg),
+		minOutputTokens,
 	)
 	if err != nil {
 		writeAnthropicError(c, http.StatusBadRequest, "invalid_request_error", err.Error())
@@ -207,7 +211,7 @@ func (s *OpenAIGatewayService) bufferChatCompletionsAsAnthropic(
 		firstDataMs = buffered.FirstDataMs
 	} else {
 		var err error
-		ccResp, usage, err = s.readCCUpstreamJSONResponse(c, resp, account, upstreamModel, writeAnthropicError)
+		ccResp, usage, firstTokenMs, err = s.readCCUpstreamJSONResponse(c, resp, account, upstreamModel, startTime, writeAnthropicError)
 		if err != nil {
 			return nil, err
 		}

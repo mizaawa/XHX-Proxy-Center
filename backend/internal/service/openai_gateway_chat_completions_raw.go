@@ -74,6 +74,7 @@ func (s *OpenAIGatewayService) forwardAsRawChatCompletionsWithStartTime(
 	defaultMappedModel string,
 	startTime time.Time,
 ) (*OpenAIForwardResult, error) {
+	ensureRaccoonAffinitySeed(c, account, body)
 	startTime = raccoonForwardStart(c, account, startTime)
 
 	// 1. Parse minimal fields needed for routing/billing
@@ -622,6 +623,8 @@ func (s *OpenAIGatewayService) streamRawChatCompletions(
 			line = rewriteRaccoonChatChunkModel(line, clientModel)
 			if p, ok := extractOpenAISSEDataLine(line); ok {
 				if strings.TrimSpace(p) == "[DONE]" { // Publish missing metering only after a validated terminal.
+					nativeMeter.reconcileTotal()
+					nativeMeter.ensureEstimatedOutput(upstreamModel, raccoonValidation.sawReply)
 					clientUsage := nativeMeter.clientUsage(upstreamModel, raccoonValidation.sawReply)
 					for _, stop := range stops.frames {
 						if clientUsage != "" {
@@ -837,6 +840,13 @@ func (s *OpenAIGatewayService) streamRawChatCompletions(
 		}
 	}
 
+	if isRaccoon && !clientAborted {
+		nativeMeter.ensureEstimatedOutput(upstreamModel, raccoonValidation.sawReply)
+		if nativeMeter.usage != (OpenAIUsage{}) {
+			usage = nativeMeter.usage
+		}
+	}
+
 	if semanticStream && firstTokenMs == nil && (usage.OutputTokens > 0 || (isRaccoon && raccoonValidation.sawAnyDelta)) {
 		switch {
 		case firstDeltaMs != nil:
@@ -1042,7 +1052,8 @@ func (s *OpenAIGatewayService) bufferRawChatCompletions(
 		firstDataMs = buffered.FirstDataMs
 	} else {
 		var err error
-		respBody, err = ReadUpstreamResponseBody(resp.Body, s.cfg, c, openAITooLargeError)
+		timed := newFirstByteReader(resp.Body, startTime)
+		respBody, err = ReadUpstreamResponseBody(timed, s.cfg, c, openAITooLargeError)
 		if err != nil {
 			if !errors.Is(err, ErrUpstreamResponseBodyTooLarge) {
 				writeChatCompletionsError(c, http.StatusBadGateway, "api_error", "Failed to read upstream response")
@@ -1055,6 +1066,9 @@ func (s *OpenAIGatewayService) bufferRawChatCompletions(
 		}
 		observer.ObserveOpenAI(respBody, strings.TrimSpace(gjson.GetBytes(respBody, "type").String()))
 		usage, _ = extractOpenAIUsageFromJSONBytes(respBody)
+		if chatCompletionResponseHasOutput(respBody, usage) {
+			firstTokenMs = timed.firstTokenMs()
+		}
 	}
 
 	responseModel := gjson.GetBytes(respBody, "model").String()

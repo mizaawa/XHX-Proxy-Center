@@ -144,6 +144,7 @@ func (s *GatewayService) ForwardAsChatCompletions(
 			return nil, fmt.Errorf("build upstream request: %w", err)
 		}
 		resp, err = s.httpUpstream.DoWithTLS(upstreamReq, proxyURL, account.ID, account.Concurrency, s.tlsFPProfileService.ResolveTLSProfile(account))
+		resp = wrapSimulatedUsageResponse(resp)
 		if err != nil {
 			if resp != nil && resp.Body != nil {
 				_ = resp.Body.Close()

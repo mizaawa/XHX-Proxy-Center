@@ -148,6 +148,7 @@ func (s *GatewayService) ForwardAsResponses(
 			return nil, fmt.Errorf("build upstream request: %w", err)
 		}
 		resp, err = s.httpUpstream.DoWithTLS(upstreamReq, proxyURL, account.ID, account.Concurrency, s.tlsFPProfileService.ResolveTLSProfile(account))
+		resp = wrapSimulatedUsageResponse(resp)
 		if err != nil {
 			if resp != nil && resp.Body != nil {
 				_ = resp.Body.Close()
@@ -373,11 +374,7 @@ func mergeAnthropicUsage(dst *ClaudeUsage, src apicompat.AnthropicUsage) {
 	}
 	normalizeAnthropicPromptTotal(dst, src.PromptTokens, src.PromptCacheMissTokens)
 	if src.OutputTokens > 0 {
-		if src.OutputTokensEstimated {
-			dst.estimatedOutputTokens = src.OutputTokens
-		} else {
-			dst.OutputTokens = src.OutputTokens
-		}
+		dst.OutputTokens = src.OutputTokens
 	}
 	if src.OutputTokensDetails != nil {
 		dst.thinkingTokens = src.OutputTokensDetails.ThinkingTokens

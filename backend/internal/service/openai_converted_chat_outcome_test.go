@@ -219,7 +219,7 @@ func TestConvertedChatUsageAliasesMatchLedger(t *testing.T) {
 		body := `{"choices":[{"message":{"reasoning_content":"thinking"},"finish_reason":"stop"}],"usage":` + alias + `}`
 		c, _ := gin.CreateTestContext(httptest.NewRecorder())
 		s := &OpenAIGatewayService{}
-		resp, parsed, err := s.readCCUpstreamJSONResponse(c, racoonSSE(body), a, "m", writeOpenAIResponsesFallbackError)
+		resp, parsed, _, err := s.readCCUpstreamJSONResponse(c, racoonSSE(body), a, "m", time.Now(), writeOpenAIResponsesFallbackError)
 		require.NoError(t, err)
 		require.Equal(t, parsed.OutputTokens, resp.Usage.CompletionTokens)
 		require.Equal(t, parsed.InputTokens, resp.Usage.PromptTokens)

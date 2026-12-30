@@ -110,15 +110,59 @@ func (s *raccoonOutputSample) estimate(model string) int64 {
 	return n
 }
 
-// Never write the display-only projection back to the billing snapshot.
+func (m *raccoonStreamMeter) estimatedOutputTokens(model string) int64 {
+	if n := int64(m.upstreamEstimate); n > 0 {
+		return n
+	}
+	return m.sample.estimate(model)
+}
+
+// Provider usage can omit output tokens even when a bounded reply was received.
+// Keep billing and client display from recording a healthy answer as zero output.
+func (m *raccoonStreamMeter) ensureEstimatedOutput(model string, hasReply bool) {
+	if m.usage.OutputTokens > 0 || m.estimatedOutput || !hasReply {
+		return
+	}
+	n := m.estimatedOutputTokens(model)
+	if n <= 0 {
+		return
+	}
+	m.usage.OutputTokens = int(n)
+	m.estimatedOutput = true
+	if m.raw != "" {
+		m.raw = raccoonSetOutput(m.raw, int(n))
+		total := int64(m.usage.InputTokens) + n
+		if providerTotal := gjson.Get(m.raw, "total_tokens").Int(); providerTotal > total {
+			total = providerTotal
+		}
+		m.raw, _ = sjson.Set(m.raw, "total_tokens", total)
+	}
+}
+
+// Client usage carries the estimation marker even when billing accepts the same
+// bounded estimate; real provider output clears estimatedOutput on merge.
 func (m *raccoonStreamMeter) clientUsage(model string, hasReply bool) string {
+	if m.estimatedOutput {
+		raw := m.raw
+		if raw == "" {
+			raw = "{}"
+		}
+		raw = raccoonSetOutput(raw, m.usage.OutputTokens)
+		if !gjson.Get(raw, "prompt_tokens").Exists() {
+			raw, _ = sjson.Set(raw, "prompt_tokens", m.usage.InputTokens)
+		}
+		total := int64(m.usage.InputTokens) + int64(m.usage.OutputTokens)
+		if providerTotal := gjson.Get(raw, "total_tokens").Int(); providerTotal > total {
+			total = providerTotal
+		}
+		raw, _ = sjson.Set(raw, "total_tokens", total)
+		raw, _ = sjson.Set(raw, apicompat.OutputTokensEstimatedField, true)
+		return raw
+	}
 	if m.usage.OutputTokens > 0 || !hasReply {
 		return m.raw
 	}
-	n := int64(m.upstreamEstimate)
-	if n == 0 {
-		n = m.sample.estimate(model)
-	}
+	n := m.estimatedOutputTokens(model)
 	if n == 0 {
 		return m.raw
 	}
@@ -190,6 +234,7 @@ func (m *raccoonStreamMeter) projectBody(body []byte, model string) []byte {
 			m.sample.observe(choices, "message")
 		}
 	}
+	m.ensureEstimatedOutput(model, hasReply)
 	if raw := m.clientUsage(model, hasReply); raw != "" && raw != gjson.GetBytes(body, "usage").Raw {
 		body, _ = sjson.SetRawBytes(body, "usage", []byte(raw))
 	}

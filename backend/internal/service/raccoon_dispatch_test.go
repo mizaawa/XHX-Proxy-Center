@@ -285,9 +285,12 @@ func TestRaccoonDispatchBusyAffinity(t *testing.T) {
 			wait      bool
 		}{
 			{"other-key", 2, b.ID, false}, {"same-key", 1, b.ID, false},
-			{"explicit", 1, a.ID, true}, {"multi-turn", 1, a.ID, true},
+			{"explicit", 1, b.ID, false}, {"multi-turn", 1, b.ID, false},
 			{"both-busy", 1, a.ID, true}, {"excluded", 1, a.ID, true}, {"idle", 1, a.ID, false},
 		} {
+			if advanced && (tc.name == "explicit" || tc.name == "multi-turn") {
+				tc.want, tc.wait = a.ID, true
+			}
 			t.Run(fmt.Sprintf("advanced=%t/%s", advanced, tc.name), func(t *testing.T) {
 				cfg := &config.Config{}
 				cfg.Gateway.Scheduling = config.GatewaySchedulingConfig{LoadBatchEnabled: true, StickySessionMaxWaiting: 3, StickySessionWaitTimeout: 120 * time.Second, FallbackMaxWaiting: 100, FallbackWaitTimeout: 30 * time.Second}

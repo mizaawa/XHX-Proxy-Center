@@ -215,7 +215,7 @@ func (s *OpenAIGatewayService) bufferChatCompletionsAsResponses(
 		firstDataMs = buffered.FirstDataMs
 	} else {
 		var err error
-		ccResp, usage, err = s.readCCUpstreamJSONResponse(c, resp, account, upstreamModel, writeOpenAIResponsesFallbackError)
+		ccResp, usage, firstTokenMs, err = s.readCCUpstreamJSONResponse(c, resp, account, upstreamModel, startTime, writeOpenAIResponsesFallbackError)
 		if err != nil {
 			return nil, err
 		}

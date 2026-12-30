@@ -171,6 +171,7 @@ func (s *OpenAIGatewayService) handleResponsesBufferedFromNativeAnthropic(
 
 	var finalResp *apicompat.AnthropicResponse
 	var usage ClaudeUsage
+	var ttft anthropicBufferedTTFT
 
 	// 读间隔上限：上游挂住 SSE 时中止组装（缓冲路径尚未提交响应头，可回 502）。
 	streamInterval := anthropicNativeStreamInterval(s.cfg)
@@ -231,6 +232,7 @@ func (s *OpenAIGatewayService) handleResponsesBufferedFromNativeAnthropic(
 		}
 
 		streamStatus.observe(&event, payload)
+		ttft.observe(event.Type, &event, startTime)
 		if streamStatus.upstreamErrType != "" {
 			break
 		}
@@ -317,6 +319,7 @@ func (s *OpenAIGatewayService) handleResponsesBufferedFromNativeAnthropic(
 		ReasoningEffort:  reasoningEffort,
 		Stream:           false,
 		Duration:         time.Since(startTime),
+		FirstTokenMs:     ttft.resolve(usage),
 	}, nil
 }
 

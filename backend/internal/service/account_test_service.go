@@ -2199,10 +2199,16 @@ func (s *AccountTestService) testOpenAIChatCompletionsConnection(
 
 	payload := createOpenAIChatCompletionsTestPayload(testModelID, prompt)
 	// Compare the same usage-enabled, uncompressed stream as the gateway.
+	payloadBytes, _ := json.Marshal(payload)
 	if account.IsRaccoon() {
 		payload["stream_options"] = map[string]bool{"include_usage": true}
+		payloadBytes, _ = json.Marshal(payload)
+		prepared, prepErr := raccoonoauth.PrepareRequestWithOptions("chat", payloadBytes, raccoonPrepareOptions(account))
+		if prepErr != nil {
+			return s.sendErrorAndEnd(c, prepErr.Error())
+		}
+		payloadBytes = prepared.Body
 	}
-	payloadBytes, _ := json.Marshal(payload)
 
 	s.sendEvent(c, TestEvent{Type: "test_start", Model: testModelID})
 	s.sendEvent(c, TestEvent{Type: "status", Text: "正在通过 /v1/chat/completions 测试连接"})

@@ -275,7 +275,8 @@ func (s *OpenAIGatewayService) handleNativeAnthropicBufferedResponse(
 		s.rateLimitService.UpdateSessionWindow(ctx, account, resp.Header)
 	}
 
-	body, err := ReadUpstreamResponseBody(resp.Body, s.cfg, c, anthropicTooLargeError)
+	timed := newFirstByteReader(resp.Body, startTime)
+	body, err := ReadUpstreamResponseBody(timed, s.cfg, c, anthropicTooLargeError)
 	if err != nil {
 		return nil, err
 	}
@@ -306,6 +307,11 @@ func (s *OpenAIGatewayService) handleNativeAnthropicBufferedResponse(
 	body = reverseToolNamesIfPresent(c, body)
 	c.Data(resp.StatusCode, contentType, body)
 
+	var firstTokenMs *int
+	if anthropicResponseHasOutput(body, *usage) {
+		firstTokenMs = timed.firstTokenMs()
+	}
+
 	return &OpenAIForwardResult{
 		RequestID:                     resp.Header.Get("x-request-id"),
 		UpstreamHeaders:               resp.Header,
@@ -320,6 +326,7 @@ func (s *OpenAIGatewayService) handleNativeAnthropicBufferedResponse(
 		Stream:                        false,
 		ReasoningEffort:               reasoningEffort,
 		Duration:                      time.Since(startTime),
+		FirstTokenMs:                  firstTokenMs,
 	}, nil
 }
 

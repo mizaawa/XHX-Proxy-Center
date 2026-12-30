@@ -77,3 +77,33 @@ func TestIndependentMissAndScale(t *testing.T) {
 		t.Fatal("disabled modified output")
 	}
 }
+
+func TestScaleNeverZeroesPositiveSmallOutput(t *testing.T) {
+	c := Default()
+	c.ScaleEnabled = true
+	c.ScalePercent = 1
+	p := Projector{Policy: c.Sample(false)}
+	out := p.Rewrite(Chat, []byte(`{"usage":{"prompt_tokens":10,"completion_tokens":4,"total_tokens":14}}`))
+	if gjson.GetBytes(out, "usage.completion_tokens").Int() != 1 {
+		t.Fatalf("positive output must not scale to zero: %s", out)
+	}
+	if gjson.GetBytes(out, "usage.prompt_tokens").Int() != 1 {
+		t.Fatalf("positive prompt must not scale to zero: %s", out)
+	}
+}
+
+func TestResponsesCacheWriteTTLDetailsFollowProjection(t *testing.T) {
+	c := Default()
+	c.Enabled = true
+	c.ReadMin, c.ReadMax = 90, 90
+	c.WriteMin, c.WriteMax = 90, 90
+	p := Projector{Policy: c.Sample(true)}
+	raw := []byte(`{"type":"response.completed","response":{"usage":{"input_tokens":10000,"output_tokens":20,"total_tokens":10020,"input_tokens_details":{"cache_write_tokens":500,"cache_write_tokens_details":{"ttl_30m_tokens":400,"ttl_12h_tokens":100}}}}}`)
+	out := p.Rewrite(Responses, raw)
+	write := gjson.GetBytes(out, "response.usage.input_tokens_details.cache_write_tokens").Int()
+	short := gjson.GetBytes(out, "response.usage.input_tokens_details.cache_write_tokens_details.ttl_30m_tokens").Int()
+	long := gjson.GetBytes(out, "response.usage.input_tokens_details.cache_write_tokens_details.ttl_12h_tokens").Int()
+	if write <= 0 || short+long != write {
+		t.Fatalf("ttl details must match projected write total: write=%d short=%d long=%d body=%s", write, short, long, out)
+	}
+}

@@ -206,7 +206,7 @@ func TestReadRaccoonBufferedChatResponseFirstTokenFallbacksAndEstimates(t *testi
 		require.Nil(t, res.FirstTokenMs)
 	})
 
-	t.Run("missing provider usage projects display estimate without billing it", func(t *testing.T) {
+	t.Run("missing provider usage bills bounded estimate and marks client usage", func(t *testing.T) {
 		wire := "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"fixture answer\"},\"finish_reason\":\"stop\"}]}\n\n" +
 			"data: [DONE]\n\n"
 		rec := httptest.NewRecorder()
@@ -216,7 +216,7 @@ func TestReadRaccoonBufferedChatResponseFirstTokenFallbacksAndEstimates(t *testi
 		s := &OpenAIGatewayService{cfg: rawChatCompletionsTestConfig()}
 		res, err := s.readRaccoonBufferedChatResponse(c, racoonSSE(wire), raccoonTestAccount(), "m", time.Now(), writeChatCompletionsError)
 		require.NoError(t, err)
-		require.Equal(t, OpenAIUsage{}, res.Usage)
+		require.Positive(t, res.Usage.OutputTokens)
 		require.NotNil(t, res.Response.Usage)
 		require.True(t, res.Response.Usage.OutputTokensEstimated)
 		require.Positive(t, res.Response.Usage.CompletionTokens)
@@ -388,7 +388,8 @@ func TestReadRaccoonBufferedChatResponseJSONFallbackAndAutoDetection(t *testing.
 			res, err := s.readRaccoonBufferedChatResponse(c, resp, raccoonTestAccount(), "m", time.Now(), writeChatCompletionsError)
 			require.NoError(t, err)
 			require.NotNil(t, res)
-			require.Nil(t, res.FirstTokenMs)
+			require.NotNil(t, res.FirstTokenMs)
+			require.GreaterOrEqual(t, *res.FirstTokenMs, 0)
 			require.Equal(t, OpenAIUsage{InputTokens: 15, OutputTokens: 4}, res.Usage)
 			require.Equal(t, "echo-json", observedUpstreamResponseModel(c))
 			require.Equal(t, "json-1", res.Response.ID)

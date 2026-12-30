@@ -158,3 +158,36 @@ it('labels local points with their original observation time and clears the labe
   await w.setProps({ usage: snapshot, error: null })
   expect(w.find('[data-testid="cached-points"]').exists()).toBe(false)
 })
+
+it.each([
+ ['forbidden', 'raccoonForbidden'],
+ ['upstream_error', 'raccoonUpstreamError'],
+ ['network_error', 'raccoonNetworkError'],
+ ['invalid_response', 'raccoonInvalidResponse'],
+ ['configuration_error', 'raccoonConfigError'],
+ ['account_unavailable', 'raccoonAccountUnavailable']
+])('shows a specific message for %s without a false login hint', (code, key) => {
+ const value = { ...usage({ available_points: 8980 }), error_code: code, error: 'private upstream detail' }
+ const w = mount(RaccoonUsagePanel, { props: { usage: value, loading: false, error: null } })
+ expect(w.text()).toContain(key)
+ expect(w.text()).not.toContain('raccoonUnavailable')
+ expect(w.get('[data-testid="available-points"]').text()).toBe('8,980')
+ expect(w.find('[role="progressbar"]').exists()).toBe(false)
+ expect(w.html()).not.toContain('private upstream detail')
+})
+
+it('keeps a live balance visible when bill history fails and labels the reason', () => {
+ const value = { ...usage({ available_points: 8980, usage_complete: false }), error_code: 'forbidden', error: 'private' }
+ const w = mount(RaccoonUsagePanel, { props: { usage: value, loading: false, error: null } })
+ expect(w.get('[data-testid="available-points"]').text()).toBe('8,980')
+ expect(w.get('[data-testid="used-points"]').text()).toBe('—')
+ expect(w.text()).toContain('raccoonForbidden')
+ expect(w.find('[role="progressbar"]').exists()).toBe(false)
+})
+
+it('uses the neutral fallback for a client-side batch failure', () => {
+ const w = mount(RaccoonUsagePanel, { props: { usage: usage({ available_points: 12 }), loading: false, error: 'Failed' } })
+ expect(w.text()).toContain('raccoonUnavailable')
+ expect(w.text()).not.toContain('raccoonLoginExpired')
+ expect(w.get('[data-testid="available-points"]').text()).toBe('12')
+})

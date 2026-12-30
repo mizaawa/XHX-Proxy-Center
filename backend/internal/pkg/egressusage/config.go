@@ -73,8 +73,17 @@ func (c Config) sample(stream bool, draw func(int) int) Sample {
 	}
 	return s
 }
-func (s Sample) Active() bool  { return s.project || s.factor != 0 && s.factor != 100 }
-func percent(n, p int64) int64 { return (n*p + 50) / 100 }
+func (s Sample) Active() bool { return s.project || s.factor != 0 && s.factor != 100 }
+func percent(n, p int64) int64 {
+	if n <= 0 || p <= 0 {
+		return 0
+	}
+	scaled := (n*p + 50) / 100
+	if scaled < 1 {
+		return 1
+	}
+	return scaled
+}
 
 // Allocate from total first: residual rounding always belongs to the miss bucket.
 func (s Sample) buckets(total, read, write int64) (n, r, w int64) {

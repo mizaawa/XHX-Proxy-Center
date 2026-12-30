@@ -17,6 +17,7 @@ import (
 	"github.com/Wei-Shaw/sub2api/internal/pkg/antigravity"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/claude"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/geminicli"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/raccoonoauth"
 )
 
 const (
@@ -33,17 +34,21 @@ const (
 )
 
 type UpstreamModelMetadata struct {
-	ID                       string                     `json:"id"`
-	DisplayName              string                     `json:"display_name,omitempty"`
-	Description              string                     `json:"description,omitempty"`
-	Reasoning                *bool                      `json:"reasoning,omitempty"`
-	DefaultReasoningLevel    string                     `json:"default_reasoning_level,omitempty"`
-	SupportedReasoningLevels []string                   `json:"supported_reasoning_levels,omitempty"`
-	InputModalities          []string                   `json:"input_modalities,omitempty"`
-	ContextWindow            int64                      `json:"context_window,omitempty"`
-	MaxContextWindow         int64                      `json:"max_context_window,omitempty"`
-	MaxOutputTokens          int64                      `json:"max_output_tokens,omitempty"`
-	CodexToolCapabilities    map[string]json.RawMessage `json:"codex_tool_capabilities,omitempty"`
+	ID                       string                                  `json:"id"`
+	DisplayName              string                                  `json:"display_name,omitempty"`
+	Description              string                                  `json:"description,omitempty"`
+	Reasoning                *bool                                   `json:"reasoning,omitempty"`
+	DefaultReasoningLevel    string                                  `json:"default_reasoning_level,omitempty"`
+	SupportedReasoningLevels []string                                `json:"supported_reasoning_levels,omitempty"`
+	InputModalities          []string                                `json:"input_modalities,omitempty"`
+	ContextWindow            int64                                   `json:"context_window,omitempty"`
+	MaxContextWindow         int64                                   `json:"max_context_window,omitempty"`
+	MaxOutputTokens          int64                                   `json:"max_output_tokens,omitempty"`
+	CodexToolCapabilities    map[string]json.RawMessage              `json:"codex_tool_capabilities,omitempty"`
+	RaccoonThinking          *raccoonoauth.RaccoonThinkingCapability `json:"raccoon_thinking,omitempty"`
+	ReasoningEfforts         []string                                `json:"reasoning_efforts,omitempty"`
+	Tags                     []string                                `json:"tags,omitempty"`
+	AbilityLevel             int                                     `json:"ability_level,omitempty"`
 }
 
 type UpstreamModelMetadataSnapshot struct {
@@ -57,6 +62,7 @@ type UpstreamModelCatalog struct {
 	Metadata             map[string]UpstreamModelMetadata `json:"metadata,omitempty"`
 	Warnings             []UpstreamModelSyncWarning       `json:"warnings,omitempty"`
 	DiscoverySource      string                           `json:"discovery_source,omitempty"`
+	DefaultModel         string                           `json:"default_model,omitempty"`
 	GrokModelDiagnostics *GrokModelDiagnostics            `json:"grok_model_diagnostics,omitempty"`
 }
 
@@ -233,7 +239,22 @@ func (s *AccountTestService) SyncUpstreamModelCatalog(ctx context.Context, accou
 	// Raccoon has a native catalog, not an OpenAI /models endpoint. Do not
 	// fall back to configured IDs or enrich its private IDs from public registries.
 	if account != nil && account.IsRaccoon() {
-		return s.fetchRaccoonModelCatalog(ctx, account)
+		catalog, err := s.fetchRaccoonModelCatalog(ctx, account)
+		if err != nil {
+			return nil, err
+		}
+		if account.ID > 0 && s.accountRepo != nil && len(catalog.Metadata) > 0 {
+			snapshot := UpstreamModelMetadataSnapshot{
+				Source:   "upstream",
+				SyncedAt: time.Now().UTC().Format(time.RFC3339),
+				Models:   catalog.Metadata,
+			}
+			if err := s.accountRepo.UpdateExtra(ctx, account.ID, map[string]any{UpstreamModelMetadataExtraKey: snapshot}); err != nil {
+				return nil, newUpstreamModelSyncInternalError("Failed to save upstream model metadata", err)
+			}
+			account.SetUpstreamModelMetadataSnapshot(snapshot)
+		}
+		return catalog, nil
 	}
 	fetched, err := s.fetchUpstreamModelListWithObservation(ctx, account)
 	var (

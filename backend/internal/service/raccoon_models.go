@@ -6,7 +6,9 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
+	"os"
 	"strings"
 	"time"
 
@@ -14,6 +16,33 @@ import (
 )
 
 const raccoonModelCatalogURL = RaccoonBaseURL + "/model_catalog?include_upgrade_model_previews=true"
+
+const (
+	raccoonCatalogAttemptTimeout = 10 * time.Second
+	raccoonCatalogTimeoutRetry   = 500 * time.Millisecond
+)
+
+func isRaccoonCatalogTimeout(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, context.DeadlineExceeded) || os.IsTimeout(err) {
+		return true
+	}
+	var netErr net.Error
+	return errors.As(err, &netErr) && netErr.Timeout()
+}
+
+func sleepRaccoonCatalogRetry(ctx context.Context) bool {
+	timer := time.NewTimer(raccoonCatalogTimeoutRetry)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return false
+	case <-timer.C:
+		return true
+	}
+}
 
 // fetchRaccoonModelCatalog is an explicit single-account, read-only catalog
 // request. It uses the existing credential lifecycle and proxy, never alternate
@@ -29,132 +58,331 @@ func (s *AccountTestService) fetchRaccoonModelCatalog(ctx context.Context, accou
 	if account.ProxyID != nil && account.Proxy == nil {
 		return nil, newUpstreamModelSyncConfigError("Configured Raccoon proxy is unavailable", nil)
 	}
-	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
-	defer cancel()
-	attempt, token, err := s.openaiGatewayService.raccoonDispatchCredential(ctx, account, "")
-	if err != nil {
-		return nil, newUpstreamModelSyncUpstreamError("Raccoon account is unavailable or requires login; check its credentials and status", err)
-	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, raccoonModelCatalogURL, nil)
-	if err != nil {
-		return nil, newUpstreamModelSyncConfigError("Unable to construct Raccoon model catalog request", err)
-	}
-	req.Header.Set("Authorization", "Bearer "+token)
-	req.Header.Set("Accept", "application/json")
-	if err := applyRaccoonHeaders(req, attempt); err != nil {
-		return nil, newUpstreamModelSyncConfigError("Invalid Raccoon account identity", err)
-	}
-	// This transport checks the fixed origin and selected proxy and disables redirects.
-	resp, err := (raccoonAccountTransport{s.httpUpstream, attempt}).RoundTrip(req)
-	if err != nil {
-		return nil, newUpstreamModelSyncUpstreamError("Failed to request Raccoon model catalog", err)
-	}
-	defer func() { _ = resp.Body.Close() }()
-	limit := resolveModelsListReadLimit(s.cfg)
-	body, err := io.ReadAll(io.LimitReader(resp.Body, limit+1))
-	if err != nil {
-		return nil, newUpstreamModelSyncUpstreamError("Failed to read Raccoon model catalog", err)
-	}
-	if int64(len(body)) > limit {
-		return nil, newUpstreamModelSyncUpstreamError("Raccoon model catalog response is too large", nil)
-	}
-	if raccoonoauth.IsClientRestriction(resp.StatusCode, body) {
-		// Preserve existing provider restriction handling; never retry or rotate accounts.
-		if _, err := s.openaiGatewayService.cooldownRaccoonRestriction(ctx, attempt, resp.Header); err != nil {
-			return nil, newUpstreamModelSyncInternalError("Raccoon restricted this account; failed to persist its cooldown", err)
+	timeoutRetried := false
+	authRetried := false
+	rejectedToken := ""
+	lastStatus := 0
+	for {
+		if err := ctx.Err(); err != nil {
+			return nil, newUpstreamModelSyncUpstreamError("Raccoon model catalog request canceled", err)
 		}
-		return nil, &UpstreamModelSyncError{Kind: UpstreamModelSyncErrorUpstream, StatusCode: resp.StatusCode, Message: RaccoonRestrictionMessage}
+		attemptCtx, cancel := context.WithTimeout(ctx, raccoonCatalogAttemptTimeout)
+		attempt, token, err := s.openaiGatewayService.raccoonDispatchCredential(attemptCtx, account, rejectedToken)
+		if err != nil {
+			cancel()
+			if lastStatus == http.StatusUnauthorized {
+				return nil, &UpstreamModelSyncError{Kind: UpstreamModelSyncErrorUpstream, StatusCode: http.StatusUnauthorized, Message: "Raccoon model catalog request failed with HTTP 401; no fallback or further retry was performed"}
+			}
+			return nil, newUpstreamModelSyncUpstreamError("Raccoon account is unavailable or requires login; check its credentials and status", err)
+		}
+		req, err := http.NewRequestWithContext(attemptCtx, http.MethodGet, raccoonModelCatalogURL, nil)
+		if err != nil {
+			cancel()
+			return nil, newUpstreamModelSyncConfigError("Unable to construct Raccoon model catalog request", err)
+		}
+		req.Header.Set("Authorization", "Bearer "+token)
+		req.Header.Set("Accept", "application/json")
+		if err := applyRaccoonHeaders(req, attempt); err != nil {
+			cancel()
+			return nil, newUpstreamModelSyncConfigError("Invalid Raccoon account identity", err)
+		}
+		// This transport checks the fixed origin and selected proxy and disables redirects.
+		resp, err := (raccoonAccountTransport{s.httpUpstream, attempt}).RoundTrip(req)
+		if err != nil {
+			cancel()
+			if !timeoutRetried && ctx.Err() == nil && isRaccoonCatalogTimeout(err) {
+				timeoutRetried = true
+				if !sleepRaccoonCatalogRetry(ctx) {
+					return nil, newUpstreamModelSyncUpstreamError("Raccoon model catalog request canceled", ctx.Err())
+				}
+				continue
+			}
+			return nil, newUpstreamModelSyncUpstreamError("Failed to request Raccoon model catalog", err)
+		}
+		limit := resolveModelsListReadLimit(s.cfg)
+		body, readErr := io.ReadAll(io.LimitReader(resp.Body, limit+1))
+		_ = resp.Body.Close()
+		cancel()
+		if readErr != nil {
+			if !timeoutRetried && ctx.Err() == nil && isRaccoonCatalogTimeout(readErr) {
+				timeoutRetried = true
+				if !sleepRaccoonCatalogRetry(ctx) {
+					return nil, newUpstreamModelSyncUpstreamError("Raccoon model catalog request canceled", ctx.Err())
+				}
+				continue
+			}
+			return nil, newUpstreamModelSyncUpstreamError("Failed to read Raccoon model catalog", readErr)
+		}
+		if int64(len(body)) > limit {
+			return nil, newUpstreamModelSyncUpstreamError("Raccoon model catalog response is too large", nil)
+		}
+		if raccoonoauth.IsClientRestriction(resp.StatusCode, body) {
+			// Preserve existing provider restriction handling; never retry or rotate accounts.
+			if _, err := s.openaiGatewayService.cooldownRaccoonRestriction(ctx, attempt, resp.Header); err != nil {
+				return nil, newUpstreamModelSyncInternalError("Raccoon restricted this account; failed to persist its cooldown", err)
+			}
+			return nil, &UpstreamModelSyncError{Kind: UpstreamModelSyncErrorUpstream, StatusCode: resp.StatusCode, Message: RaccoonRestrictionMessage}
+		}
+		if resp.StatusCode == http.StatusUnauthorized && !authRetried {
+			authRetried = true
+			rejectedToken = token
+			lastStatus = http.StatusUnauthorized
+			continue
+		}
+		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+			return nil, &UpstreamModelSyncError{Kind: UpstreamModelSyncErrorUpstream, StatusCode: resp.StatusCode, Message: fmt.Sprintf("Raccoon model catalog request failed with HTTP %d; no fallback or retry was performed", resp.StatusCode)}
+		}
+		catalog, err := parseRaccoonModelCatalog(body)
+		if err != nil {
+			return nil, newUpstreamModelSyncUpstreamError("Raccoon returned an invalid or unsuccessful model catalog", err)
+		}
+		return catalog, nil
 	}
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return nil, &UpstreamModelSyncError{Kind: UpstreamModelSyncErrorUpstream, StatusCode: resp.StatusCode, Message: fmt.Sprintf("Raccoon model catalog request failed with HTTP %d; no fallback or retry was performed", resp.StatusCode)}
+}
+
+type raccoonCatalogEnvelope struct {
+	Code *int            `json:"code"`
+	Data json.RawMessage `json:"data"`
+}
+
+type raccoonCatalogModelRaw struct {
+	Name               *string         `json:"name"`
+	ModelName          *string         `json:"model_name"`
+	Description        string          `json:"description"`
+	DisplayDescription string          `json:"display_description"`
+	Visible            *bool           `json:"visible"`
+	ContextWindow      *int64          `json:"context_window"`
+	Tags               json.RawMessage `json:"tags"`
+	AbilityLevel       *int64          `json:"ability_level"`
+	ReasoningEfforts   json.RawMessage `json:"reasoning_efforts"`
+	Params             struct {
+		ContextWindow   *int64          `json:"context_window"`
+		MaxTokens       *int64          `json:"max_tokens"`
+		RaccoonThinking json.RawMessage `json:"raccoon_thinking"`
+	} `json:"params"`
+}
+
+type raccoonCatalogCategory struct {
+	Type         string                   `json:"type"`
+	DefaultModel string                   `json:"default_model"`
+	Models       []raccoonCatalogModelRaw `json:"models"`
+}
+
+type raccoonCatalogPayload struct {
+	Categories *[]raccoonCatalogCategory `json:"categories"`
+}
+
+func normalizeRaccoonCatalogTags(raw json.RawMessage) []string {
+	if len(raw) == 0 {
+		return nil
 	}
-	catalog, err := parseRaccoonModelCatalog(body)
-	if err != nil {
-		return nil, newUpstreamModelSyncUpstreamError("Raccoon returned an invalid or unsuccessful model catalog", err)
+	var values []string
+	if json.Unmarshal(raw, &values) != nil {
+		return nil
+	}
+	seen := make(map[string]struct{})
+	tags := make([]string, 0, len(values))
+	for _, value := range values {
+		tag := strings.ToLower(strings.TrimSpace(value))
+		if tag == "" || len(tag) > 64 {
+			continue
+		}
+		invalid := false
+		for _, r := range tag {
+			if r < 0x20 || r == 0x7f {
+				invalid = true
+				break
+			}
+		}
+		if invalid {
+			continue
+		}
+		if tag == "image" || tag == "image-understanding" {
+			tag = "vision"
+		}
+		if _, ok := seen[tag]; ok {
+			continue
+		}
+		seen[tag] = struct{}{}
+		tags = append(tags, tag)
+		if len(tags) == 32 {
+			break
+		}
+	}
+	return tags
+}
+
+func normalizeRaccoonCatalogReasoningEfforts(raw json.RawMessage) []string {
+	if len(raw) == 0 {
+		return nil
+	}
+	var declared []string
+	if json.Unmarshal(raw, &declared) != nil {
+		return nil
+	}
+	available := []string{"fast", "medium", "high", "xhigh", "max"}
+	found := make(map[string]struct{}, len(declared))
+	for _, value := range declared {
+		found[strings.TrimSpace(value)] = struct{}{}
+	}
+	result := make([]string, 0, len(available))
+	for _, effort := range available {
+		if _, ok := found[effort]; ok {
+			result = append(result, effort)
+		}
+	}
+	if len(result) == 0 {
+		return []string{"fast"}
+	}
+	return result
+}
+
+// parseRaccoonModelCatalog accepts the native categories[].models[] envelope.
+// It follows the desktop 1.3.9 normalizer: require code===0 and data.categories,
+// select the chat category, prefer model_name over trimmed name, preserve hidden
+// entries in metadata for the default model, and validate raccoon_thinking.
+// Only visible IDs are advertised in Models; duplicates keep their first entry.
+func parseRaccoonModelCatalog(body []byte) (*UpstreamModelCatalog, error) {
+	var envelope raccoonCatalogEnvelope
+	if err := json.Unmarshal(body, &envelope); err != nil {
+		return nil, errors.New("invalid catalog JSON")
+	}
+	if envelope.Code == nil || *envelope.Code != 0 {
+		return nil, errors.New("catalog business error")
+	}
+	if len(envelope.Data) == 0 || string(envelope.Data) == "null" {
+		return nil, errors.New("missing catalog data")
+	}
+	var payload raccoonCatalogPayload
+	if err := json.Unmarshal(envelope.Data, &payload); err != nil || payload.Categories == nil {
+		return nil, errors.New("missing or invalid catalog categories")
+	}
+	var chat *raccoonCatalogCategory
+	for i := range *payload.Categories {
+		if (*payload.Categories)[i].Type == "chat" {
+			chat = &(*payload.Categories)[i]
+			break
+		}
+	}
+	if chat == nil {
+		return nil, errors.New("catalog has no chat category")
+	}
+	catalog := &UpstreamModelCatalog{
+		Models:          []string{},
+		Metadata:        map[string]UpstreamModelMetadata{},
+		DiscoverySource: "upstream",
+	}
+	seen := make(map[string]struct{})
+	firstModel := ""
+	for _, entry := range chat.Models {
+		id := ""
+		if entry.ModelName != nil {
+			id = *entry.ModelName
+		} else if entry.Name != nil {
+			id = strings.TrimSpace(*entry.Name)
+		}
+		if id == "" {
+			continue
+		}
+		if _, exists := seen[id]; exists {
+			continue
+		}
+		seen[id] = struct{}{}
+		display := strings.TrimSpace(entry.DisplayDescription)
+		if display == "" {
+			display = strings.TrimSpace(entry.Description)
+		}
+		if display == "" {
+			display = id
+		}
+		metadata := UpstreamModelMetadata{
+			ID:          id,
+			DisplayName: display,
+			Description: strings.TrimSpace(entry.Description),
+		}
+		var contextWindow int64
+		if entry.Params.ContextWindow != nil {
+			contextWindow = *entry.Params.ContextWindow
+		} else if entry.ContextWindow != nil {
+			contextWindow = *entry.ContextWindow
+		}
+		if contextWindow > 0 {
+			metadata.ContextWindow = contextWindow
+		}
+		if entry.Params.MaxTokens != nil && *entry.Params.MaxTokens > 0 {
+			metadata.MaxOutputTokens = *entry.Params.MaxTokens
+		}
+		if capability, err := raccoonoauth.ParseRaccoonThinking(entry.Params.RaccoonThinking); err == nil {
+			metadata.RaccoonThinking = capability
+		}
+		if entry.Tags != nil {
+			if tags := normalizeRaccoonCatalogTags(entry.Tags); len(tags) > 0 {
+				metadata.Tags = tags
+			}
+		}
+		if entry.ReasoningEfforts != nil {
+			if efforts := normalizeRaccoonCatalogReasoningEfforts(entry.ReasoningEfforts); len(efforts) > 0 {
+				metadata.ReasoningEfforts = efforts
+			}
+		}
+		metadata.AbilityLevel = 1
+		if entry.AbilityLevel != nil && *entry.AbilityLevel > 0 && *entry.AbilityLevel <= (1<<53-1) {
+			metadata.AbilityLevel = int(*entry.AbilityLevel)
+		}
+		if firstModel == "" {
+			firstModel = id
+		}
+		catalog.Metadata[id] = metadata
+		if entry.Visible == nil || *entry.Visible {
+			catalog.Models = append(catalog.Models, id)
+		}
+	}
+	if len(catalog.Metadata) == 0 {
+		return nil, errors.New("catalog has no chat models")
+	}
+	catalog.Models = dedupeAndSortModelIDs(catalog.Models)
+	declaredDefault := strings.TrimSpace(chat.DefaultModel)
+	if declaredDefault != "" {
+		for _, entry := range chat.Models {
+			if entry.Name != nil && *entry.Name == declaredDefault {
+				if entry.ModelName != nil {
+					declaredDefault = *entry.ModelName
+				}
+				break
+			}
+		}
+	}
+	if _, ok := catalog.Metadata[declaredDefault]; ok {
+		catalog.DefaultModel = declaredDefault
+	} else {
+		catalog.DefaultModel = firstModel
 	}
 	return catalog, nil
 }
 
-// parseRaccoonModelCatalog accepts the native categories[].models[] envelope.
-// Only IDs explicitly returned and not marked hidden are offered. Duplicate IDs
-// keep their first visible entry; empty IDs and non-catalog responses never become
-// a successful default-model fallback. No server text is included in errors.
-func parseRaccoonModelCatalog(body []byte) (*UpstreamModelCatalog, error) {
-	var envelope struct {
-		Code *int            `json:"code"`
-		Data json.RawMessage `json:"data"`
+// raccoonPrepareOptions converts an account's synced Raccoon catalog snapshot
+// into per-request preparation overrides.
+func raccoonPrepareOptions(account *Account) *raccoonoauth.PrepareOptions {
+	opts := &raccoonoauth.PrepareOptions{
+		Models:           map[string]raccoonoauth.RaccoonModelOptions{},
+		DefaultMaxTokens: raccoonoauth.RaccoonHostedDefaultMaxTokens,
 	}
-	if err := json.Unmarshal(body, &envelope); err != nil {
-		return nil, errors.New("invalid catalog JSON")
+	if account == nil {
+		return opts
 	}
-	if envelope.Code != nil && *envelope.Code != 0 {
-		return nil, errors.New("catalog business error")
+	snapshot := account.GetUpstreamModelMetadataSnapshot()
+	if snapshot == nil {
+		return opts
 	}
-	root := body
-	if len(envelope.Data) > 0 && string(envelope.Data) != "null" {
-		root = envelope.Data
-	}
-	var payload struct {
-		Categories *[]struct {
-			Models []struct {
-				Name               string `json:"name"`
-				ModelName          string `json:"model_name"`
-				Description        string `json:"description"`
-				DisplayDescription string `json:"display_description"`
-				Visible            *bool  `json:"visible"`
-				ContextWindow      int64  `json:"context_window"`
-				MaxTokens          int64  `json:"max_tokens"`
-				Params             struct {
-					ContextWindow int64 `json:"context_window"`
-					MaxTokens     int64 `json:"max_tokens"`
-				} `json:"params"`
-			} `json:"models"`
-		} `json:"categories"`
-	}
-	if err := json.Unmarshal(root, &payload); err != nil || payload.Categories == nil {
-		return nil, errors.New("missing or invalid catalog categories")
-	}
-	catalog := &UpstreamModelCatalog{Models: []string{}, Metadata: map[string]UpstreamModelMetadata{}, DiscoverySource: "upstream"}
-	for _, category := range *payload.Categories {
-		for _, entry := range category.Models {
-			if entry.Visible != nil && !*entry.Visible {
-				continue
-			}
-			id := strings.TrimSpace(entry.Name)
-			if id == "" {
-				id = strings.TrimSpace(entry.ModelName)
-			}
-			if id == "" {
-				continue
-			}
-			if _, exists := catalog.Metadata[id]; exists {
-				continue
-			}
-			display := strings.TrimSpace(entry.DisplayDescription)
-			if display == "" {
-				display = strings.TrimSpace(entry.Description)
-			}
-			if display == "" {
-				display = id
-			}
-			contextWindow, maxTokens := entry.ContextWindow, entry.MaxTokens
-			if contextWindow <= 0 {
-				contextWindow = entry.Params.ContextWindow
-			}
-			if maxTokens <= 0 {
-				maxTokens = entry.Params.MaxTokens
-			}
-			metadata := UpstreamModelMetadata{ID: id, DisplayName: display}
-			if contextWindow > 0 {
-				metadata.ContextWindow = contextWindow
-			}
-			if maxTokens > 0 {
-				metadata.MaxOutputTokens = maxTokens
-			}
-			catalog.Models = append(catalog.Models, id)
-			catalog.Metadata[id] = metadata
+	for id, metadata := range snapshot.Models {
+		key := strings.ToLower(strings.TrimSpace(id))
+		if key == "" {
+			continue
+		}
+		opts.Models[key] = raccoonoauth.RaccoonModelOptions{
+			Thinking:  metadata.RaccoonThinking.Clone(),
+			MaxTokens: metadata.MaxOutputTokens,
 		}
 	}
-	catalog.Models = dedupeAndSortModelIDs(catalog.Models)
-	return catalog, nil
+	return opts
 }

@@ -40,10 +40,8 @@ func TestForwardResponses_ChatFallbackPreservesProvidedStartTime(t *testing.T) {
 			require.NoError(t, err)
 			require.NotNil(t, result)
 			require.GreaterOrEqual(t, result.Duration, time.Minute)
-			if stream {
-				require.NotNil(t, result.FirstTokenMs)
-				require.GreaterOrEqual(t, *result.FirstTokenMs, int(time.Minute.Milliseconds()))
-			}
+			require.NotNil(t, result.FirstTokenMs)
+			require.GreaterOrEqual(t, *result.FirstTokenMs, int(time.Minute.Milliseconds()))
 		})
 	}
 }

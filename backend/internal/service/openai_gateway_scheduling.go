@@ -1263,6 +1263,11 @@ func (s *OpenAIGatewayService) selectAccountWithLoadAwareness(ctx context.Contex
 			return markStickySessionHit(selection, stickyHit), selectErr
 		}
 		if stickyAccountID > 0 && stickyAccountID == account.ID && s.concurrencyService != nil {
+			if selection, spillErr := s.tryOpenAILegacyStickySpillover(ctx, groupID, platform, requestedModel, excludedIDs, stickyAccountID, requireCompact, requiredCapability); spillErr != nil {
+				return nil, spillErr
+			} else if selection != nil {
+				return markStickySessionHit(selection, false), nil
+			}
 			waitingCount, _ := s.concurrencyService.GetAccountWaitingCount(ctx, account.ID)
 			if waitingCount < cfg.StickySessionMaxWaiting {
 				selection, selectErr := s.newSelectionResult(ctx, groupID, account, false, nil, &AccountWaitPlan{
@@ -1305,6 +1310,8 @@ func (s *OpenAIGatewayService) selectAccountWithLoadAwareness(ctx context.Contex
 	// rewriting the durable binding here would make a short burst migrate the
 	// whole conversation to a cache-cold account.
 	stickySpillover := false
+	var stickyWaitAccount *Account
+	var stickyWaitAllowed bool
 	if sessionHash != "" {
 		accountID := stickyAccountID
 		if accountID > 0 && !isExcluded(accountID) {
@@ -1342,13 +1349,10 @@ func (s *OpenAIGatewayService) selectAccountWithLoadAwareness(ctx context.Contex
 
 						waitingCount, _ := s.concurrencyService.GetAccountWaitingCount(ctx, accountID)
 						if waitingCount < cfg.StickySessionMaxWaiting {
-							selection, selectErr := s.newSelectionResult(ctx, groupID, account, false, nil, &AccountWaitPlan{
-								AccountID:      accountID,
-								MaxConcurrency: account.Concurrency,
-								Timeout:        cfg.StickySessionWaitTimeout,
-								MaxWaiting:     cfg.StickySessionMaxWaiting,
-							})
-							return markStickySessionHit(selection, true), selectErr
+							// Try another idle account immediately before holding the
+							// request on the sticky account's long wait queue.
+							stickyWaitAccount = account
+							stickyWaitAllowed = true
 						}
 						stickySpillover = true
 					}
@@ -1430,7 +1434,7 @@ func (s *OpenAIGatewayService) selectAccountWithLoadAwareness(ctx context.Contex
 			if loadInfo == nil {
 				loadInfo = &AccountLoadInfo{AccountID: acc.ID}
 			}
-			if loadInfo.LoadRate < 100 {
+			if !openAILegacyLoadMapFull(acc, loadInfo) {
 				available = append(available, accountWithLoad{
 					account:  acc,
 					loadInfo: loadInfo,
@@ -1567,6 +1571,15 @@ func (s *OpenAIGatewayService) selectAccountWithLoadAwareness(ctx context.Contex
 	}
 
 	// ============ Layer 3: Fallback wait ============
+	if stickyWaitAllowed && stickyWaitAccount != nil {
+		selection, selectErr := s.newSelectionResult(ctx, groupID, stickyWaitAccount, false, nil, &AccountWaitPlan{
+			AccountID:      stickyWaitAccount.ID,
+			MaxConcurrency: stickyWaitAccount.Concurrency,
+			Timeout:        cfg.StickySessionWaitTimeout,
+			MaxWaiting:     cfg.StickySessionMaxWaiting,
+		})
+		return markStickySessionHit(selection, true), selectErr
+	}
 	sortAccountsByPriorityAndLastUsed(candidates, false)
 	if rateOrder.enabled {
 		sort.SliceStable(candidates, func(i, j int) bool {
@@ -1600,6 +1613,48 @@ func (s *OpenAIGatewayService) selectAccountWithLoadAwareness(ctx context.Contex
 		return nil, ErrNoAvailableCompactAccounts
 	}
 	return nil, ErrNoAvailableAccounts
+}
+
+func (s *OpenAIGatewayService) tryOpenAILegacyStickySpillover(
+	ctx context.Context,
+	groupID *int64,
+	platform string,
+	requestedModel string,
+	excludedIDs map[int64]struct{},
+	stickyAccountID int64,
+	requireCompact bool,
+	requiredCapability OpenAIEndpointCapability,
+) (*AccountSelectionResult, error) {
+	blocked := make(map[int64]struct{}, len(excludedIDs)+1)
+	for id := range excludedIDs {
+		blocked[id] = struct{}{}
+	}
+	blocked[stickyAccountID] = struct{}{}
+	for {
+		alt, _, err := s.selectAccountForModelWithExclusionsStickyHit(ctx, groupID, platform, "", requestedModel, blocked, requireCompact, 0, requiredCapability, false)
+		if err != nil || alt == nil {
+			return nil, nil
+		}
+		result, acquireErr := s.tryAcquireAccountSlot(ctx, alt.ID, alt.Concurrency)
+		if acquireErr == nil && result != nil && result.Acquired {
+			selection, selectErr := s.newAcquiredSelectionResult(ctx, groupID, alt, result.ReleaseFunc)
+			return selection, selectErr
+		}
+		blocked[alt.ID] = struct{}{}
+	}
+}
+
+// Waiting requests must not make an account with free active slots look full:
+// Redis LoadRate includes the queue, while actual admission checks active slots.
+func openAILegacyLoadMapFull(acc *Account, info *AccountLoadInfo) bool {
+	if info == nil {
+		return false
+	}
+	if info.CurrentConcurrency > 0 || info.WaitingCount > 0 {
+		maxConcurrency := acc.EffectiveLoadFactor()
+		return maxConcurrency > 0 && info.CurrentConcurrency >= maxConcurrency
+	}
+	return info.LoadRate >= 100
 }
 
 func (s *OpenAIGatewayService) listSchedulableAccounts(ctx context.Context, groupID *int64, platform string) ([]Account, error) {

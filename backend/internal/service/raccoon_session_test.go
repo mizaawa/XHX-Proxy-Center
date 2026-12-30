@@ -206,7 +206,7 @@ func TestRaccoonChatDispatchCarriesStableSessionHeaders(t *testing.T) {
 	resp, _, err := svc.sendCCUpstreamRequest(context.Background(), c, account, RaccoonChatURL, first, false, "", "", "")
 	require.NoError(t, err)
 	_ = resp.Body.Close()
-	require.Equal(t, "level_4", gjson.GetBytes(upstream.lastBody, "raccoon_thinking_level").Str)
+	require.Equal(t, "level_5", gjson.GetBytes(upstream.lastBody, "raccoon_thinking_level").Str)
 	firstSession := upstream.lastReq.Header.Get("X-RACCOON-Session-ID")
 	firstTurn := upstream.lastReq.Header.Get("X-RACCOON-Turn-ID")
 	require.NotEmpty(t, firstSession)

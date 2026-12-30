@@ -53,7 +53,17 @@ const props = defineProps<{ usage: AccountUsageInfo | null; loading: boolean; er
 defineEmits<{ refresh: [] }>()
 const { t, locale } = useI18n()
 const errorKey = computed(() => {
-  const labels: Record<string, string> = { unauthenticated: 'raccoonLoginExpired', rate_limited: 'raccoonRateLimited', account_restricted: 'raccoonRestricted' }
+  const labels: Record<string, string> = {
+    unauthenticated: 'raccoonLoginExpired',
+    rate_limited: 'raccoonRateLimited',
+    account_restricted: 'raccoonRestricted',
+    forbidden: 'raccoonForbidden',
+    upstream_error: 'raccoonUpstreamError',
+    network_error: 'raccoonNetworkError',
+    invalid_response: 'raccoonInvalidResponse',
+    configuration_error: 'raccoonConfigError',
+    account_unavailable: 'raccoonAccountUnavailable'
+  }
   return 'admin.accounts.usageWindow.' + (labels[props.usage?.error_code || ''] || 'raccoonUnavailable')
 })
 const valid = (value: unknown): value is number => typeof value === 'number' && Number.isSafeInteger(value) && value >= 0

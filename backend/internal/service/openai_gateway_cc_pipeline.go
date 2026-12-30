@@ -245,7 +245,7 @@ func prepareCCProviderBody(c *gin.Context, account *Account, body []byte, writeE
 	if !account.IsRaccoon() {
 		return body, nil
 	}
-	prepared, err := raccoonoauth.PrepareRequest("chat", body)
+	prepared, err := raccoonoauth.PrepareRequestWithOptions("chat", body, raccoonPrepareOptions(account))
 	if err != nil {
 		writeError(c, http.StatusBadRequest, "invalid_request_error", err.Error())
 		return nil, err
@@ -304,6 +304,11 @@ func (s *OpenAIGatewayService) sendCCUpstreamRequest(
 	// 显式 400，且 400 已由 helper 写出。非 failover 错误 ⇒ 不换号、不写账号处置。
 	if err := s.enforceOllamaCloudRequestPricingPreflight(ctx, c, account, body); err != nil {
 		return nil, nil, err
+	}
+	if account.IsRaccoon() && s.hasRaccoonMaxCompletionBinding(targetURL, raccoonBodyModel(body)) {
+		if rewritten, ok := rewriteRaccoonMaxTokensToCompletion(body); ok {
+			body = rewritten
+		}
 	}
 	upstreamCtx, releaseUpstreamCtx := detachUpstreamContext(ctx)
 	upstreamReq, err := http.NewRequestWithContext(upstreamCtx, http.MethodPost, targetURL, bytes.NewReader(body))
@@ -423,8 +428,7 @@ func (s *OpenAIGatewayService) sendCCUpstreamRequest(
 				if raccoonPointsPaused(account) {
 					return nil, nil, raccoonPointsFailover(c)
 				}
-				retry := upstreamReq.Clone(upstreamReq.Context())
-				retry.Body = io.NopCloser(bytes.NewReader(body))
+				retry := raccoonRetryRequestWithBody(upstreamReq, body)
 				retry.Header.Set("Authorization", "Bearer "+token)
 				resp, err = dispatch(retry)
 				if err == nil && resp != nil && resp.StatusCode >= 200 && resp.StatusCode < 300 {
@@ -448,6 +452,33 @@ func (s *OpenAIGatewayService) sendCCUpstreamRequest(
 				// HTTP 200 business rejection without a usable refresh is an auth
 				// failure too; expose it to the same 401 handling as a wire 401.
 				resp = synthesizeRaccoonAuthRejectedResponse(resp, rejectedBody)
+			}
+		}
+		if !authRejected && err == nil && resp != nil && resp.StatusCode == http.StatusBadRequest &&
+			gjson.GetBytes(body, "max_tokens").Exists() {
+			matched, peekErr := peekRaccoonUnsupportedMaxTokens(resp)
+			if peekErr != nil {
+				_ = resp.Body.Close()
+				return nil, nil, s.handleOpenAIUpstreamTransportError(ctx, c, account, peekErr, false)
+			}
+			if matched {
+				if rewritten, ok := rewriteRaccoonMaxTokensToCompletion(body); ok {
+					s.rememberRaccoonMaxCompletionBinding(targetURL, raccoonBodyModel(body))
+					_ = resp.Body.Close()
+					body = rewritten
+					retry := raccoonRetryRequestWithBody(upstreamReq, body)
+					resp, err = dispatch(retry)
+					if err == nil && resp != nil && resp.StatusCode >= 200 && resp.StatusCode < 300 {
+						secondRejected, secondBody, retryPeekErr := peekRaccoonAuthRejectedResponse(resp)
+						if retryPeekErr != nil {
+							_ = resp.Body.Close()
+							return nil, nil, s.handleOpenAIUpstreamTransportError(ctx, c, account, retryPeekErr, false)
+						}
+						if secondRejected {
+							resp = synthesizeRaccoonAuthRejectedResponse(resp, secondBody)
+						}
+					}
+				}
 			}
 		}
 	}
@@ -717,6 +748,8 @@ func (s *OpenAIGatewayService) scanCCStream(
 		if payload == "[DONE]" {
 			if native {
 				st.RaccoonOutputCommitted = raccoonValidation.sawOutput || raccoonValidation.meteredOutput || raccoonValidation.explicitNonStop
+				nativeMeter.reconcileTotal()
+				nativeMeter.ensureEstimatedOutput(upstreamModel, raccoonValidation.sawReply)
 				st.Usage = nativeMeter.usage
 				if st.RaccoonOutputCommitted {
 					flushPendingContentChunks()
@@ -829,13 +862,6 @@ func (s *OpenAIGatewayService) scanCCStream(
 		emit(&chunk)
 	}
 
-	if native {
-		nativeMeter.reconcileTotal()
-		if nativeMeter.usage != (OpenAIUsage{}) {
-			st.Usage = nativeMeter.usage
-		}
-	}
-
 	if err := scanner.Err(); err != nil {
 		if !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) {
 			logger.L().Warn(logPrefix+": stream read error",
@@ -853,6 +879,15 @@ func (s *OpenAIGatewayService) scanCCStream(
 			st.Err = ErrOpenAIUpstreamStreamTruncated
 		case emptyRawChatCompletion(st.Usage, terminal.permitsEmpty, st.FirstTokenMs != nil, sawReply, native, sawZeroMeter):
 			st.Err = errRawChatEmptyStream
+		}
+	}
+	if native {
+		nativeMeter.reconcileTotal()
+		if st.Err == nil {
+			nativeMeter.ensureEstimatedOutput(upstreamModel, raccoonValidation.sawReply)
+		}
+		if nativeMeter.usage != (OpenAIUsage{}) {
+			st.Usage = nativeMeter.usage
 		}
 	}
 	if checkOutcome && st.Err == nil && st.FirstTokenMs == nil && (st.Usage.OutputTokens > 0 || (native && raccoonValidation.sawAnyDelta)) {
@@ -964,14 +999,16 @@ func (s *OpenAIGatewayService) readCCUpstreamJSONResponse(
 	resp *http.Response,
 	account *Account,
 	upstreamModel string,
+	startTime time.Time,
 	writeError compatErrorWriter,
-) (*apicompat.ChatCompletionsResponse, OpenAIUsage, error) {
-	respBody, err := ReadUpstreamResponseBody(resp.Body, s.cfg, c, openAITooLargeError)
+) (*apicompat.ChatCompletionsResponse, OpenAIUsage, *int, error) {
+	timed := newFirstByteReader(resp.Body, startTime)
+	respBody, err := ReadUpstreamResponseBody(timed, s.cfg, c, openAITooLargeError)
 	if err != nil {
 		if !errors.Is(err, ErrUpstreamResponseBodyTooLarge) {
 			writeError(c, http.StatusBadGateway, "api_error", "Failed to read upstream response")
 		}
-		return nil, OpenAIUsage{}, fmt.Errorf("read upstream body: %w", err)
+		return nil, OpenAIUsage{}, nil, fmt.Errorf("read upstream body: %w", err)
 	}
 
 	// Ollama Cloud DeepSeek 出站：在解析成结构体之前把 message/delta 里的
@@ -984,16 +1021,16 @@ func (s *OpenAIGatewayService) readCCUpstreamJSONResponse(
 		respBody, usage, err = prepareRaccoonClientJSON(respBody, upstreamModel)
 		if err != nil {
 			if retry := raccoonEmptyFailover(c, account, resp.Header.Get("x-request-id"), err, false, false); retry != nil {
-				return nil, OpenAIUsage{}, retry
+				return nil, OpenAIUsage{}, nil, retry
 			}
 			writeError(c, http.StatusBadGateway, "api_error", err.Error())
-			return nil, OpenAIUsage{}, err
+			return nil, OpenAIUsage{}, nil, err
 		}
 	}
 	var ccResp apicompat.ChatCompletionsResponse
 	if err := json.Unmarshal(respBody, &ccResp); err != nil {
 		writeError(c, http.StatusBadGateway, "api_error", "Failed to parse upstream response")
-		return nil, OpenAIUsage{}, fmt.Errorf("parse chat completions response: %w", err)
+		return nil, OpenAIUsage{}, nil, fmt.Errorf("parse chat completions response: %w", err)
 	}
 	// 观察上游 CC JSON 回显的 model / service_tier（计费以回显为准）。
 	// CC JSON 无 type 字段，按 untyped payload 观察（上游约束）。
@@ -1007,7 +1044,11 @@ func (s *OpenAIGatewayService) readCCUpstreamJSONResponse(
 			restoreConvertedChatUsageAliases(ccResp.Usage, usage)
 		}
 	}
-	return &ccResp, usage, nil
+	var firstTokenMs *int
+	if chatCompletionResponseHasOutput(respBody, usage) {
+		firstTokenMs = timed.firstTokenMs()
+	}
+	return &ccResp, usage, firstTokenMs, nil
 }
 
 // writeOpenAIResponsesFallbackError 以 /v1/responses 回退路径的既有错误格式回写；

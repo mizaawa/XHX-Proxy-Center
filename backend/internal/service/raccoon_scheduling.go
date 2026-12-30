@@ -21,6 +21,30 @@ func HasRaccoonAffinity(c *gin.Context) bool {
 	return c != nil && c.Request != nil && c.Request.Context().Value(raccoonAffinityKey{}) != nil
 }
 
+// ensureRaccoonAffinitySeed captures the tenant-scoped seed from the original
+// client body before any protocol conversion or composite delegation. Direct
+// handlers call GenerateSessionHash earlier; composite/delegated entry points
+// bypass that hook, so their Raccoon account would otherwise hash the converted
+// body and lose stable session affinity.
+func ensureRaccoonAffinitySeed(c *gin.Context, account *Account, body []byte) {
+	if c == nil || c.Request == nil || account == nil || !account.IsRaccoon() || len(body) == 0 {
+		return
+	}
+	if c.Request.Context().Value(raccoonAffinityKey{}) != nil {
+		return
+	}
+	keyID := int64(0)
+	if key := getAPIKeyFromContext(c); key != nil {
+		keyID = key.ID
+	}
+	seed, _ := raccoonAffinitySeed(c.Request.Header, body, keyID)
+	if seed == "" {
+		return
+	}
+	ctx := context.WithValue(c.Request.Context(), raccoonAffinityKey{}, seed)
+	c.Request = c.Request.WithContext(ctx)
+}
+
 func raccoonRequestAffinity(c *gin.Context, body []byte) (string, bool) {
 	key := getAPIKeyFromContext(c)
 	if key == nil || key.ID <= 0 || c.Request == nil {

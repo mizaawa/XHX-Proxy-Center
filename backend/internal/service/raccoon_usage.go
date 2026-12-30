@@ -10,6 +10,7 @@ import (
 	"log"
 	"net/http"
 	"net/url"
+	"strings"
 	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/pkg/raccoonoauth"
@@ -68,7 +69,9 @@ func (s *AccountUsageService) getRaccoonUsage(ctx context.Context, a *Account, f
 			copy := *entry.usage
 			return &copy
 		}
-		if force {
+		if force || failed {
+			// After the error backoff, a passive read retries instead of
+			// serving the failed observation until the next manual refresh.
 			return nil
 		}
 		if entry.usage.RaccoonPoints != nil || entry.usage.RaccoonTokenUsage != nil {
@@ -201,6 +204,27 @@ func (s *AccountUsageService) readRaccoonPoints(ctx context.Context, a *Account,
 	return body, nil
 }
 
+func raccoonUsageCredentialError(err error) (string, string) {
+	if errors.Is(err, raccoonoauth.ErrLoginRequired) {
+		return "unauthenticated", "Raccoon login expired; sign in again"
+	}
+	if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
+		return "upstream_error", "Raccoon credential refresh timed out"
+	}
+	message := err.Error()
+	switch {
+	case strings.Contains(message, "being refreshed"):
+		return "upstream_error", "Raccoon credentials are being refreshed; refresh later"
+	case strings.Contains(message, "account unavailable"),
+		strings.Contains(message, "no longer schedulable"),
+		strings.Contains(message, "account changed during refresh"):
+		return "account_unavailable", "Raccoon account is paused or unavailable"
+	case strings.Contains(message, "repository unavailable"):
+		return "configuration_error", "Raccoon credential refresh is not configured"
+	}
+	return "upstream_error", "Raccoon credential validation failed; refresh later"
+}
+
 func raccoonUsageUnavailableCode(a *Account) string {
 	if raccoonRestrictionPending(a) && a.IsRateLimited() {
 		return "account_restricted"
@@ -233,7 +257,8 @@ func (s *AccountUsageService) fetchRaccoonUsage(ctx context.Context, a *Account)
 		return raccoonUsageFailure("account_restricted", RaccoonRestrictionMessage), scope
 	}
 	if err != nil {
-		return raccoonUsageFailure("unauthenticated", "Raccoon credentials unavailable; check the account login state"), scope
+		code, message := raccoonUsageCredentialError(err)
+		return raccoonUsageFailure(code, message), scope
 	}
 	// A successful OAuth refresh may have selected a new bearer while probing.
 	return s.fetchRaccoonPoints(ctx, attempt, token), raccoonPointsScope(attempt, token)

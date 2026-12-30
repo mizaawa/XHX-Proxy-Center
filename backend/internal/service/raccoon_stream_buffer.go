@@ -192,7 +192,7 @@ func (s *OpenAIGatewayService) readRaccoonBufferedChatResponse(
 	}
 
 	if !isSSE {
-		return s.readRaccoonBufferedJSONFallback(c, replay, account, requestID, upstreamModel, observer, cfg, writeError)
+		return s.readRaccoonBufferedJSONFallback(c, replay, account, requestID, upstreamModel, observer, cfg, startTime, writeError)
 	}
 
 	var raccoonValidation raccoonStreamValidator
@@ -413,6 +413,8 @@ func (s *OpenAIGatewayService) readRaccoonBufferedChatResponse(
 	if respModel == "" {
 		respModel = upstreamModel
 	}
+	nativeMeter.reconcileTotal()
+	nativeMeter.ensureEstimatedOutput(upstreamModel, raccoonValidation.sawReply)
 	ccResp, rawJSON, err := buildRaccoonBufferedChatCompletion(
 		respID,
 		respCreated,
@@ -447,13 +449,15 @@ func (s *OpenAIGatewayService) readRaccoonBufferedJSONFallback(
 	upstreamModel string,
 	observer *upstreamResponseModelObserver,
 	cfg *config.Config,
+	startTime time.Time,
 	writeError compatErrorWriter,
 ) (*raccoonBufferedChatResult, error) {
 	var onTooLarge TooLargeWriter
 	if c != nil {
 		onTooLarge = openAITooLargeError
 	}
-	respBody, err := ReadUpstreamResponseBody(replay, cfg, c, onTooLarge)
+	timed := newFirstByteReader(replay, startTime)
+	respBody, err := ReadUpstreamResponseBody(timed, cfg, c, onTooLarge)
 	if err != nil {
 		if ctxErr := raccoonRequestContextErr(c); ctxErr != nil {
 			return nil, ctxErr
@@ -491,10 +495,15 @@ func (s *OpenAIGatewayService) readRaccoonBufferedJSONFallback(
 	if observer != nil {
 		observer.ObserveOpenAI(respBody, strings.TrimSpace(gjson.GetBytes(respBody, "type").String()))
 	}
+	var firstTokenMs *int
+	if usage.OutputTokens > 0 {
+		firstTokenMs = timed.firstTokenMs()
+	}
 	return &raccoonBufferedChatResult{
-		RawJSON:  respBody,
-		Response: &ccResp,
-		Usage:    usage,
+		RawJSON:      respBody,
+		Response:     &ccResp,
+		Usage:        usage,
+		FirstTokenMs: firstTokenMs,
 	}, nil
 }
 

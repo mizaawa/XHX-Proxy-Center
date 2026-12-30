@@ -384,3 +384,26 @@ Chat 的停止帧和 `[DONE]` 前的 `choices: []` 用量帧兼容两种客户�
 - 图片：`/v1/images/generations`（512x512 归一化为 1024x1024，gpt-image-1，约 13.6s，返回 1 张 b64_json 与 usage）与 `/v1/images/edits`（multipart PNG，约 14.8s，返回 b64_json 与 image/text token usage）均 200。
 - 模型目录：三个账号同步均 200 并返回 10 个可见模型。
 - 单测：`./internal/pkg/raccoonoauth`、`./internal/pkg/apicompat`、`./internal/service -run TestRaccoon...`、`./internal/handler -run TestOpenAIImages|TestRaccoon|TestImageTask|TestImages` 通过。
+
+## v0.2.57：Max Tokens/思考、缓存模拟清理、用量窗口、同步首字与调度修复
+
+**桌面 1.3.9 模型能力与参数。** 模型目录同步改为严格解析原生 `categories[].models[]` 信封（要求 `code===0`、存在 `chat` 分类，保留隐藏模型元数据供默认模型选择，可见列表只暴露可见模型），并把 `params.raccoon_thinking`、`max_tokens`、`reasoning_efforts`、`tags`、`ability_level` 写入账号的 upstream metadata 快照；内置 1.3.9 13 个模型能力表用于尚未同步的账号。该实现纠正了 v0.2.56 中“不套用桌面默认 max_tokens/思考能力”的临时选择：**客户端显式参数仍优先**，但缺省 `max_tokens` 会按账号目录 `params.max_tokens` → 80000 兜底补齐；`max_completion_tokens` 别名归一化为 `max_tokens`；`sn-sensenova-6-8-flash-lite` 上限 65536。Chat 与 Responses/Anthropic 桥接后的 Chat 请求统一应用同一契约，支持 `raccoon_thinking_level`、`reasoning_effort`/`reasoningEffort`、`thinking`、`enable_thinking`、`extra_body` 与目录档位映射（`ResolveLevel` 映射到最近可用档位）。上游若返回 `unsupported_parameter` 且要求改用 `max_completion_tokens`，仅重试一次并记住 `(targetURL, model)` 绑定；重试请求会同步更新 `ContentLength` 与 `GetBody`，避免旧长度截断改写后的 JSON，后续请求直接使用 `max_completion_tokens`。
+
+**缓存模拟链路净化。** 级联 Sub2API 时，内层网关注释为展示用途的 `X-Sub2API-Usage-Mode: simulated` 投影（包含把 Anthropic `input_tokens` 改为未缓存残差、其余计数写入缓存读写）此前会被外层当作真实 usage 写入账本。现在所有上游响应传输边界统一接入 `wrapSimulatedUsageResponse`：仅对带 `simulated` 头的响应，在 JSON 与 SSE 行级别还原 Anthropic 包含性 `input_tokens`（加上 cache write/read 及 `cache_creation` 明细）、清零所有模拟缓存字段及其 TTL 明细（保留非缓存 prompt/output 与真实 reasoning 字段），并移除对外误记的缓存写入；无该头的真实响应完全不改。同时修复 egress 模拟投影：缩放百分比下正数小输出/输入不再舍入为 0；Responses/Chat 的 cache write TTL 明细与投影后的写总量按比例重新分配，避免投影明细与总数不一致。真实请求驱动客户端可见模拟值，但账本仍保留真实值。
+
+**0 Token 修复与失败不计费。** 小浣熊上游 usage 缺失或上报 `output=0` 但存在真实回复时，`ensureEstimatedOutput` 使用有界回复样本（最多 4096 字节、本地 tokenizer 或 `size/4` 兜底）生成估算输出并写入 `usage.OutputTokens`，使其成为可计费输出；客户端 JSON/流终止帧保留 `x_sub2api_output_tokens_estimated: true` 标记，下游解析器不再因该标记把输出清零。估算只在成功终止且非客户端断流时触发：失败、截断、上游错误事件与客户端断开仍只保留上游已上报的部分 usage（无上报则 0/0 跳过记账）；`reconcileTotal` 对失败但上游已上报 `total_tokens`/reasoning 计数的部分响应仍照常对账。
+
+**用量窗口显示。** Raccoon 用量服务的失败缓存超过错误退避后，被动读取也会重试而不是一直返回旧失败观察；重试成功可自动恢复完整余额/账单。凭证错误分类不再把所有错误映射为 `unauthenticated`：仅 `ErrLoginRequired` 提示重新登录，刷新超时/并发刷新/校验失败归为 `upstream_error`，暂停账号为 `account_unavailable`，配置缺失为 `configuration_error`。前端 Raccoon 用量面板补齐 `forbidden`、`upstream_error`、`network_error`、`invalid_response`、`configuration_error`、`account_unavailable` 的独立中英文文案，通用兜底去掉误导性的“检查登录状态”；账单失败时仍展示已获取的实时可用积分，不用错误详情覆盖。
+
+**同步请求首字计时。** 补齐非流式请求写入 `first_token_ms`：新增 `firstByteReader` 在首个非空上游响应体读取时计时（不缓存正文），覆盖 Raccoon JSON 回退、共享 Chat Completions JSON reader、非 Raccoon raw Chat JSON、Responses/Grok/Passthrough 非流、OpenAI 原生 Anthropic 缓冲 SSE（Messages/Chat/Responses）、通用 Gateway/Bedrock/Antigravity/Passthrough、Gemini compat 非流；有真实输出的同步请求在结果与用量日志中记录 `FirstTokenMs`，无输出失败请求不记录假首字。Raccoon 缓冲流式与非流式均统一在首个有效模型输出/字节处计时。
+
+**全站账号调度（Legacy load-aware 路径）。** 过去粘性账号满载时调度器会直接返回最长 120 秒的 `StickySessionWaitTimeout` 等待计划，即使池中其他账号空闲；这是转换 API “选号阶段加载半天”的主要根因。现在 legacy `LoadBatchEnabled=true` 路径在粘性账号槽位忙时先尝试其他空闲候选（负载批选 + 实际抢槽），成功则本次临时溢出且**不重写**会话粘性绑定，只有无空闲账号时才回退粘性等待；`LoadBatchEnabled=false` 路径也新增粘性溢出尝试。容量筛选改为按 `CurrentConcurrency >= EffectiveLoadFactor()` 判断实际满载，而不是被等待队列抬高的 `LoadRate>=100` 误判空闲账号不可用。高级调度器（`openai_advanced_scheduler_enabled=true`）保持既定显式/多轮粘性策略不变。
+
+**真实凭证验收摘要（本机 PostgreSQL + Redis + 独立测试分组/API Key，2026-12-31）。** 使用 3 个真实小浣熊 OAuth 账号；31 项检查全部通过：
+- 三个账号模型目录同步均 200：10 个可见模型、13 个元数据、默认 `raccoon-090dd3`，`sn-deepseek-v4-1-flash-1017` 的 `raccoon_thinking` 为 managed/supported/can_disable、max_output 100000。
+- 三个账号用量窗口（`source=active&force=true`）均 200 且 `usage_complete=true`、无 `error_code`，三个账号均返回完整实时可用积分与已用账单。
+- Chat/Responses/Messages 同步请求与 Chat 流式请求均 200；用量日志 output>0、`first_token_ms` 均非空（示例 891 / 1757 / 1045 / 634 ms），缓存计数为真实 0 而非全量模拟写入。
+- `max_tokens=8` 与 `max_completion_tokens=8` 两种写法均 200 且 `finish_reason=length`、output=8；`reasoning_effort=high` 流式返回推理内容；Messages `thinking.budget_tokens=4096` 返回 thinking 块。
+- 开启缓存模拟后客户端响应头 `X-Sub2API-Usage-Mode: simulated`、客户端投影 `(cached=19, write=2)`，账本仍为真实 `(0, 0)`；关闭后恢复原设置。
+- 调度实测：将粘性账号并发压到 1 并占用一个 37 秒慢流时，同一 `Session-ID` 的第二个请求 0.71 秒内溢出到另一空闲账号（未重写绑定）；慢流结束后第三个同会话请求回到原粘性账号。
+- 签到任务（2026-12-31）：3 个账号全部 `success`（今日已签到，自动跳过），概览 3/3。前端全量单测 3404 passed / 1 skipped、lint、i18n 检查、类型检查与生产构建通过；后端全量 `go test -tags=unit ./...`、`go vet ./...`、`golangci-lint` 0 issues。
