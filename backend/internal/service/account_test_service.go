@@ -2293,6 +2293,14 @@ func (s *AccountTestService) testOpenAIChatCompletionsConnection(
 				}
 				return s.sendErrorAndEnd(c, RaccoonRestrictionMessage)
 			}
+			if raccoonForbiddenResponse(resp.StatusCode, body) {
+				if s.openaiGatewayService != nil {
+					s.openaiGatewayService.disableRaccoonForbidden(ctx, account, "account_test")
+				} else {
+					_, _ = disableRaccoonForbidden(ctx, s.accountRepo, account, "account_test")
+				}
+				return s.sendErrorAndEnd(c, RaccoonForbiddenMessage)
+			}
 			return s.sendErrorAndEnd(c, fmt.Sprintf("Raccoon upstream HTTP %d", resp.StatusCode))
 		}
 		body, _ := io.ReadAll(resp.Body)

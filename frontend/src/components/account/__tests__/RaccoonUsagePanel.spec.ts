@@ -10,7 +10,7 @@ describe('Raccoon native balance', () => {
  it('shows real zero and omits absent buckets and inferred percentage', () => {
   const w = mount(RaccoonUsagePanel, { props: { usage: usage({ available_points: 0, daily_points: 0 }), loading: false, error: null } })
   expect(w.get('[data-testid="available-points"]').text()).toBe('0')
-  expect(w.text()).not.toContain('raccoonDaily')
+  expect(w.get('[data-testid="balance-raccoonDaily"]').text()).toContain('0')
   expect(w.text()).not.toContain('raccoonMonthly')
   expect(w.text()).not.toContain('%')
   expect(w.text()).not.toContain('$')
@@ -177,12 +177,18 @@ it.each([
 })
 
 it('keeps a live balance visible when bill history fails and labels the reason', () => {
- const value = { ...usage({ available_points: 8980, usage_complete: false }), error_code: 'forbidden', error: 'private' }
+ const value = { ...usage({ available_points: 8980, usage_complete: false, daily_points: 0, monthly_points: 0, reward_points: 8980, topup_points: 0, enterprise_topup_points: 0, total_chargeable_points: 8980 }), error_code: 'forbidden', error: 'private' }
  const w = mount(RaccoonUsagePanel, { props: { usage: value, loading: false, error: null } })
  expect(w.get('[data-testid="available-points"]').text()).toBe('8,980')
  expect(w.get('[data-testid="used-points"]').text()).toBe('—')
  expect(w.text()).toContain('raccoonForbidden')
  expect(w.find('[role="progressbar"]').exists()).toBe(false)
+ const breakdown = w.get('[data-testid="raccoon-balance-breakdown"]')
+ expect(breakdown.exists()).toBe(true)
+ expect(w.get('[data-testid="balance-raccoonDaily"]').text()).toContain('0')
+ expect(w.get('[data-testid="balance-raccoonReward"]').text()).toContain('8,980')
+ expect(w.get('[data-testid="balance-raccoonChargeable"]').text()).toContain('8,980')
+ expect(w.html()).not.toContain('private')
 })
 
 it('uses the neutral fallback for a client-side batch failure', () => {

@@ -15,6 +15,7 @@ import (
 
 	"github.com/Wei-Shaw/sub2api/internal/config"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/logger"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/raccoonoauth"
 	"github.com/tidwall/gjson"
 )
 
@@ -332,6 +333,14 @@ func (s *RateLimitService) CheckErrorPolicy(ctx context.Context, account *Accoun
 // 返回是否应该停止该账号的调度
 func (s *RateLimitService) HandleUpstreamError(ctx context.Context, account *Account, statusCode int, headers http.Header, responseBody []byte, requestedModel ...string) (shouldDisable bool) {
 	ctx = withTempUnschedulableModel(ctx, requestedModel)
+	if account != nil && account.IsRaccoon() && raccoonForbiddenResponse(statusCode, responseBody) {
+		if applied, err := disableRaccoonForbidden(ctx, s.accountRepo, account, "rate_limit"); err != nil {
+			slog.Warn("raccoon_forbidden_disable_failed", "account_id", account.ID)
+		} else if applied {
+			s.notifyAccountSchedulingBlocked(account, time.Time{}, "raccoon_forbidden")
+		}
+		return true
+	}
 	// Team 联动熔断必须先于池模式/自定义错误码/临时不可调度的各类早退；
 	// 同请求内与 fastpath 调用点的重复触发由方法内去重吸收。
 	s.maybeHandleOpenAITeamLinkedError(ctx, account, statusCode, responseBody)
@@ -1128,61 +1137,7 @@ func (s *RateLimitService) handleOpenAI403(ctx context.Context, account *Account
 // (error code 1010). The upstream never reached the account API, so this is a
 // request/edge-level failure and must not consume the account 403 strike budget.
 func isCloudflareBotBlockResponse(body []byte) bool {
-	normalized := strings.ToLower(strings.TrimSpace(string(body)))
-	var payload any
-	if json.Unmarshal(body, &payload) == nil {
-		return containsCloudflareBotBlockCode(payload)
-	}
-	return strings.Contains(normalized, "error code: 1010")
-}
-
-func containsCloudflareBotBlockCode(value any) bool {
-	switch node := value.(type) {
-	case map[string]any:
-		cloudflareError := false
-		for key, child := range node {
-			if strings.EqualFold(key, "cloudflare_error") {
-				if is, ok := child.(bool); ok && is {
-					cloudflareError = true
-				}
-			}
-		}
-		for key, child := range node {
-			if strings.EqualFold(key, "error_name") {
-				if name, ok := child.(string); ok && strings.EqualFold(strings.TrimSpace(name), "browser_signature_banned") {
-					return true
-				}
-			}
-			if cloudflareError && (strings.EqualFold(key, "code") || strings.EqualFold(key, "error_code")) {
-				if isCloudflareBotBlockCode(child) {
-					return true
-				}
-			}
-			if containsCloudflareBotBlockCode(child) {
-				return true
-			}
-		}
-	case []any:
-		for _, child := range node {
-			if containsCloudflareBotBlockCode(child) {
-				return true
-			}
-		}
-	}
-	return false
-}
-
-func isCloudflareBotBlockCode(value any) bool {
-	switch code := value.(type) {
-	case float64:
-		return code == 1010
-	case json.Number:
-		return code == "1010"
-	case string:
-		return strings.TrimSpace(code) == "1010"
-	default:
-		return false
-	}
+	return raccoonoauth.IsCloudflareBotBlockResponse(body)
 }
 
 // handleAntigravity403 处理 Antigravity 平台的 403 错误

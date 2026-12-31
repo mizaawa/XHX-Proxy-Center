@@ -23,3 +23,24 @@ func TestClientRestrictionClassification(t *testing.T) {
 		})
 	}
 }
+
+func TestCloudflareBotBlockClassification(t *testing.T) {
+	cases := []struct {
+		name string
+		body string
+		want bool
+	}{
+		{"json1010", `{"cloudflare_error":true,"code":1010,"error_name":"browser_signature_banned"}`, true},
+		{"nested1010", `{"error":{"cloudflare_error":true,"error_code":"1010"}}`, true},
+		{"html1010", `<html>Error code: 1010</html>`, true},
+		{"plain403", `{"message":"forbidden"}`, false},
+		{"malformed", `{"cloudflare_error":true`, false},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			if got := IsCloudflareBotBlockResponse([]byte(c.body)); got != c.want {
+				t.Fatalf("got %v, want %v", got, c.want)
+			}
+		})
+	}
+}

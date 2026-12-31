@@ -40,7 +40,8 @@ func TestRaccoonUsageDispatchCacheAndForce(t *testing.T) {
 	require.EqualValues(t, 6540, info.RaccoonPoints.AvailablePoints)
 	require.EqualValues(t, 60, *info.RaccoonPoints.UsedPoints)
 	require.True(t, info.RaccoonPoints.UsageComplete)
-	require.Equal(t, "100", u.requests[1].URL.Query().Get("paging.limit"))
+	require.Equal(t, "20", u.requests[1].URL.Query().Get("paging.limit"))
+	require.Equal(t, "paging.limit=20&type=all", u.requests[1].URL.RawQuery)
 	require.Nil(t, info.FiveHour)
 	require.NotNil(t, info.UpdatedAt)
 	require.Equal(t, http.MethodGet, u.requests[0].Method)
@@ -49,6 +50,16 @@ func TestRaccoonUsageDispatchCacheAndForce(t *testing.T) {
 	require.Equal(t, "Bearer "+a.GetCredential("access_token"), u.requests[0].Header.Get("Authorization"))
 	require.Empty(t, u.requests[0].Header.Get("Cookie"))
 	require.True(t, HTTPUpstreamRedirectsDisabled(u.requests[0].Context()))
+	for _, req := range u.requests[:2] {
+		require.Equal(t, "application/json", req.Header.Get("Content-Type"))
+		require.Equal(t, "*/*", req.Header.Get("Accept"))
+		require.Equal(t, "raccoon-work", req.Header.Get("X-Client-Name"))
+		require.Equal(t, "desktop-"+raccoonDesktopOS(), req.Header.Get("X-Client-Platform"))
+		require.Equal(t, "1.3.9", req.Header.Get("X-Client-Version"))
+		require.Equal(t, "background", req.Header.Get("X-Client-Page"))
+		require.Equal(t, "zh", req.Header.Get("X-Raccoon-Language"))
+		require.Empty(t, req.Header.Get("X-Client-Device-ID"))
+	}
 	_, err = s.GetUsageForAccount(context.Background(), a)
 	require.NoError(t, err)
 	require.Len(t, u.requests, 2)
@@ -158,6 +169,7 @@ func TestRaccoonUsageBillsPaginationAndDeduplication(t *testing.T) {
 	require.True(t, info.RaccoonPoints.UsageComplete)
 	require.EqualValues(t, 60, *info.RaccoonPoints.UsedPoints)
 	require.Equal(t, "page2", u.requests[2].URL.Query().Get("cursor"))
+	require.Equal(t, "paging.limit=20&type=all&cursor=page2", u.requests[2].URL.RawQuery)
 }
 func TestRaccoonUsageIncompleteBillsNeverBecomeZeroPercent(t *testing.T) {
 	for _, body := range []string{`{}`, `{"code":0,"data":{"items":[],"has_more":true,"next_cursor":"repeat"}}`} {

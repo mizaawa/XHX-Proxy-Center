@@ -314,6 +314,11 @@ func (api *OAuthRefreshAPI) RefreshIfNeeded(
 		if err := recordRaccoonCooldown(attemptedAccount); err != nil {
 			return nil, err
 		}
+		if attemptedAccount.IsRaccoon() && raccoonStatusForbidden(refreshErr) {
+			if _, err := disableRaccoonForbidden(ctx, api.accountRepo, attemptedAccount, "credential_refresh"); err != nil {
+				return nil, fmt.Errorf("%w: failed to persist Raccoon forbidden state", refreshErr)
+			}
+		}
 	}
 
 	if attemptedAccount.IsRaccoon() && refreshErr != nil {
@@ -339,6 +344,9 @@ func (api *OAuthRefreshAPI) RefreshIfNeeded(
 			rotated.Credentials = newCredentials
 			if err := recordRaccoonCooldown(rotated); err != nil {
 				return &OAuthRefreshResult{Account: current, Refreshed: true, NewCredentials: newCredentials}, err
+			}
+			if raccoonStatusForbidden(refreshErr) {
+				_, _ = disableRaccoonForbidden(ctx, api.accountRepo, rotated, "credential_refresh")
 			}
 			api.raccoonFailures.Store(current.ID, raccoonRefreshFailure{shallowCopyMap(current.Credentials), time.Now().Add(time.Minute), refreshErr})
 			return &OAuthRefreshResult{Account: current, Refreshed: true, NewCredentials: newCredentials}, refreshErr

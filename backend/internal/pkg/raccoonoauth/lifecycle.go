@@ -22,8 +22,9 @@ var (
 
 // StatusError carries only safe protocol metadata, never upstream bodies or tokens.
 type StatusError struct {
-	Status     int
-	RetryAfter time.Duration
+	Status        int
+	RetryAfter    time.Duration
+	ClientBlocked bool
 }
 
 func (e *StatusError) Error() string { return fmt.Sprintf("Raccoon upstream HTTP %d", e.Status) }
@@ -111,7 +112,11 @@ func accountRequest(ctx context.Context, client *http.Client, method, path, acce
 		return nil, errors.Join(ErrAccountRestricted, &StatusError{Status: resp.StatusCode, RetryAfter: retryDelay(resp.Header.Get("Retry-After"), time.Now())})
 	}
 	if resp.StatusCode != http.StatusOK {
-		return nil, &StatusError{resp.StatusCode, retryDelay(resp.Header.Get("Retry-After"), time.Now())}
+		return nil, &StatusError{
+			Status:        resp.StatusCode,
+			RetryAfter:    retryDelay(resp.Header.Get("Retry-After"), time.Now()),
+			ClientBlocked: resp.StatusCode == http.StatusForbidden && IsCloudflareBotBlockResponse(raw),
+		}
 	}
 	var envelope struct {
 		Code *int `json:"code"`

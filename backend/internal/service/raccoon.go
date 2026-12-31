@@ -127,6 +127,7 @@ func (r *RaccoonTokenRefresher) Refresh(ctx context.Context, a *Account) (map[st
 	expiredLegacy := raccoonRestrictionPending(a) && !c.IAM && c.RefreshToken != "" && !c.ExpiresAt.IsZero() && !c.ExpiresAt.After(time.Now())
 	if raccoonValidationPending(a) && !expiredLegacy {
 		if err := raccoonoauth.ValidateCredentials(ctx, client, *c); err != nil {
+			r.disableForbidden(ctx, a, err)
 			return nil, err
 		}
 		out := shallowCopyMap(a.Credentials)
@@ -136,6 +137,7 @@ func (r *RaccoonTokenRefresher) Refresh(ctx context.Context, a *Account) (map[st
 	}
 	next, err := raccoonoauth.RefreshCredentials(ctx, client, *c)
 	if next == nil {
+		r.disableForbidden(ctx, a, err)
 		return nil, err
 	}
 	if expiredLegacy && err == nil && !next.IAM {
@@ -159,6 +161,13 @@ func (r *RaccoonTokenRefresher) Refresh(ctx context.Context, a *Account) (map[st
 		out["expires_at"] = next.ExpiresAt.Format(time.RFC3339)
 	}
 	return out, err
+}
+
+func (r *RaccoonTokenRefresher) disableForbidden(ctx context.Context, a *Account, err error) {
+	if r == nil || r.gateway == nil || !raccoonStatusForbidden(err) {
+		return
+	}
+	r.gateway.disableRaccoonForbidden(ctx, a, "credential_refresh")
 }
 
 type RaccoonOAuthRefreshSuccessRepository interface {
@@ -242,6 +251,9 @@ func (s *OpenAIGatewayService) raccoonDispatchCredential(ctx context.Context, ac
 	// double-check. Raccoon adds an exact-credential CAS + scheduler outbox save.
 	result, err := s.raccoonRefreshAPI.RefreshIfNeeded(withOAuthRefreshRequestPath(ctx), current, &RaccoonTokenRefresher{upstream: s.httpUpstream, rejected: rejected, gateway: s}, 5*time.Minute)
 	if err != nil {
+		if raccoonStatusForbidden(err) {
+			s.disableRaccoonForbidden(ctx, current, "credential_refresh")
+		}
 		return nil, "", err
 	}
 	if result.LockHeld {
@@ -274,6 +286,9 @@ func (s *AccountTestService) testRaccoonAccountConnection(c *gin.Context, a *Acc
 	attempt, token, err := s.openaiGatewayService.raccoonDispatchCredential(c.Request.Context(), a, "")
 	timing.credential = time.Since(started)
 	if err != nil {
+		if raccoonStatusForbidden(err) {
+			return s.sendErrorAndEnd(c, RaccoonForbiddenMessage)
+		}
 		return s.sendErrorAndEnd(c, err.Error())
 	}
 	if strings.TrimSpace(model) == "" {

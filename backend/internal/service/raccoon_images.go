@@ -699,6 +699,23 @@ func (s *OpenAIGatewayService) forwardOpenAIImagesRaccoon(
 		break
 	}
 
+	if raccoonForbiddenResponse(resp.StatusCode, respBody) {
+		if resp.Header == nil {
+			resp.Header = make(http.Header)
+		}
+		if failoverErr := s.failoverOpenAIUpstreamHTTPError(upstreamCtx, c, attempt, resp, respBody, RaccoonForbiddenMessage, upstreamModel); failoverErr != nil {
+			return nil, failoverErr
+		}
+		upErr := &OpenAIImagesUpstreamError{
+			StatusCode:        http.StatusForbidden,
+			ErrorType:         "upstream_error",
+			Code:              "forbidden",
+			Message:           RaccoonForbiddenMessage,
+			UpstreamRequestID: strings.TrimSpace(resp.Header.Get("x-request-id")),
+		}
+		writeOpenAIImagesUpstreamErrorResponse(c, upErr)
+		return nil, upErr
+	}
 	if code, message, businessErr := raccoonImageBusinessError(resp.StatusCode, respBody); businessErr {
 		switch code {
 		case "200003":

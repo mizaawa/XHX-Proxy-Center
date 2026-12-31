@@ -176,7 +176,7 @@ func TestRaccoonLiveBalanceReconcilesOnlyPointsHold(t *testing.T) {
 		require.Equal(t, 2, repo.writes)
 		require.NoError(t, (&OpenAIGatewayService{accountRepo: repo}).reconcileRaccoonPoints(context.Background(), before, false))
 		require.True(t, raccoonPointsPaused(a))
-		probe(raccoonBalanceResponse(200, raccoonBalanceFixture), raccoonBalanceResponse(403, "private"))
+		probe(raccoonBalanceResponse(200, raccoonBalanceFixture), raccoonBalanceResponse(500, "private"))
 		require.True(t, a.IsSchedulable())
 		require.Equal(t, 3, repo.writes)
 		a.TempUnschedulableReason = "other rule"

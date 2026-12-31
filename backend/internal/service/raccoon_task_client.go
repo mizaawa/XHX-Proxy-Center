@@ -227,6 +227,9 @@ func (c *raccoonClient) calendarTodayStatus(ctx context.Context, token, date str
 	if err != nil {
 		return "", errors.New("raccoon calendar request failed")
 	}
+	if raccoonForbiddenResponse(status, body) {
+		return "", fmt.Errorf("%w: calendar", errRaccoonUpstreamForbidden)
+	}
 	if status != http.StatusOK {
 		return "", fmt.Errorf("raccoon calendar HTTP %d", status)
 	}
@@ -290,6 +293,9 @@ func (c *raccoonClient) consentRequest(ctx context.Context, token string, accept
 	if err != nil {
 		return false, errors.New("raccoon consent request failed")
 	}
+	if raccoonForbiddenResponse(status, body) {
+		return false, fmt.Errorf("%w: consent", errRaccoonUpstreamForbidden)
+	}
 	if status != http.StatusOK {
 		return false, fmt.Errorf("raccoon consent HTTP %d", status)
 	}
@@ -312,7 +318,7 @@ func (c *raccoonClient) consentAccepted(ctx context.Context, token string) (bool
 func (c *raccoonClient) allowConsent(ctx context.Context, token string) error {
 	accepted, err := c.consentRequest(ctx, token, true)
 	if err != nil {
-		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, errRaccoonUpstreamForbidden) {
 			return err
 		}
 		return errors.New("raccoon consent was rejected")
@@ -368,6 +374,9 @@ func (c *raccoonClient) localTurn(ctx context.Context, token, action, sessionID,
 	}
 	if err != nil {
 		return nil, errors.New("raccoon local turn request failed")
+	}
+	if raccoonForbiddenResponse(status, body) {
+		return nil, fmt.Errorf("%w: local turn", errRaccoonUpstreamForbidden)
 	}
 	if status != http.StatusOK {
 		return nil, fmt.Errorf("raccoon local turn HTTP %d", status)
@@ -438,6 +447,9 @@ func (c *raccoonClient) submitCheckinTurn(ctx context.Context, token string, ite
 	}
 	if raccoonoauth.IsClientRestriction(resp.StatusCode, body) {
 		return raccoonoauth.ErrAccountRestricted
+	}
+	if raccoonForbiddenResponse(resp.StatusCode, body) {
+		return fmt.Errorf("%w: check-in chat", errRaccoonUpstreamForbidden)
 	}
 	if resp.StatusCode != http.StatusOK {
 		return fmt.Errorf("raccoon check-in chat HTTP %d", resp.StatusCode)

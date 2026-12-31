@@ -18,9 +18,34 @@ import (
 
 type raccoonRestrictionRepo struct {
 	refreshAPIAccountRepo
-	before func()
-	calls  int
-	err    error
+	before         func()
+	calls          int
+	err            error
+	forbiddenCalls int
+	forbiddenErr   error
+}
+
+func (r *raccoonRestrictionRepo) SetRaccoonOAuthForbiddenIfUnchanged(_ context.Context, id int64, credentials map[string]any, proxy *int64, message string) (bool, error) {
+	r.forbiddenCalls++
+	if r.forbiddenErr != nil {
+		return false, r.forbiddenErr
+	}
+	if id != r.account.ID || r.account.Type != AccountTypeOAuth || !r.account.IsRaccoon() {
+		return false, nil
+	}
+	if !reflect.DeepEqual(r.account.Credentials, credentials) || !reflect.DeepEqual(r.account.ProxyID, proxy) {
+		return false, nil
+	}
+	if r.account.Status != StatusActive && r.account.Status != StatusError {
+		return false, nil
+	}
+	if !r.account.Schedulable {
+		return false, nil
+	}
+	r.account.Status = StatusError
+	r.account.ErrorMessage = message
+	r.account.Schedulable = false
+	return true, nil
 }
 
 func (r *raccoonRestrictionRepo) SetRaccoonOAuthRestrictionIfUnchanged(ctx context.Context, id int64, credentials map[string]any, proxy *int64, reset time.Time) (bool, error) {

@@ -42,6 +42,19 @@ func applyRaccoonRendererHeaders(req *http.Request) {
 	headers.Set("X-Client-Page", raccoonRendererClientPage)
 }
 
+// The desktop renderer's generic fetchWithAuth sends JSON content type, the
+// browser Accept default, the headerAdapter language value and the workbench
+// identity. The renderer clientInfo has no deviceId, so no device id is sent.
+func applyRaccoonPointsHeaders(req *http.Request) {
+	if req == nil {
+		return
+	}
+	req.Header.Set("Accept", "*/*")
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("X-Raccoon-Language", "zh")
+	applyRaccoonRendererHeaders(req)
+}
+
 func raccoonDesktopOS() string {
 	switch runtime.GOOS {
 	case "linux":

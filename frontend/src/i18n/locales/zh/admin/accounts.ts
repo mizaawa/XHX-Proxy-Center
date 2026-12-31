@@ -566,7 +566,7 @@ export default {
         raccoonLoginExpired: "登录凭据不可用，请重新登录后刷新。",
         raccoonRateLimited: "上游查询限流，请稍后刷新。",
         raccoonRestricted: "上游限流（200109）：冷却结束后验证凭证，通过后自动恢复调度。",
-        raccoonForbidden: "上游拒绝查询该账号的积分与账单，请检查账号权限。",
+        raccoonForbidden: "上游拒绝访问该账号的积分与账单（HTTP 403），已自动关闭账号调度；请检查账号权限后重新启用。",
         raccoonUpstreamError: "积分服务暂时异常，请稍后刷新。",
         raccoonNetworkError: "无法连接积分服务，请检查网络或代理后刷新。",
         raccoonInvalidResponse: "上游返回的积分数据无效，请稍后刷新。",

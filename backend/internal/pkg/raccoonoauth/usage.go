@@ -73,29 +73,63 @@ type PointsBills struct {
 }
 
 func ParsePointsBills(body []byte) (*PointsBills, error) {
+	type pagingFields struct {
+		HasMore    *bool   `json:"has_more"`
+		NextCursor *string `json:"next_cursor"`
+		Cursor     *string `json:"cursor"`
+	}
 	var envelope struct {
 		Code    *int   `json:"code"`
 		BizCode string `json:"biz_code"`
 		Data    *struct {
 			Items      *[]PointsBill `json:"items"`
 			HasMore    *bool         `json:"has_more"`
-			NextCursor string        `json:"next_cursor"`
+			NextCursor *string       `json:"next_cursor"`
+			Cursor     *string       `json:"cursor"`
+			Paging     *pagingFields `json:"paging"`
 		} `json:"data"`
 	}
 	invalid := errors.New("invalid Raccoon points bills response")
-	if json.Unmarshal(body, &envelope) != nil || envelope.Code == nil || *envelope.Code != 0 || (envelope.BizCode != "" && envelope.BizCode != "OK") || envelope.Data == nil || envelope.Data.Items == nil || envelope.Data.HasMore == nil {
+	if json.Unmarshal(body, &envelope) != nil || envelope.Code == nil || *envelope.Code != 0 || (envelope.BizCode != "" && envelope.BizCode != "OK") || envelope.Data == nil || envelope.Data.Items == nil {
 		return nil, invalid
 	}
 	d := envelope.Data
-	if *d.HasMore && (d.NextCursor == "" || len(d.NextCursor) > 16384) {
+	// Desktop 1.3.9 resolves cursor/has_more with nested paging fallbacks:
+	// next_cursor ?? cursor ?? paging.next_cursor ?? paging.cursor and
+	// has_more ?? paging.has_more ?? !!cursor, returning has_more && !!cursor.
+	cursor := ""
+	switch {
+	case d.NextCursor != nil:
+		cursor = *d.NextCursor
+	case d.Cursor != nil:
+		cursor = *d.Cursor
+	case d.Paging != nil && d.Paging.NextCursor != nil:
+		cursor = *d.Paging.NextCursor
+	case d.Paging != nil && d.Paging.Cursor != nil:
+		cursor = *d.Paging.Cursor
+	}
+	rawHasMore, hasMoreSet := false, false
+	if d.HasMore != nil {
+		rawHasMore, hasMoreSet = *d.HasMore, true
+	} else if d.Paging != nil && d.Paging.HasMore != nil {
+		rawHasMore, hasMoreSet = *d.Paging.HasMore, true
+	}
+	if !hasMoreSet {
+		rawHasMore = cursor != ""
+	}
+	if rawHasMore && cursor == "" {
 		return nil, invalid
 	}
+	if len(cursor) > 16384 {
+		return nil, invalid
+	}
+	hasMore := rawHasMore && cursor != ""
 	for _, item := range *d.Items {
 		if (item.GroupID == "" && item.BillID == "") || item.Points == nil || *item.Points < -9007199254740991 || *item.Points > 9007199254740991 {
 			return nil, invalid
 		}
 	}
-	return &PointsBills{Items: *d.Items, HasMore: *d.HasMore, NextCursor: d.NextCursor}, nil
+	return &PointsBills{Items: *d.Items, HasMore: hasMore, NextCursor: cursor}, nil
 }
 
 // Only public time bounds are surfaced. The opaque cursor can contain owner IDs.

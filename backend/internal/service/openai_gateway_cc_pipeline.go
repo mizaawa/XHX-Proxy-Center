@@ -129,8 +129,9 @@ func (s *OpenAIGatewayService) failoverOpenAIUpstreamHTTPError(
 ) *UpstreamFailoverError {
 	shouldFailover := s.shouldFailoverOpenAIUpstreamResponse(account, resp.StatusCode, upstreamMsg, respBody)
 	raccoonRestricted := account.IsRaccoon() && raccoonoauth.IsClientRestriction(resp.StatusCode, respBody)
+	raccoonForbidden := account.IsRaccoon() && raccoonForbiddenResponse(resp.StatusCode, respBody)
 	pointsExhausted := account.IsRaccoon() && account.Type == AccountTypeOAuth && raccoonoauth.IsInsufficientPoints(resp.StatusCode, respBody)
-	if raccoonRestricted || pointsExhausted {
+	if raccoonRestricted || raccoonForbidden || pointsExhausted {
 		shouldFailover = true
 	}
 	tempUnscheduled := false
@@ -182,7 +183,11 @@ func (s *OpenAIGatewayService) failoverOpenAIUpstreamHTTPError(
 		}
 		shouldDisable = true
 	}
-	if account.Platform != PlatformGrok && !tempUnscheduled && !raccoonRestricted {
+	if raccoonForbidden {
+		s.disableRaccoonForbidden(ctx, account, "chat")
+		shouldDisable = true
+	}
+	if account.Platform != PlatformGrok && !tempUnscheduled && !raccoonRestricted && !raccoonForbidden {
 		shouldDisable = s.handleOpenAIAccountUpstreamError(ctx, account, resp.StatusCode, resp.Header, respBody, upstreamModel)
 	}
 	failure := s.newOpenAIAccountFailoverError(

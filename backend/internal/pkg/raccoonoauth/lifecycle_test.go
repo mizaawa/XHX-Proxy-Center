@@ -89,6 +89,32 @@ func TestLifecycleRefreshWireAndRotation(t *testing.T) {
 		})
 	}
 }
+
+func TestLifecycle403CloudflareBlockIsMarked(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		body string
+		want bool
+	}{
+		{"cloudflare1010", `{"cloudflare_error":true,"code":1010}`, true},
+		{"plain403", `{"message":"forbidden"}`, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			old := Credentials{AccessToken: legacyJWT(time.Now().Unix() + 10), RefreshToken: "old-refresh"}
+			client := &http.Client{Transport: roundTrip(func(*http.Request) (*http.Response, error) {
+				return reply(http.StatusForbidden, tc.body), nil
+			})}
+			_, err := RefreshCredentials(context.Background(), client, old)
+			var statusErr *StatusError
+			if !errors.As(err, &statusErr) || statusErr.Status != http.StatusForbidden || statusErr.ClientBlocked != tc.want {
+				t.Fatalf("unexpected status error: %#v err=%v", statusErr, err)
+			}
+			if strings.Contains(err.Error(), "cloudflare") || strings.Contains(err.Error(), "message") {
+				t.Fatalf("status error leaked body: %v", err)
+			}
+		})
+	}
+}
 func TestLifecycleIAMNeverLegacyRefresh(t *testing.T) {
 	count := 0
 	client := &http.Client{Transport: roundTrip(func(*http.Request) (*http.Response, error) { count++; return nil, errors.New("must-not-call") })}

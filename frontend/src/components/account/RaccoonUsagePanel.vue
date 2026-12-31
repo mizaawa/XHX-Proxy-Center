@@ -22,6 +22,12 @@
     <div v-if="points && (usage?.raccoon_points_cached || error)" class="text-[10px] leading-4 text-amber-600 dark:text-amber-400" data-testid="cached-points">
       {{ t('admin.accounts.usageWindow.raccoonCachedPoints') }}<template v-if="usage?.updated_at"> · <time :datetime="usage.updated_at">{{ formatDateTime(usage.updated_at) }}</time></template>
     </div>
+    <div v-if="points && !progress && breakdown.length" class="grid grid-cols-2 gap-x-2 gap-y-0.5 text-[10px] leading-4 text-gray-500 dark:text-gray-400" data-testid="raccoon-balance-breakdown">
+      <div v-for="item in breakdown" :key="item.key" class="flex min-w-0 items-center justify-between gap-1" :data-testid="'balance-' + item.key">
+        <span class="truncate">{{ t('admin.accounts.usageWindow.' + item.key) }}</span>
+        <span class="shrink-0 font-medium text-gray-700 dark:text-gray-300">{{ number(item.value) }}</span>
+      </div>
+    </div>
     <dl class="grid grid-cols-2 gap-x-3 gap-y-1.5" data-testid="raccoon-metrics">
       <div class="min-w-0" :title="pointsHint">
         <dt class="text-[10px] leading-4 text-gray-400">{{ t('admin.accounts.usageWindow.raccoonUsedPoints') }}</dt>
@@ -72,6 +78,19 @@ const compact = (value: unknown) => valid(value) ? new Intl.NumberFormat(locale?
 const percent = (value: number) => new Intl.NumberFormat(locale?.value || 'en-US', { maximumFractionDigits: 1 }).format(value)
 const points = computed(() => props.usage?.raccoon_points)
 const tokens = computed(() => props.usage?.raccoon_token_usage?.source === 'local_usage_logs' ? props.usage.raccoon_token_usage : undefined)
+const breakdown = computed(() => {
+  const balance = points.value
+  if (!balance) return []
+  const values: Array<{ key: string; value: unknown }> = [
+    { key: 'raccoonDaily', value: balance.daily_points },
+    { key: 'raccoonMonthly', value: balance.monthly_points },
+    { key: 'raccoonReward', value: balance.reward_points },
+    { key: 'raccoonTopup', value: balance.topup_points },
+    { key: 'raccoonEnterprise', value: balance.enterprise_topup_points },
+    { key: 'raccoonChargeable', value: balance.total_chargeable_points }
+  ]
+  return values.filter((item): item is { key: string; value: number } => valid(item.value))
+})
 const progress = computed(() => {
   const used = points.value?.used_points
   const remaining = points.value?.available_points

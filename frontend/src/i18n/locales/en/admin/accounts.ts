@@ -1798,7 +1798,7 @@ export default {
         raccoonLoginExpired: "Login credentials unavailable. Sign in again before refreshing.",
         raccoonRateLimited: "Upstream query rate limited. Refresh later.",
         raccoonRestricted: "Upstream rate limit (200109). Scheduling resumes after cooldown and successful credential validation.",
-        raccoonForbidden: "The upstream denied access to this account's points and bills; check account permissions.",
+        raccoonForbidden: "The upstream denied access to this account's points and bills (HTTP 403); scheduling was disabled automatically. Check permissions before re-enabling.",
         raccoonUpstreamError: "The points service is temporarily unavailable; refresh later.",
         raccoonNetworkError: "Could not reach the points service; check the network or proxy and refresh.",
         raccoonInvalidResponse: "The upstream returned invalid points data; refresh later.",

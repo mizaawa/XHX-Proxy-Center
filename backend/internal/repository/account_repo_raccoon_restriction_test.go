@@ -30,6 +30,36 @@ func TestRaccoonRestrictionCASIncludesProxyAndAtomicSchedulerOutbox(t *testing.T
 	}
 }
 
+func TestRaccoonForbiddenCASDisablesSchedulingAtomically(t *testing.T) {
+	for _, rows := range []int64{0, 1} {
+		exec := &recordingSQLExecutor{result: rowsAffectedResult(rows)}
+		repo := newAccountRepositoryWithSQL(nil, exec, nil)
+		proxy := int64(7)
+		applied, err := repo.SetRaccoonOAuthForbiddenIfUnchanged(context.Background(), 42, map[string]any{"access_token": "synthetic", "_token_version": int64(9)}, &proxy, service.RaccoonForbiddenMessage)
+		require.NoError(t, err)
+		require.Equal(t, rows == 1, applied)
+		require.Len(t, exec.execQueries, 1)
+		query := normalizeSQLWhitespace(exec.execQueries[0])
+		require.Contains(t, query, "schedulable = FALSE")
+		require.Contains(t, query, "AND a.status IN ($6, $7)")
+		require.Contains(t, query, "AND a.schedulable")
+		require.Contains(t, query, "(a.credentials - 'raccoon_200109_pending') = ($8::jsonb - 'raccoon_200109_pending')")
+		require.Contains(t, query, "a.proxy_id IS NOT DISTINCT FROM $9")
+		require.Contains(t, query, "INSERT INTO scheduler_outbox")
+		args := exec.execArgs[0]
+		require.Equal(t, service.StatusError, args[0])
+		require.Equal(t, service.RaccoonForbiddenMessage, args[1])
+		require.Equal(t, int64(42), args[2])
+		require.Equal(t, service.PlatformRaccoon, args[3])
+		require.Equal(t, service.AccountTypeOAuth, args[4])
+		require.Equal(t, service.StatusActive, args[5])
+		require.Equal(t, service.StatusError, args[6])
+		require.Contains(t, args[7], `"_token_version":9`)
+		require.Equal(t, &proxy, args[8])
+		require.Equal(t, service.SchedulerOutboxEventAccountChanged, args[9])
+	}
+}
+
 func TestRaccoonPointsCooldownCASAndOutbox(t *testing.T) {
 	for _, rows := range []int64{0, 1} {
 		exec := &recordingSQLExecutor{result: rowsAffectedResult(rows)}

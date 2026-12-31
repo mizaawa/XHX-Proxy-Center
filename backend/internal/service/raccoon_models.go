@@ -123,6 +123,10 @@ func (s *AccountTestService) fetchRaccoonModelCatalog(ctx context.Context, accou
 			}
 			return nil, &UpstreamModelSyncError{Kind: UpstreamModelSyncErrorUpstream, StatusCode: resp.StatusCode, Message: RaccoonRestrictionMessage}
 		}
+		if raccoonForbiddenResponse(resp.StatusCode, body) {
+			s.openaiGatewayService.disableRaccoonForbidden(ctx, attempt, "model_catalog")
+			return nil, &UpstreamModelSyncError{Kind: UpstreamModelSyncErrorUpstream, StatusCode: resp.StatusCode, Message: RaccoonForbiddenMessage}
+		}
 		if resp.StatusCode == http.StatusUnauthorized && !authRetried {
 			authRetried = true
 			rejectedToken = token

@@ -682,6 +682,10 @@ func (s *RaccoonTaskService) processAccount(runCtx context.Context, a *Account, 
 	defer cancel()
 	attempt, token, err := s.credentialForCheckin(itemCtx, a)
 	if err != nil {
+		if errors.Is(err, errRaccoonUpstreamForbidden) || raccoonStatusForbidden(err) {
+			s.disableForbidden(a)
+			return RaccoonTaskItemStatusFailed, "上游拒绝访问（HTTP 403），已关闭账号调度", "", false
+		}
 		if errors.Is(err, raccoonoauth.ErrAccountRestricted) {
 			return RaccoonTaskItemStatusFailed, "账号已被上游限制（200109）", "", false
 		}
@@ -693,6 +697,10 @@ func (s *RaccoonTaskService) processAccount(runCtx context.Context, a *Account, 
 	client := s.newCheckinClient(attempt)
 	result, err := client.runCheckin(itemCtx, token)
 	if err != nil {
+		if errors.Is(err, errRaccoonUpstreamForbidden) {
+			s.disableForbidden(attempt)
+			return RaccoonTaskItemStatusFailed, "上游拒绝访问（HTTP 403），已关闭账号调度", "", false
+		}
 		if errors.Is(err, raccoonoauth.ErrAccountRestricted) {
 			return RaccoonTaskItemStatusFailed, "账号已被上游限制（200109）", "", false
 		}
@@ -712,12 +720,27 @@ func (s *RaccoonTaskService) processAccount(runCtx context.Context, a *Account, 
 	case "ineligible":
 		// The activity may have been checked in elsewhere between calendar
 		// check and completion; verify once before reporting failure.
-		if status, calErr := client.calendarTodayStatus(itemCtx, token, date); calErr == nil && raccoonIsCheckedInStatus(status) {
+		status, calErr := client.calendarTodayStatus(itemCtx, token, date)
+		if errors.Is(calErr, errRaccoonUpstreamForbidden) {
+			s.disableForbidden(attempt)
+			return RaccoonTaskItemStatusFailed, "上游拒绝访问（HTTP 403），已关闭账号调度", "", false
+		}
+		if calErr == nil && raccoonIsCheckedInStatus(status) {
 			return RaccoonTaskItemStatusSkipped, "今日已签到，自动跳过", "", true
 		}
 		return RaccoonTaskItemStatusFailed, "上游判定本次签到不符合条件（可能今日已签到或账号不满足活动要求）", "", false
 	default:
 		return RaccoonTaskItemStatusFailed, "上游尚未确认签到结果，请稍后重试", "", false
+	}
+}
+
+func (s *RaccoonTaskService) disableForbidden(account *Account) {
+	repo := s.accountRepo
+	if repo == nil && s.gateway != nil {
+		repo = s.gateway.accountRepo
+	}
+	if _, err := disableRaccoonForbidden(context.Background(), repo, account, "checkin"); err != nil {
+		log.Printf("Raccoon daily task: failed to disable account %d after HTTP 403", account.ID)
 	}
 }
 
@@ -742,6 +765,9 @@ func (s *RaccoonTaskService) credentialForCheckin(ctx context.Context, a *Accoun
 			return attempt, token, nil
 		}
 		if errors.Is(err, raccoonoauth.ErrAccountRestricted) {
+			return nil, "", err
+		}
+		if raccoonStatusForbidden(err) {
 			return nil, "", err
 		}
 		// Paused/unschedulable accounts are excluded from gateway traffic, but a

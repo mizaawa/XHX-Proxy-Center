@@ -100,13 +100,23 @@ go test -tags unit -count=1 ./internal/service -run 'TestRaccoon|TestFrontendBui
 
 这里的图片能力指消息中的图片输入和识别，不包含图片生成；工具能力指客户端函数工具，不等于服务端执行任意工具。既有的 PDF、Responses 持久状态引用、托管文件等边界仍然适用。单账号单模型验收不能外推为全部模型、所有协议扩展或永久可用性。
 
-## Native points usage (v0.2.33)
+## Native points usage (v0.2.33, updated v0.2.58)
 
 The account usage window uses the existing admin `GET /api/v1/admin/accounts/:id/usage`
 (and batch usage) endpoint. Raccoon OAuth accounts use two fixed-origin read-only GET endpoints:
 `https://xiaohuanxiong.com/api/web/points/v1/balance` and
-`https://xiaohuanxiong.com/api/web/points/v2/bills?paging.limit=100&type=all`. The selected account's
-credential lifecycle, organization identity, proxy and redirect restrictions are reused.
+`https://xiaohuanxiong.com/api/web/points/v2/bills?paging.limit=20&type=all` (with `&cursor=...`
+appended for later pages). The selected account's credential lifecycle, organization identity,
+proxy and redirect restrictions are reused.
+
+Requests reproduce the desktop 1.3.9 renderer `fetchWithAuth` shape: `Accept: */*`,
+`Content-Type: application/json`, `X-Raccoon-Language: zh`, and `X-Client-Name: raccoon-work`,
+`X-Client-Platform: desktop-<os>`, `X-Client-Version: 1.3.9`, `X-Client-Page: background`.
+The renderer client info has no device id, so no device-id header is sent. Bills use the
+desktop limit of 20 (not 100) and append `cursor` after `paging.limit=20&type=all`. The bills
+parser follows desktop 1.3.9 fallbacks: cursor from `next_cursor ?? cursor ?? paging.next_cursor ??
+paging.cursor`, `has_more` from `has_more ?? paging.has_more ?? !!cursor`, and effective
+`has_more && !!cursor`. `has_more:true` without a cursor remains invalid rather than complete.
 
 `raccoon_points` contains native remaining points: available, daily, monthly, reward,
 top-up, enterprise top-up and total chargeable points, plus freeze/reservation flags.
@@ -116,8 +126,20 @@ of negative bill-group points in the complete upstream bill window (currently th
 three months), not lifetime usage or a fixed subscription quota. Positive grants are
 not usage; bill_count is not multiplied; duplicate group IDs are counted once. Returned
 cursor start/end timestamps are displayed without exposing owner IDs. Cursor paging is
-bounded to 50 pages and 30 seconds; incomplete/error histories keep the valid balance
+bounded to 50 pages and 20 seconds; incomplete/error histories keep the valid balance
 but do not invent a percentage. Buckets are not summed because chargeability may differ. Owner IDs and raw upstream errors are never forwarded.
+
+**HTTP 403 handling.** Any explicit upstream 403 (except Cloudflare bot-block 1010) on an
+authenticated Raccoon request immediately closes the account's scheduling toggle: status
+`error`, `schedulable=false`, and a fixed safe `Raccoon upstream denied access (HTTP 403);
+scheduling disabled.` message. The update is a conditional SQL transaction over the exact
+attempted credentials (transient `raccoon_200109_pending` excluded) and proxy, writes a
+`scheduler_outbox` account-changed event and syncs the scheduler snapshot immediately. A
+newer login, rotated credentials, or changed proxy is never disabled by a stale 403. This
+covers points balance/bills, chat/responses/messages, image generation/edits (including
+JSON business-error bodies on HTTP 403), model catalog sync, admin account test, all
+authenticated check-in calls, and OAuth refresh/validation. Cloudflare edge bot blocks and
+200109 restriction cooldowns keep their existing separate handling.
 
 Successful snapshots are retained in-process and refreshed every five minutes.
 Concurrent refreshes are coalesced per account/identity; manual refresh bypasses successful entries. Failures have a one-minute backoff,
@@ -135,7 +157,7 @@ Do not commit credential files or HAR/CSV exports.
 
 ### 凭证卡片、后台刷新与缓存模拟
 
-凭证卡片只保留一条已用百分比进度条。下方两行分别是已用／剩余积分、累计输出／缓存 Token。已用积分来自完整账单窗口；账单缺失时不把未知用量显示为零。Token 来自本站该账号 ID 尚保留的调用日志，不是上游跨客户端总量。缓存 Token 为日志记录的读取与写入之和；悬停可看精确值和读写明细。
+凭证卡片只保留一条已用百分比进度条。下方两行分别是已用／剩余积分、累计输出／缓存 Token。已用积分来自完整账单窗口；账单缺失时不把未知用量显示为零，并在进度条位置下方直接列出上游余额构成（每日、月度、奖励、充值、企业充值、可计费），不再只藏在悬停提示里。Token 来自本站该账号 ID 尚保留的调用日志，不是上游跨客户端总量。缓存 Token 为日志记录的读取与写入之和；悬停可看精确值和读写明细。
 
 服务启动后及每五分钟刷新活跃、可调度的小浣熊 OAuth 账号，最多四个并行，上一轮未结束不会重叠。成功快照缓存在服务进程中；重启重新预热。普通查询先读快照，不要求页面保持打开。限流、读账单失败或本地统计失败时保留同一凭证最近可用的数据，未观测到的数值显示为「—」。手工暂停或上游 `200109` 冷却不会抹掉同一凭证的上次积分、积分时间与 Token 快照。暂停或冷却期间不访问上游查积分；手工恢复或冷却到期且验证通过后才重新拉取。凭证或代理变更不复用旧身份的快照。
 
@@ -407,3 +429,28 @@ Chat 的停止帧和 `[DONE]` 前的 `choices: []` 用量帧兼容两种客户�
 - 开启缓存模拟后客户端响应头 `X-Sub2API-Usage-Mode: simulated`、客户端投影 `(cached=19, write=2)`，账本仍为真实 `(0, 0)`；关闭后恢复原设置。
 - 调度实测：将粘性账号并发压到 1 并占用一个 37 秒慢流时，同一 `Session-ID` 的第二个请求 0.71 秒内溢出到另一空闲账号（未重写绑定）；慢流结束后第三个同会话请求回到原粘性账号。
 - 签到任务（2026-12-31）：3 个账号全部 `success`（今日已签到，自动跳过），概览 3/3。前端全量单测 3404 passed / 1 skipped、lint、i18n 检查、类型检查与生产构建通过；后端全量 `go test -tags=unit ./...`、`go vet ./...`、`golangci-lint` 0 issues。
+
+## v0.2.58：积分账单协议对齐与 403 立即停调
+
+**桌面 1.3.9 积分/账单协议（不再猜协议）。** 从已解包的 1.3.9 渲染进程 bundle 核对 `getBills`/`getBalance`/`fetchWithAuth` 后修正：
+- 账单请求固定为 `GET /api/web/points/v2/bills?paging.limit=20&type=all`，后续页按 `&cursor=<urlencoded>` 追加（与桌面 `URLSearchParams` 的键顺序一致）；此前使用的 `paging.limit=100` 不是桌面行为。
+- 积分与账单请求补齐 `Accept: */*`、`Content-Type: application/json`、`X-Raccoon-Language: zh`，并沿用账号身份与渲染器头 `X-Client-Name: raccoon-work`、`X-Client-Platform: desktop-<os>`、`X-Client-Version: 1.3.9`、`X-Client-Page: background`；不发送桌面渲染进程没有的 `X-Client-Device-ID`。
+- `ParsePointsBills` 按桌面回退顺序解析：cursor 依次取 `next_cursor ?? cursor ?? paging.next_cursor ?? paging.cursor`，`has_more` 取 `has_more ?? paging.has_more ?? !!cursor`，返回 `has_more && !!cursor`；缺少 `has_more` 不再直接判无效，仍拒绝 `has_more=true` 却无 cursor、超长 cursor、缺 ID/积分的条目。`NextCursor` 即使 `has_more=false` 也保留最后游标，供用量窗口边界使用。
+- 桌面端没有“总已用积分”聚合接口，已用积分只能来自完整账单（同组/同单据去重，负数账单组求和，不乘 `bill_count`）；分页失败时不会伪造已用值或进度条，而是以已获取的实时余额展示诚实信息。
+
+**积分显示条信息补全。** 后端余额与账单仍在同一请求内获取：余额成功、账单失败（如 403）时保留实时余额与 6 个余额分桶（`daily_points`、`monthly_points`、`reward_points`、`topup_points`、`enterprise_topup_points`、`total_chargeable_points`），`usage_complete=false` 且不显示已用/进度；禁用账号仍可从磁盘快照恢复余额。前端 `RaccoonUsagePanel` 在拿不到进度或完整账单但存在余额分桶时，内联展示余额明细（`data-testid="raccoon-balance-breakdown"`，每项 `balance-<key>`），不显示误导的百分比或“已用 —”空条。403 账单失败的错误码为 `forbidden`，中英文文案明确说明上游拒绝积分与账单访问并已自动关闭调度。
+
+**上游明确 403 立即关闭调度。** 新增 `RaccoonForbiddenMessage` 与共享判定：任何已认证的小浣熊上游 403（排除 Cloudflare 1010；200109 仍走 429 分类、1000007 仍走 400 分类）都通过原子 SQL CAS 持久化 `accounts.status='error'`、`schedulable=false`、安全错误文案，并写入 `scheduler_outbox`、同步调度器账号快照；CAS 基于本次尝试的凭证（忽略瞬态 `raccoon_200109_pending`）与代理，避免过期 403 误关刚完成的新登录、轮换凭证或不同代理账号。覆盖入口：
+- 积分余额/账单查询（`points`）和用量刷新时凭证刷新 403；
+- Chat/Responses/Messages 上游 403（failover 路径与 `RateLimitService.HandleUpstreamError` 路径均立即停调，不再走通用临时停调）；
+- 图片生成/编辑业务结果 403（先于业务错误解析处理，并触发 failover 错误）；
+- 模型目录同步、后台账号连接测试、签到（日历/同意/提交）403；
+- OAuth 刷新/校验 403，包括刷新中凭证已轮换后仍返回 403 的持久化分支；令牌刷新器与任务调度器共用同一 CAS 语义。
+
+**真实凭证与真实数据库验收（2026-12-31，本机 PostgreSQL + Redis，3 个真实小浣熊 OAuth 账号）。**
+- 从 1.3.9 bundle 提取的协议直连探针：目标账号余额 7100；`paging.limit=20&type=all` 全部 6 页均 200、去重 113 条、已用 1896；相同请求头下 `paging.limit=100` 为 2 页去重 114 条、已用 1900。两组对照验证了桌面分页与头部行为（真实账号未触发 403，因此未人为诱导 403）。
+- 候选二进制 `0.2.58`（嵌入前端构建产物）端到端 30/30 通过：3 个账号模型同步 200（10 可见/13 元数据、默认 `raccoon-090dd3`、thinking managed/max_output 100000）；3 个账号用量窗口 `complete=true`、无错误码、6 个余额分桶齐全，示例可用/已用 5177/3823、1220/7780、5493/3507；Chat/Responses/Messages 同步与 Chat 流式 200，日志 output 2/2/1/2、首字 971/698/812/694 ms，缓存计数为真实 0；签到概览 3/3 已签；全部检查后 3 个账号仍为 active 且可调度。
+- 403 停调在真实本地 PostgreSQL 事务中验证了 CAS 原子更新与回滚（临时测试事务回滚，未留数据）；Go 单测覆盖上述全部入口、Cloudflare 1010 排除、凭证/代理代际 CAS、签到 403 与刷新轮换分支；SQL mock 与集成测试文件覆盖 outbox 写入。真实上游账号均返回 200，未在真实账号上人工制造 403。
+- 验证命令：后端 `go test -tags=unit ./... -count=1` 全通过、`go vet ./...`、限定包 `golangci-lint` 0 issues；前端 vitest 全量 3404 passed / 1 skipped、`vue-tsc -b`、`vite build`、eslint 与 i18n 检查通过；`gofmt` 与 `git diff --check` 通过。
+
+**回滚。** 本版本无数据库结构迁移，回滚可直接部署 v0.2.57 二进制（提交 `dc26b53`）。回滚后不会自动恢复已被 403 置为 `error` 且 `schedulable=false` 的账号，需在确认上游权限恢复后由管理员重新启用或重新登录；这是有意的安全状态保留。前端旧静态资源随二进制嵌入，回滚二进制即可同时回滚界面。
