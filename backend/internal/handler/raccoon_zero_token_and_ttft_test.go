@@ -653,3 +653,74 @@ func TestRaccoonSingleAccountEmptyOutputRetriesOnceThenSucceedsOrExhausts(t *tes
 		})
 	}
 }
+
+func TestRaccoonAccountAttemptsAcrossHandlers(t *testing.T) {
+	for _, route := range []string{"chat/completions", "responses", "messages"} {
+		for _, tc := range []struct {
+			name                      string
+			switches, empty, attempts int
+			succeeds                  bool
+		}{
+			{"fifth_succeeds", 10, 4, 5, true},
+			{"no_sixth_attempt", 10, 5, 5, false},
+			{"lower_configured_limit", 2, 3, 3, false},
+		} {
+			t.Run(route+"/"+tc.name, func(t *testing.T) {
+				up := &raccoonRetryTransport{empty: tc.empty, signal: true}
+				ledger := new(raccoonRetryLedger)
+				router := newRaccoonRouterWithAccounts(t, up, ledger, 8, tc.switches)
+				rec := httptest.NewRecorder()
+				req := httptest.NewRequest(http.MethodPost, "/v1/"+route, strings.NewReader(raccoonRouteBody(route, true)))
+				req.Header.Set("Content-Type", "application/json")
+				router.ServeHTTP(rec, req)
+				require.Len(t, up.hits, tc.attempts, rec.Body.String())
+				seen := make(map[int64]bool)
+				for _, id := range up.hits {
+					require.False(t, seen[id], "failed account selected twice: %v", up.hits)
+					seen[id] = true
+				}
+				if tc.succeeds {
+					require.Contains(t, rec.Body.String(), "answer")
+					require.Len(t, ledger.logs, 1)
+					require.Equal(t, up.hits[tc.attempts-1], ledger.logs[0].AccountID)
+				} else {
+					require.Contains(t, rec.Body.String(), "error")
+					require.Empty(t, ledger.logs)
+				}
+			})
+		}
+	}
+}
+
+func TestRaccoonProtocolRetrySharesDispatchBudget(t *testing.T) {
+	for _, rejectedAt := range []int{0, 4} {
+		t.Run(fmt.Sprintf("unsupported_max_tokens_at_%d", rejectedAt+1), func(t *testing.T) {
+			up := &raccoonScriptedUpstream{
+				doFn: func(_ *http.Request, _ []byte, accountID int64, attempt int) (*http.Response, error) {
+					if attempt == rejectedAt {
+						const body = `{"error":{"code":"unsupported_parameter","param":"max_tokens","message":"Use max_completion_tokens instead"}}`
+						return &http.Response{
+							StatusCode: http.StatusBadRequest,
+							Header:     http.Header{"Content-Type": []string{"application/json"}},
+							Body:       io.NopCloser(strings.NewReader(body)),
+						}, nil
+					}
+					return raccoonEmptySSE(accountID, true), nil
+				},
+			}
+			ledger := new(raccoonRetryLedger)
+			router := newRaccoonRouterWithAccounts(t, up, ledger, 8, 10)
+			req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(raccoonRouteBody("chat/completions", true)))
+			req.Header.Set("Content-Type", "application/json")
+			rec := httptest.NewRecorder()
+			router.ServeHTTP(rec, req)
+			calls := up.snapshot()
+			require.Len(t, calls, 5, rec.Body.String())
+			require.Empty(t, ledger.logs)
+			if rejectedAt == 0 {
+				require.Equal(t, calls[0].AccountID, calls[1].AccountID)
+				require.True(t, gjson.GetBytes(calls[1].Body, "max_completion_tokens").Exists())
+			}
+		})
+	}
+}

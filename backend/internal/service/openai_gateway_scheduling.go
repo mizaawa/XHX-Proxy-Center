@@ -1252,7 +1252,10 @@ func (s *OpenAIGatewayService) selectAccountWithLoadAwareness(ctx context.Contex
 		}
 	}
 	ctx = withOpenAIImageSizeStickyAccount(ctx, stickyAccountID)
-	if s.concurrencyService == nil || !cfg.LoadBatchEnabled {
+	// Even without batch load hints Raccoon can rank the snapshot locally
+	// and acquire atomically, instead of hydrating every account before sorting.
+	raccoonPool := platform == PlatformRaccoon && !openAICompositePoolActive(ctx)
+	if s.concurrencyService == nil || (!cfg.LoadBatchEnabled && !raccoonPool) {
 		account, stickyHit, err := s.selectAccountForModelWithExclusionsStickyHit(ctx, groupID, platform, sessionHash, requestedModel, excludedIDs, requireCompact, stickyAccountID, requiredCapability, preferLowUpstreamRate)
 		if err != nil {
 			return nil, err
@@ -1288,12 +1291,22 @@ func (s *OpenAIGatewayService) selectAccountWithLoadAwareness(ctx context.Contex
 		return markStickySessionHit(selection, stickyHit), selectErr
 	}
 
-	accounts, err := s.listSchedulableAccounts(ctx, groupID, platform)
-	if err != nil {
-		return nil, err
+	// Keep existing pool availability checks for other platforms. A direct
+	// Raccoon binding is verified against current DB membership below.
+	loadPool := func() ([]Account, error) {
+		accounts, err := s.listSchedulableAccounts(ctx, groupID, platform)
+		if err == nil && len(accounts) == 0 {
+			err = noAvailableOpenAISelectionError(requestedModel, false, openAISelectionFilterStats{}.summary(""))
+		}
+		return accounts, err
 	}
-	if len(accounts) == 0 {
-		return nil, noAvailableOpenAISelectionError(requestedModel, false, openAISelectionFilterStats{}.summary(""))
+	var accounts []Account
+	var err error
+	if !raccoonPool {
+		accounts, err = loadPool()
+		if err != nil {
+			return nil, err
+		}
 	}
 
 	isExcluded := func(accountID int64) bool {
@@ -1339,6 +1352,12 @@ func (s *OpenAIGatewayService) selectAccountWithLoadAwareness(ctx context.Contex
 					} else {
 						result, err := s.tryAcquireAccountSlot(ctx, accountID, account.Concurrency)
 						if err == nil && result != nil && result.Acquired {
+							if account.IsRaccoon() && s.accountRepo != nil {
+								_ = s.refreshStickySessionTTL(ctx, groupID, sessionHash, openaiStickySessionTTL)
+								return attachSelectionProfitGate(ctx, &AccountSelectionResult{
+									Account: account, Acquired: true, ReleaseFunc: result.ReleaseFunc, stickySessionHit: true,
+								}), nil
+							}
 							selection, selectErr := s.newAcquiredSelectionResult(ctx, groupID, account, result.ReleaseFunc)
 							if selectErr != nil {
 								return nil, selectErr
@@ -1362,6 +1381,13 @@ func (s *OpenAIGatewayService) selectAccountWithLoadAwareness(ctx context.Contex
 	}
 
 	// ============ Layer 2: Load-aware selection ============
+	if raccoonPool {
+		accounts, err = loadPool()
+		if err != nil {
+			return nil, err
+		}
+	}
+
 	// Per-pass parent-health cache to avoid repeated DB calls when multiple shadow
 	// accounts share the same parent.
 	parentCacheL2 := make(map[int64]*Account)
@@ -1492,6 +1518,19 @@ func (s *OpenAIGatewayService) selectAccountWithLoadAwareness(ctx context.Contex
 		}
 
 		for _, item := range selectionOrder {
+			if item.account.IsRaccoon() {
+				selection, err := s.acquireRaccoonCandidate(ctx, item.account, groupID, platform, requestedModel, requireCompact, requiredCapability, needsUpstreamCheck)
+				if err != nil {
+					return nil, true, err
+				}
+				if selection == nil {
+					continue
+				}
+				if sessionHash != "" && !stickySpillover && !gatewayProfitControlGateActive(ctx) {
+					_ = s.setStickySessionAccountID(ctx, groupID, sessionHash, selection.Account.ID, openaiStickySessionTTL)
+				}
+				return selection, true, nil
+			}
 			fresh := s.resolveFreshSchedulableOpenAIAccount(ctx, item.account, platform, requestedModel, false, requiredCapability)
 			if fresh == nil {
 				continue
@@ -1518,7 +1557,14 @@ func (s *OpenAIGatewayService) selectAccountWithLoadAwareness(ctx context.Contex
 		return nil, true, nil
 	}
 
-	loadMap, err := s.concurrencyService.GetAccountsLoadBatch(ctx, accountLoads)
+	var loadMap map[int64]*AccountLoadInfo
+	if cfg.LoadBatchEnabled {
+		loadMap, err = s.accountLoadHints(ctx, groupID, platform, accountLoads)
+	}
+	if err != nil && raccoonPool {
+		// Hints are optional. Atomic admission is still mandatory.
+		loadMap, err = nil, nil
+	}
 	if err != nil {
 		ordered := append([]*Account(nil), candidates...)
 		sortAccountsByPriorityAndLastUsed(ordered, false)
@@ -1559,7 +1605,7 @@ func (s *OpenAIGatewayService) selectAccountWithLoadAwareness(ctx context.Contex
 			return nil, selectErr
 		} else if selection != nil {
 			return selection, nil
-		} else if attempted {
+		} else if cfg.LoadBatchEnabled && (attempted || raccoonPool) {
 			if freshLoadMap, loadErr := s.concurrencyService.GetAccountsLoadBatchFresh(ctx, accountLoads); loadErr == nil {
 				if selection, _, selectErr := tryAcquireFromLoadMap(freshLoadMap); selectErr != nil {
 					return nil, selectErr
@@ -1650,6 +1696,9 @@ func openAILegacyLoadMapFull(acc *Account, info *AccountLoadInfo) bool {
 	if info == nil {
 		return false
 	}
+	if acc.IsRaccoon() && (info.CurrentConcurrency > 0 || info.WaitingCount > 0) {
+		return acc.Concurrency > 0 && info.CurrentConcurrency >= acc.Concurrency
+	}
 	if info.CurrentConcurrency > 0 || info.WaitingCount > 0 {
 		maxConcurrency := acc.EffectiveLoadFactor()
 		return maxConcurrency > 0 && info.CurrentConcurrency >= maxConcurrency
@@ -1700,7 +1749,7 @@ func (s *OpenAIGatewayService) listSchedulableAccountsSinglePlatform(ctx context
 		return nil, nil
 	}
 	if s.schedulerSnapshot != nil {
-		accounts, _, err := s.schedulerSnapshot.ListSchedulableAccounts(ctx, groupID, platform, false)
+		accounts, err := s.schedulingSnapshotAccounts(ctx, groupID, platform)
 		if err != nil {
 			return accounts, err
 		}
@@ -1829,7 +1878,7 @@ func (s *OpenAIGatewayService) recheckSelectedOpenAIAccountFromDBBeforeProfit(ct
 		return account
 	}
 
-	latest, err := s.accountRepo.GetByID(ctx, account.ID)
+	latest, err := s.currentSchedulingAccount(ctx, account)
 	if err != nil || latest == nil {
 		return nil
 	}

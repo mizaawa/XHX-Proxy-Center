@@ -55,6 +55,18 @@ const (
 // 语义上等同于「无可用账号」：候选账号都不满足分组的利润约束。
 const profitVetoExhaustedMessage = "No available accounts: all candidates rejected by group profit control"
 
+// Use the selected account's platform because a composite group can route to Raccoon.
+// The first dispatch and any protocol-level retries also consume the upstream budget.
+func accountSwitchLimit(ctx context.Context, platform string, configured int) int {
+	if platform != service.PlatformRaccoon {
+		return configured
+	}
+	if service.RaccoonDispatches(ctx) >= service.MaxRaccoonAttempts {
+		return 0
+	}
+	return min(configured, service.MaxRaccoonAttempts-1)
+}
+
 func appendUpstreamRetryAfterField(fields []zap.Field, failoverErr *service.UpstreamFailoverError) []zap.Field {
 	if failoverErr != nil && failoverErr.UpstreamRetryAfter > 0 {
 		return append(fields, zap.Duration("upstream_retry_after", failoverErr.UpstreamRetryAfter))
@@ -203,6 +215,7 @@ type FailoverState struct {
 	LastFailoverErr       *service.UpstreamFailoverError
 	ForceCacheBilling     bool
 	hasBoundSession       bool
+	lastFailureRaccoon    bool
 
 	// profitVetoedAccountIDs 记录被分组利润门终检否决的账号，是 FailedAccountIDs
 	// 的子集。之所以单独维护：HandleSelectionExhausted 的 503 退避分支会清空
@@ -277,13 +290,15 @@ func (s *FailoverState) HandleFailoverError(
 		return FailoverCanceled
 	}
 	s.LastFailoverErr = failoverErr
+	s.lastFailureRaccoon = platform == service.PlatformRaccoon
 	if failoverErr == nil || !failoverErr.ShouldRetryNextAccount() {
 		return FailoverExhausted
 	}
 
 	// 同账号重试不算切换账号，粘性会话仅在实际切换时强制缓存计费。
 	retryCount := s.SameAccountRetryCount[accountID]
-	sameAccountRetry := sameAccountRetryAllowed(failoverErr, retryCount, retryLimit)
+	// Raccoon switches immediately. Its service handles account-specific cooldowns.
+	sameAccountRetry := !s.lastFailureRaccoon && sameAccountRetryAllowed(failoverErr, retryCount, retryLimit)
 	if needForceCacheBilling(s.hasBoundSession, failoverErr, sameAccountRetry) {
 		s.ForceCacheBilling = true
 	}
@@ -309,7 +324,7 @@ func (s *FailoverState) HandleFailoverError(
 	}
 
 	// 同账号重试用尽，执行临时封禁
-	if failoverErr.RetryableOnSameAccount {
+	if failoverErr.RetryableOnSameAccount && !s.lastFailureRaccoon {
 		gatewayService.TempUnscheduleRetryableError(ctx, accountID, failoverErr)
 	}
 
@@ -317,7 +332,8 @@ func (s *FailoverState) HandleFailoverError(
 	s.FailedAccountIDs[accountID] = struct{}{}
 
 	// 检查是否耗尽
-	if s.SwitchCount >= s.MaxSwitches {
+	maxSwitches := accountSwitchLimit(ctx, platform, s.MaxSwitches)
+	if s.SwitchCount >= maxSwitches {
 		return FailoverExhausted
 	}
 
@@ -327,7 +343,7 @@ func (s *FailoverState) HandleFailoverError(
 		zap.Int64("account_id", accountID),
 		zap.Int("upstream_status", failoverErr.StatusCode),
 		zap.Int("switch_count", s.SwitchCount),
-		zap.Int("max_switches", s.MaxSwitches),
+		zap.Int("max_switches", maxSwitches),
 	}, failoverErr)
 	logger.FromContext(ctx).Warn("gateway.failover_switch_account", switchFields...)
 
@@ -356,7 +372,7 @@ func (s *FailoverState) HandleSelectionExhausted(ctx context.Context) FailoverAc
 		return FailoverCanceled
 	}
 
-	if s.LastFailoverErr != nil &&
+	if !s.lastFailureRaccoon && s.LastFailoverErr != nil &&
 		s.LastFailoverErr.StatusCode == http.StatusServiceUnavailable &&
 		s.SwitchCount <= s.MaxSwitches {
 

@@ -660,6 +660,9 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 	if isPoolRequest && h.rejectCompositePoolCyberSessionBlocked(c, apiKey, body, reqModel, cyberBlockFormatAnthropic) {
 		return
 	}
+	if isPoolRequest {
+		c.Request = c.Request.WithContext(service.WithRaccoonSelectionCache(c.Request.Context()))
+	}
 	poolDenials := newCompositePoolPlatformDenials()
 	if isPoolRequest && !apiKey.Group.AllowMessagesDispatch {
 		// 与 OpenAI handler 的 allowOpenAICompatibleMessagesDispatch 同语义：openai 账号承接

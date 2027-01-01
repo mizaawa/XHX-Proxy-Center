@@ -199,7 +199,7 @@ func (s *OpenAIGatewayService) raccoonDispatchCredential(ctx context.Context, ac
 	current := account
 	if s.accountRepo != nil {
 		var err error
-		current, err = s.accountRepo.GetByID(ctx, account.ID)
+		current, err = s.currentSchedulingAccount(ctx, account)
 		if err != nil || current == nil {
 			return nil, "", errors.New("raccoon account unavailable")
 		}

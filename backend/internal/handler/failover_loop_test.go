@@ -1164,3 +1164,27 @@ func TestWSSameAccountRetryRetainsBoundedRequestScopedCapacityRetry(t *testing.T
 		require.True(t, wsSameAccountRetryAllowed(account, rateLimit, 0))
 	})
 }
+
+func TestRaccoonFailoverStateKeepsExclusionsOn503(t *testing.T) {
+	fs := NewFailoverState(10, false)
+	unscheduler := &mockTempUnscheduler{}
+	failure := &service.UpstreamFailoverError{
+		StatusCode:             http.StatusServiceUnavailable,
+		RetryableOnSameAccount: true,
+		SameAccountRetryDelay:  time.Millisecond,
+	}
+	for id := int64(1); id <= 5; id++ {
+		action := fs.HandleFailoverError(t.Context(), unscheduler, id, service.PlatformRaccoon, 3, failure)
+		if id < 5 {
+			require.Equal(t, FailoverContinue, action)
+		} else {
+			require.Equal(t, FailoverExhausted, action)
+		}
+		require.Contains(t, fs.FailedAccountIDs, id)
+	}
+	require.Empty(t, fs.SameAccountRetryCount)
+	require.Empty(t, unscheduler.calls)
+	require.Equal(t, FailoverExhausted, fs.HandleSelectionExhausted(t.Context()))
+	require.Len(t, fs.FailedAccountIDs, 5)
+	require.Equal(t, 10, accountSwitchLimit(t.Context(), service.PlatformOpenAI, 10))
+}

@@ -417,7 +417,15 @@ func (s *OpenAIGatewayService) sendCCUpstreamRequest(
 	do := func(req *http.Request) (*http.Response, error) {
 		return s.doOpenAIUpstream(req, proxyURL, account)
 	}
+	// Use the inbound context even when the upstream request is detached.
+	budgetCtx := ctx
+	if c != nil && c.Request != nil {
+		budgetCtx = c.Request.Context()
+	}
 	dispatch := func(req *http.Request) (*http.Response, error) {
+		if account.IsRaccoon() && !reserveRaccoonDispatch(budgetCtx) {
+			return nil, errors.New("raccoon dispatch limit reached")
+		}
 		if timing == nil {
 			return do(req)
 		}
@@ -444,7 +452,7 @@ func (s *OpenAIGatewayService) sendCCUpstreamRequest(
 			started := time.Now()
 			next, token, refreshErr := s.raccoonDispatchCredential(ctx, account, bearerToken)
 			timing.retryCredential = time.Since(started)
-			if refreshErr == nil && token != bearerToken {
+			if refreshErr == nil && token != bearerToken && RaccoonDispatches(budgetCtx) < MaxRaccoonAttempts {
 				account = next
 				_ = resp.Body.Close()
 				if raccoonPointsPaused(account) {
@@ -472,7 +480,7 @@ func (s *OpenAIGatewayService) sendCCUpstreamRequest(
 				resp = synthesizeRaccoonAuthRejectedResponse(resp, rejectedBody)
 			}
 		}
-		if !authRejected && err == nil && resp != nil && resp.StatusCode == http.StatusBadRequest &&
+		if !authRejected && err == nil && resp != nil && resp.StatusCode == http.StatusBadRequest && RaccoonDispatches(budgetCtx) < MaxRaccoonAttempts &&
 			gjson.GetBytes(body, "max_tokens").Exists() {
 			matched, peekErr := peekRaccoonUnsupportedMaxTokens(resp)
 			if peekErr != nil {

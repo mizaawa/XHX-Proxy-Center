@@ -214,6 +214,8 @@ func (h *GatewayHandler) Responses(c *gin.Context) {
 	// poolDenials 恒为空、attempt 策略与委派分支不生效，整条路径零变化。
 	isPoolRequest := service.GenericCompositePoolActive(requestCtx)
 	if isPoolRequest {
+		requestCtx = service.WithRaccoonSelectionCache(requestCtx)
+		c.Request = c.Request.WithContext(requestCtx)
 		// 续链只能由 OpenAI 兼容族归属账号服务（路由层已把这类请求收窄后交 OpenAI
 		// handler）；到达这里说明候选池无法承接，明确拒绝而不是静默丢弃上下文。
 		if strings.TrimSpace(gjson.GetBytes(body, "previous_response_id").String()) != "" {

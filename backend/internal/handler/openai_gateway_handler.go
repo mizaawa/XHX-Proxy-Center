@@ -703,7 +703,6 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 	))
 	requireCompact := legacyCompact
 
-	maxAccountSwitches := h.maxAccountSwitches
 	switchCount := 0
 	firstOutputTimeoutSwitchCount := 0
 	profitVetoCount := 0
@@ -741,6 +740,7 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 	// 原请求 ctx 的候选池 immutable，不把选中账号写回。非池请求恒不生效。
 	poolDenials := newCompositePoolPlatformDenials()
 	var lastPolicyFailure compositePoolAttemptPolicyFailure
+	c.Request = c.Request.WithContext(service.WithRaccoonSelectionCache(c.Request.Context()))
 	selectionCtx := c.Request.Context()
 	var (
 		requestPayloadHashComputed bool
@@ -1136,7 +1136,7 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 						return
 					}
 					// 池模式：同账号重试
-					if failoverErr.RetryableOnSameAccount {
+					if failoverErr.RetryableOnSameAccount && !account.IsRaccoon() {
 						retryLimit := effectiveSameAccountRetryLimit(failoverErr, account)
 						if sameAccountRetryAllowed(failoverErr, sameAccountRetryCount[account.ID], retryLimit) {
 							sameAccountRetryCount[account.ID]++
@@ -1166,6 +1166,7 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 					} else {
 						lastRaccoonEmptyAccountID = 0
 					}
+					maxAccountSwitches := accountSwitchLimit(c.Request.Context(), account.Platform, h.maxAccountSwitches)
 					if switchCount >= maxAccountSwitches {
 						h.handleFailoverExhausted(c, failoverErr, streamStarted)
 						return
@@ -1524,7 +1525,6 @@ func (h *OpenAIGatewayHandler) Messages(c *gin.Context) {
 		return
 	}
 
-	maxAccountSwitches := h.maxAccountSwitches
 	switchCount := 0
 	profitVetoCount := 0
 	failedAccountIDs := make(map[int64]struct{})
@@ -1544,6 +1544,7 @@ func (h *OpenAIGatewayHandler) Messages(c *gin.Context) {
 	// 原请求 ctx 的候选池 immutable，不把选中账号写回。非池请求恒不生效。
 	poolDenials := newCompositePoolPlatformDenials()
 	var lastPolicyFailure compositePoolAttemptPolicyFailure
+	c.Request = c.Request.WithContext(service.WithRaccoonSelectionCache(c.Request.Context()))
 	selectionCtx := c.Request.Context()
 
 	for {
@@ -1805,7 +1806,7 @@ func (h *OpenAIGatewayHandler) Messages(c *gin.Context) {
 						return
 					}
 					// 池模式：同账号重试
-					if failoverErr.RetryableOnSameAccount {
+					if failoverErr.RetryableOnSameAccount && !account.IsRaccoon() {
 						retryLimit := effectiveSameAccountRetryLimit(failoverErr, account)
 						if sameAccountRetryAllowed(failoverErr, sameAccountRetryCount[account.ID], retryLimit) {
 							sameAccountRetryCount[account.ID]++
@@ -1835,6 +1836,7 @@ func (h *OpenAIGatewayHandler) Messages(c *gin.Context) {
 					} else {
 						lastRaccoonEmptyAccountID = 0
 					}
+					maxAccountSwitches := accountSwitchLimit(c.Request.Context(), account.Platform, h.maxAccountSwitches)
 					if switchCount >= maxAccountSwitches {
 						h.handleAnthropicFailoverExhausted(c, failoverErr, streamStarted)
 						return
@@ -4633,7 +4635,7 @@ func retrySingleAccountRaccoonEmptyOutput(
 	if _, ok := failedAccountIDs[lastRaccoonEmptyAccountID]; !ok {
 		return false
 	}
-	if ctx != nil && ctx.Err() != nil {
+	if ctx != nil && (ctx.Err() != nil || service.RaccoonDispatches(ctx) >= service.MaxRaccoonAttempts) {
 		return false
 	}
 	if ctx != nil && !sleepWithContext(ctx, raccoonSingleAccountEmptyRetryDelay) {

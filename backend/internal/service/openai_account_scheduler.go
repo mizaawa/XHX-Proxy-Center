@@ -1096,7 +1096,7 @@ func (s *defaultOpenAIAccountScheduler) buildOpenAISelectionOrder(
 		if len(primary) == 0 {
 			primary = buildOpenAIWeightedSelectionOrder(ranked, req)
 		}
-		if !plan.includeOverflowFallback || groupTopK >= len(pool) {
+		if (!plan.includeOverflowFallback && req.Platform != PlatformRaccoon) || groupTopK >= len(pool) {
 			return primary
 		}
 
@@ -1524,7 +1524,7 @@ func (s *defaultOpenAIAccountScheduler) selectByLoadBalance(
 
 	loadMap := map[int64]*AccountLoadInfo{}
 	if s.service.concurrencyService != nil {
-		if batchLoad, loadErr := s.service.concurrencyService.GetAccountsLoadBatch(ctx, loadReq); loadErr == nil {
+		if batchLoad, loadErr := s.service.accountLoadHints(ctx, req.GroupID, req.Platform, loadReq); loadErr == nil {
 			loadMap = batchLoad
 		}
 	}

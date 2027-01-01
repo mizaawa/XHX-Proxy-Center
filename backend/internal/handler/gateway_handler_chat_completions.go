@@ -199,6 +199,9 @@ func (h *GatewayHandler) ChatCompletions(c *gin.Context) {
 	if isPoolRequest && h.rejectCompositePoolCyberSessionBlocked(c, apiKey, body, reqModel, cyberBlockFormatChat) {
 		return
 	}
+	if isPoolRequest {
+		c.Request = c.Request.WithContext(service.WithRaccoonSelectionCache(c.Request.Context()))
+	}
 	poolDenials := newCompositePoolPlatformDenials()
 	// 委派 CC 链的 promptCacheKey 语义对齐 OpenAI handler CC 路径（headers →
 	// prompt_cache_key 提取，仅池激活时计算，非池请求不新增解析）。
