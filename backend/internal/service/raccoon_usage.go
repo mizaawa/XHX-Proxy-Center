@@ -190,19 +190,17 @@ func (s *AccountUsageService) readRaccoonPoints(ctx context.Context, a *Account,
 		}
 		return nil, fail("account_restricted", RaccoonRestrictionMessage)
 	}
+	if raccoonoauth.IsTransientRateLimit(resp.StatusCode, resp.Header, body) {
+		if _, err := s.raccoonGateway.cooldownRaccoonRateLimit(ctx, a, resp.Header); err != nil {
+			return nil, fail("rate_limited", "Raccoon points query rate limited, failed to persist cooldown")
+		}
+		return nil, fail("rate_limited", "Raccoon points query rate limited, try later")
+	}
 	switch resp.StatusCode {
 	case http.StatusUnauthorized:
 		return nil, fail("unauthenticated", "Raccoon login expired; sign in again")
 	case http.StatusForbidden:
-		if !isCloudflareBotBlockResponse(body) {
-			if _, err := disableRaccoonForbidden(ctx, s.raccoonGateway.accountRepo, a, "points"); err != nil {
-				return nil, fail("forbidden", "Raccoon denied access to points; failed to disable scheduling")
-			}
-			return nil, fail("forbidden", RaccoonForbiddenMessage)
-		}
-		return nil, fail("forbidden", "Raccoon denied access to points")
-	case http.StatusTooManyRequests:
-		return nil, fail("rate_limited", "Raccoon points query rate limited; try later")
+		return nil, fail("forbidden", RaccoonForbiddenMessage)
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return nil, fail("upstream_error", fmt.Sprintf("Raccoon points HTTP %d", resp.StatusCode))
@@ -213,6 +211,9 @@ func (s *AccountUsageService) readRaccoonPoints(ctx context.Context, a *Account,
 func raccoonUsageCredentialError(err error) (string, string) {
 	if errors.Is(err, raccoonoauth.ErrLoginRequired) {
 		return "unauthenticated", "Raccoon login expired; sign in again"
+	}
+	if errors.Is(err, raccoonoauth.ErrRateLimited) {
+		return "rate_limited", raccoonoauth.ErrRateLimited.Error()
 	}
 	if raccoonStatusForbidden(err) {
 		return "forbidden", RaccoonForbiddenMessage
@@ -235,16 +236,17 @@ func raccoonUsageCredentialError(err error) (string, string) {
 }
 
 func raccoonUsageUnavailableCode(a *Account) string {
-	if raccoonRestrictionPending(a) && a.IsRateLimited() {
-		return "account_restricted"
+	if a.IsRateLimited() {
+		if raccoonRestrictionPending(a) {
+			return "account_restricted"
+		}
+		return "rate_limited"
 	}
 	if a.IsActive() && a.Schedulable {
 		return ""
 	}
 	if a.Status == StatusError {
 		switch a.ErrorMessage {
-		case RaccoonForbiddenMessage:
-			return "forbidden"
 		case RaccoonRestrictionMessage:
 			return "account_restricted"
 		}
@@ -258,6 +260,9 @@ func (s *AccountUsageService) fetchRaccoonUsage(ctx context.Context, a *Account)
 		if code == "account_restricted" {
 			return raccoonUsageFailure(code, RaccoonRestrictionMessage), scope
 		}
+		if code == "rate_limited" {
+			return raccoonUsageFailure(code, raccoonoauth.ErrRateLimited.Error()), scope
+		}
 		return raccoonUsageFailure(code, "Raccoon account is paused or unavailable"), scope
 	}
 	if s.raccoonGateway == nil {
@@ -269,10 +274,6 @@ func (s *AccountUsageService) fetchRaccoonUsage(ctx context.Context, a *Account)
 	attempt, token, err := s.raccoonGateway.raccoonDispatchCredential(ctx, a, "")
 	if errors.Is(err, raccoonoauth.ErrAccountRestricted) {
 		return raccoonUsageFailure("account_restricted", RaccoonRestrictionMessage), scope
-	}
-	if raccoonStatusForbidden(err) {
-		s.raccoonGateway.disableRaccoonForbidden(ctx, a, "usage_refresh")
-		return raccoonUsageFailure("forbidden", RaccoonForbiddenMessage), scope
 	}
 	if err != nil {
 		code, message := raccoonUsageCredentialError(err)

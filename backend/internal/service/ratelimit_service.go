@@ -333,13 +333,25 @@ func (s *RateLimitService) CheckErrorPolicy(ctx context.Context, account *Accoun
 // 返回是否应该停止该账号的调度
 func (s *RateLimitService) HandleUpstreamError(ctx context.Context, account *Account, statusCode int, headers http.Header, responseBody []byte, requestedModel ...string) (shouldDisable bool) {
 	ctx = withTempUnschedulableModel(ctx, requestedModel)
-	if account != nil && account.IsRaccoon() && raccoonForbiddenResponse(statusCode, responseBody) {
-		if applied, err := disableRaccoonForbidden(ctx, s.accountRepo, account, "rate_limit"); err != nil {
-			slog.Warn("raccoon_forbidden_disable_failed", "account_id", account.ID)
-		} else if applied {
-			s.notifyAccountSchedulingBlocked(account, time.Time{}, "raccoon_forbidden")
+	if account.IsRaccoon() && account.Type == AccountTypeOAuth {
+		gateway := &OpenAIGatewayService{accountRepo: s.accountRepo, rateLimitService: s}
+		switch {
+		case raccoonoauth.IsInsufficientPoints(statusCode, responseBody):
+			if err := gateway.reconcileRaccoonPoints(ctx, account, true); err != nil {
+				slog.Warn("raccoon_points_cooldown_failed", "account_id", account.ID)
+			}
+			return true
+		case raccoonoauth.IsClientRestriction(statusCode, responseBody), raccoonoauth.IsTransientRateLimit(statusCode, headers, responseBody):
+			verify := raccoonoauth.IsClientRestriction(statusCode, responseBody)
+			applied, err := gateway.cooldownRaccoon(ctx, account, headers, verify)
+			if err != nil {
+				slog.Warn("raccoon_rate_limit_cooldown_failed", "account_id", account.ID)
+			}
+			return applied || verify
+		case statusCode == http.StatusForbidden:
+			// A denial on one endpoint says nothing about the entire login.
+			return false
 		}
-		return true
 	}
 	// Team 联动熔断必须先于池模式/自定义错误码/临时不可调度的各类早退；
 	// 同请求内与 fastpath 调用点的重复触发由方法内去重吸收。

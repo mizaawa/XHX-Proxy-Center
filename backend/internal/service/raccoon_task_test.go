@@ -274,6 +274,62 @@ func TestRaccoonCheckinChatRestrictionMapsToErrAccountRestricted(t *testing.T) {
 	require.ErrorIs(t, err, raccoonoauth.ErrAccountRestricted)
 }
 
+func TestRaccoonCheckinCooldownStopsAtRejectedStep(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		step       int
+		status     int
+		body       string
+		restricted bool
+	}{
+		{"calendar", 1, 403, `{"code":"200109"}`, true},
+		{"anonymous case", 2, 403, `{"code":"200109"}`, false},
+		{"consent post", 4, 403, `{"message":"private"}`, false},
+		{"create", 5, 403, `{"error":{"code":"200109"}}`, true},
+		{"chat", 6, 429, `{"error":{"code":200109}}`, true},
+		{"complete", 7, 403, `{"code":200109}`, true},
+		{"poll", 8, 403, `{"error":{"type":"rate_limit_error"}}`, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			mock := &raccoonCheckinMockUpstream{}
+			calls := 0
+			upstream := raccoonUpstreamFunc(func(req *http.Request, proxy string, id int64, concurrency int) (*http.Response, error) {
+				calls++
+				if calls != tc.step {
+					return mock.Do(req, proxy, id, concurrency)
+				}
+				response := raccoonBalanceResponse(tc.status, tc.body)
+				response.Header.Set("Retry-After", "78")
+				return response, nil
+			})
+			a := raccoonTestAccount()
+			repo := &raccoonRestrictionRepo{}
+			repo.account = a
+			gateway := &OpenAIGatewayService{accountRepo: repo, httpUpstream: upstream}
+			svc := NewRaccoonTaskService(repo, newRaccoonTaskRepoStub(), newRaccoonSettingRepoStub(), gateway, upstream)
+			svc.now = func() time.Time { return time.Date(2026, 12, 20, 1, 0, 0, 0, time.UTC) }
+			svc.pollInterval = time.Millisecond
+			status, message, _, _ := svc.processAccount(context.Background(), a, "2026-12-20")
+			require.Equal(t, RaccoonTaskItemStatusFailed, status)
+			require.NotContains(t, message, "private")
+			require.Equal(t, tc.step, calls)
+			require.Equal(t, StatusActive, a.Status)
+			require.True(t, a.Schedulable)
+			if tc.step == 2 {
+				require.Zero(t, repo.calls+repo.transientCalls)
+				require.True(t, a.IsSchedulable())
+				return
+			}
+			require.Equal(t, 1, repo.calls+repo.transientCalls)
+			require.Equal(t, tc.restricted, raccoonRestrictionPending(a))
+			require.NotNil(t, a.RateLimitResetAt)
+			require.WithinDuration(t, time.Now().Add(78*time.Second), *a.RateLimitResetAt, 2*time.Second)
+			_, _, _, _ = svc.processAccount(context.Background(), a, "2026-12-20")
+			require.Equal(t, tc.step, calls, "do not repeat a check-in during cooldown")
+		})
+	}
+}
+
 func TestRaccoonTaskTransportRejectsForeignOrigin(t *testing.T) {
 	upstream := &raccoonCheckinMockUpstream{}
 	client := newRaccoonCheckinClient(upstream, raccoonTestAccount())

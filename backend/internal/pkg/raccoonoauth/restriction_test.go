@@ -44,3 +44,25 @@ func TestCloudflareBotBlockClassification(t *testing.T) {
 		})
 	}
 }
+
+func TestForbiddenBusinessCodes(t *testing.T) {
+	for _, tc := range []struct {
+		body                        string
+		restricted, limited, points bool
+	}{
+		{`{"code":"200109"}`, true, false, false},
+		{`{"code":403,"error":{"code":200109,"type":"rate_limit_error"}}`, true, false, false},
+		{`{"error":{"code":"200001"}}`, false, true, false},
+		{`{"error":{"type":"rate_limit_error"}}`, false, true, false},
+		{`{"error":{"code":"1000007"}}`, false, false, true},
+		{`{"code":1000007}`, false, false, true},
+		{`{"message":"200109 rate_limit_error 1000007"}`, false, false, false},
+		{`{"code":200109`, false, false, false},
+		{`{"error":{"code":200109},"cloudflare_error":true,"code":1010}`, false, false, false},
+	} {
+		b := []byte(tc.body)
+		if IsClientRestriction(403, b) != tc.restricted || IsTransientRateLimit(403, nil, b) != tc.limited || IsInsufficientPoints(403, b) != tc.points {
+			t.Errorf("misclassified %s", tc.body)
+		}
+	}
+}

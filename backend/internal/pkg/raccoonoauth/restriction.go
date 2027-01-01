@@ -4,6 +4,9 @@ import (
 	"encoding/json"
 	"net/http"
 	"strings"
+	"time"
+
+	"github.com/tidwall/gjson"
 )
 
 // IsCloudflareBotBlockResponse reports Cloudflare's WAF bot-signature response
@@ -67,42 +70,58 @@ func isCloudflareBotBlockCode(value any) bool {
 	}
 }
 
-// IsClientRestriction distinguishes a provider-imposed account restriction from
-// transient capacity limits. The provider gives no precise reset timestamp.
-func IsClientRestriction(status int, body []byte) bool {
-	if status != http.StatusTooManyRequests {
-		return false
+// Raccoon uses both desktop and OpenAI error envelopes. Only consider the
+// structured code, never numbers in messages or echoed request content.
+func errorCode(body []byte) string {
+	if !gjson.ValidBytes(body) {
+		return ""
 	}
-	var response struct {
-		Error struct {
-			Code int `json:"code"`
-		} `json:"error"`
+	root := gjson.ParseBytes(body)
+	if code := root.Get("error.code"); code.Exists() {
+		return code.String()
 	}
-	return json.Unmarshal(body, &response) == nil && response.Error.Code == 200109
+	return root.Get("code").String()
 }
 
-// IsInsufficientPoints is specific to Raccoon's native chat error envelope.
-// Some relays redact the numeric code. Never match substrings of echoed input
-// or let a translated message override an unrelated explicit code.
-func IsInsufficientPoints(status int, body []byte) bool {
-	if status != http.StatusBadRequest {
+// IsClientRestriction requires validation of this login after cooldown.
+func IsClientRestriction(status int, body []byte) bool {
+	return (status == http.StatusTooManyRequests || status == http.StatusForbidden) &&
+		errorCode(body) == "200109" && !IsCloudflareBotBlockResponse(body)
+}
+
+// IsTransientRateLimit identifies a throttled request without marking the
+// login as restricted. Some endpoints wrap a rate limit in HTTP 403.
+func IsTransientRateLimit(status int, headers http.Header, body []byte) bool {
+	if status != http.StatusForbidden && status != http.StatusTooManyRequests {
 		return false
 	}
-	var response struct {
-		Error struct {
-			Code    json.RawMessage `json:"code"`
-			Message string          `json:"message"`
-			Type    string          `json:"type"`
-		} `json:"error"`
-	}
-	if json.Unmarshal(body, &response) != nil {
+	code := errorCode(body)
+	if code == "200109" || code == "1000007" || IsCloudflareBotBlockResponse(body) {
 		return false
 	}
-	switch string(response.Error.Code) {
-	case "1000007", `"1000007"`:
+	if status == http.StatusTooManyRequests || retryDelay(headers.Get("Retry-After"), time.Now()) > 0 {
 		return true
-	case "", `"***"`, "null", `""`:
-		return response.Error.Type == "invalid_request_error" && response.Error.Message == "积分余额不足，请充值后重试"
+	}
+	switch code {
+	case "429", "200001", "rate_limit_exceeded", "rate_limit_error", "too_many_requests":
+		return true
+	}
+	return gjson.ValidBytes(body) && (gjson.GetBytes(body, "error.type").String() == "rate_limit_error" ||
+		gjson.GetBytes(body, "type").String() == "rate_limit_error")
+}
+
+// IsInsufficientPoints requires the provider code or the exact native error
+// if a relay redacted that code.
+func IsInsufficientPoints(status int, body []byte) bool {
+	if status != http.StatusBadRequest && status != http.StatusForbidden {
+		return false
+	}
+	switch errorCode(body) {
+	case "1000007":
+		return !IsCloudflareBotBlockResponse(body)
+	case "", "***":
+		return gjson.ValidBytes(body) && gjson.GetBytes(body, "error.type").String() == "invalid_request_error" &&
+			gjson.GetBytes(body, "error.message").String() == "积分余额不足，请充值后重试" && !IsCloudflareBotBlockResponse(body)
 	}
 	return false
 }

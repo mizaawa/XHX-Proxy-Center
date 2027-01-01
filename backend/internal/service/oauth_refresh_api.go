@@ -297,7 +297,7 @@ func (api *OAuthRefreshAPI) RefreshIfNeeded(
 			base = gated.OAuthRefreshExecutor
 		}
 		r, ok := base.(*RaccoonTokenRefresher)
-		if !ok || r.gateway == nil || refreshErr == nil || (!errors.Is(refreshErr, raccoonoauth.ErrAccountRestricted) && !raccoonRestrictionPending(a)) {
+		if !ok || r.gateway == nil || refreshErr == nil || (!errors.Is(refreshErr, raccoonoauth.ErrAccountRestricted) && !errors.Is(refreshErr, raccoonoauth.ErrRateLimited) && !raccoonRestrictionPending(a)) {
 			return nil
 		}
 		headers := make(http.Header)
@@ -305,19 +305,20 @@ func (api *OAuthRefreshAPI) RefreshIfNeeded(
 		if errors.As(refreshErr, &status) && status.RetryAfter > 0 {
 			headers.Set("Retry-After", strconv.FormatInt(int64((status.RetryAfter+time.Second-1)/time.Second), 10))
 		}
-		if _, err := r.gateway.cooldownRaccoonRestriction(ctx, a, headers); err != nil {
-			return fmt.Errorf("persist Raccoon cooldown: %w", err)
+		verify := errors.Is(refreshErr, raccoonoauth.ErrAccountRestricted) || raccoonRestrictionPending(a)
+		applied, err := r.gateway.cooldownRaccoon(ctx, a, headers, verify)
+		if err != nil {
+			slog.Warn("raccoon_refresh_cooldown_failed", "account_id", a.ID)
+		}
+		// Fall through to the local failure cache if storage was unavailable.
+		if !applied {
+			return nil
 		}
 		return refreshErr
 	}
 	if newCredentials == nil {
 		if err := recordRaccoonCooldown(attemptedAccount); err != nil {
 			return nil, err
-		}
-		if attemptedAccount.IsRaccoon() && raccoonStatusForbidden(refreshErr) {
-			if _, err := disableRaccoonForbidden(ctx, api.accountRepo, attemptedAccount, "credential_refresh"); err != nil {
-				return nil, fmt.Errorf("%w: failed to persist Raccoon forbidden state", refreshErr)
-			}
 		}
 	}
 
@@ -344,9 +345,6 @@ func (api *OAuthRefreshAPI) RefreshIfNeeded(
 			rotated.Credentials = newCredentials
 			if err := recordRaccoonCooldown(rotated); err != nil {
 				return &OAuthRefreshResult{Account: current, Refreshed: true, NewCredentials: newCredentials}, err
-			}
-			if raccoonStatusForbidden(refreshErr) {
-				_, _ = disableRaccoonForbidden(ctx, api.accountRepo, rotated, "credential_refresh")
 			}
 			api.raccoonFailures.Store(current.ID, raccoonRefreshFailure{shallowCopyMap(current.Credentials), time.Now().Add(time.Minute), refreshErr})
 			return &OAuthRefreshResult{Account: current, Refreshed: true, NewCredentials: newCredentials}, refreshErr

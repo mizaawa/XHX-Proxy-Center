@@ -4268,12 +4268,23 @@ func (r *accountRepository) ListShadowsByParent(ctx context.Context, parentID in
 
 // SetRaccoonOAuthRestrictionIfUnchanged records a timed cooldown on a native
 // account atomically with scheduler invalidation, preserving any newer login.
-func (r *accountRepository) SetRaccoonOAuthRestrictionIfUnchanged(
+func (r *accountRepository) SetRaccoonOAuthRestrictionIfUnchanged(ctx context.Context, id int64, credentials map[string]any, proxyID *int64, resetAt time.Time) (bool, error) {
+	return r.setRaccoonCooldown(ctx, id, credentials, proxyID, resetAt, true)
+}
+
+// SetRaccoonOAuthRateLimitIfUnchanged lets ordinary throttles expire without
+// requiring validation. Never clear a concurrent restriction on the same login.
+func (r *accountRepository) SetRaccoonOAuthRateLimitIfUnchanged(ctx context.Context, id int64, credentials map[string]any, proxyID *int64, resetAt time.Time) (bool, error) {
+	return r.setRaccoonCooldown(ctx, id, credentials, proxyID, resetAt, false)
+}
+
+func (r *accountRepository) setRaccoonCooldown(
 	ctx context.Context,
 	id int64,
 	expectedCredentials map[string]any,
 	expectedProxyID *int64,
 	resetAt time.Time,
+	verify bool,
 ) (bool, error) {
 	if r == nil || r.sql == nil {
 		return false, errors.New("account repository SQL executor is not configured")
@@ -4287,7 +4298,7 @@ func (r *accountRepository) SetRaccoonOAuthRestrictionIfUnchanged(
 		UPDATE accounts AS a
 		SET rate_limit_reset_at = GREATEST(a.rate_limit_reset_at, $1::timestamptz),
             rate_limited_at = NOW(),
-            credentials = jsonb_set(a.credentials, '{raccoon_200109_pending}', to_jsonb(clock_timestamp()::text)),
+            credentials = CASE WHEN $9 THEN jsonb_set(a.credentials, '{raccoon_200109_pending}', to_jsonb(clock_timestamp()::text)) ELSE a.credentials END,
 			updated_at = NOW()
 		WHERE a.id = $2
 			AND a.deleted_at IS NULL
@@ -4309,6 +4320,7 @@ func (r *accountRepository) SetRaccoonOAuthRestrictionIfUnchanged(
 		string(expectedJSON),
 		expectedProxyID,
 		service.SchedulerOutboxEventAccountChanged,
+		verify,
 	)
 	if err != nil {
 		return false, err

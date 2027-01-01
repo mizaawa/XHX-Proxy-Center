@@ -148,6 +148,31 @@ func (t raccoonTaskTransport) RoundTrip(req *http.Request) (*http.Response, erro
 	return t.upstream.Do(clone, proxy, t.account.ID, t.account.Concurrency)
 }
 
+// Keep only the safe classification and the original wait hint. The task
+// service applies the cooldown once, against the credentials used on the wire.
+type raccoonCheckinRejection struct {
+	cause      error
+	retryAfter string
+}
+
+func (e *raccoonCheckinRejection) Error() string { return e.cause.Error() }
+func (e *raccoonCheckinRejection) Unwrap() error { return e.cause }
+
+func raccoonCheckinResponseError(resp *http.Response, body []byte) error {
+	var cause error
+	switch {
+	case raccoonoauth.IsClientRestriction(resp.StatusCode, body):
+		cause = raccoonoauth.ErrAccountRestricted
+	case raccoonoauth.IsTransientRateLimit(resp.StatusCode, resp.Header, body):
+		cause = raccoonoauth.ErrRateLimited
+	case raccoonForbiddenResponse(resp.StatusCode, body):
+		cause = errRaccoonUpstreamForbidden
+	default:
+		return nil
+	}
+	return &raccoonCheckinRejection{cause: cause, retryAfter: resp.Header.Get("Retry-After")}
+}
+
 func (c *raccoonClient) doJSON(ctx context.Context, req *http.Request, maxBytes int64) (int, []byte, error) {
 	client := c.httpClient()
 	resp, err := client.Do(req.WithContext(ctx))
@@ -161,6 +186,12 @@ func (c *raccoonClient) doJSON(ctx context.Context, req *http.Request, maxBytes 
 	}
 	if int64(len(body)) > maxBytes {
 		return resp.StatusCode, nil, errors.New("raccoon response too large")
+	}
+	// The public activity case is fetched anonymously and cannot implicate an account.
+	if req.Header.Get("Authorization") != "" {
+		if err := raccoonCheckinResponseError(resp, body); err != nil {
+			return resp.StatusCode, nil, err
+		}
 	}
 	return resp.StatusCode, body, nil
 }
@@ -225,10 +256,10 @@ func (c *raccoonClient) calendarTodayStatus(ctx context.Context, token, date str
 	defer cancel()
 	status, body, err := c.doJSON(reqCtx, req, 1<<20)
 	if err != nil {
+		if _, ok := err.(*raccoonCheckinRejection); ok {
+			return "", err
+		}
 		return "", errors.New("raccoon calendar request failed")
-	}
-	if raccoonForbiddenResponse(status, body) {
-		return "", fmt.Errorf("%w: calendar", errRaccoonUpstreamForbidden)
 	}
 	if status != http.StatusOK {
 		return "", fmt.Errorf("raccoon calendar HTTP %d", status)
@@ -291,10 +322,10 @@ func (c *raccoonClient) consentRequest(ctx context.Context, token string, accept
 	defer cancel()
 	status, body, err := c.doJSON(reqCtx, req, 1<<20)
 	if err != nil {
+		if _, ok := err.(*raccoonCheckinRejection); ok {
+			return false, err
+		}
 		return false, errors.New("raccoon consent request failed")
-	}
-	if raccoonForbiddenResponse(status, body) {
-		return false, fmt.Errorf("%w: consent", errRaccoonUpstreamForbidden)
 	}
 	if status != http.StatusOK {
 		return false, fmt.Errorf("raccoon consent HTTP %d", status)
@@ -318,10 +349,7 @@ func (c *raccoonClient) consentAccepted(ctx context.Context, token string) (bool
 func (c *raccoonClient) allowConsent(ctx context.Context, token string) error {
 	accepted, err := c.consentRequest(ctx, token, true)
 	if err != nil {
-		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, errRaccoonUpstreamForbidden) {
-			return err
-		}
-		return errors.New("raccoon consent was rejected")
+		return err
 	}
 	if !accepted {
 		return errors.New("raccoon consent was rejected")
@@ -365,6 +393,9 @@ func (c *raccoonClient) localTurn(ctx context.Context, token, action, sessionID,
 		reqCtx, cancel := context.WithTimeout(ctx, c.requestTimeout)
 		status, body, err = c.doJSON(reqCtx, req, 1<<20)
 		cancel()
+		if _, ok := err.(*raccoonCheckinRejection); ok {
+			return nil, err
+		}
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
 		}
@@ -374,9 +405,6 @@ func (c *raccoonClient) localTurn(ctx context.Context, token, action, sessionID,
 	}
 	if err != nil {
 		return nil, errors.New("raccoon local turn request failed")
-	}
-	if raccoonForbiddenResponse(status, body) {
-		return nil, fmt.Errorf("%w: local turn", errRaccoonUpstreamForbidden)
 	}
 	if status != http.StatusOK {
 		return nil, fmt.Errorf("raccoon local turn HTTP %d", status)
@@ -445,11 +473,8 @@ func (c *raccoonClient) submitCheckinTurn(ctx context.Context, token string, ite
 	if int64(len(body)) > raccoonCheckinMaxSSEBytes {
 		return errors.New("raccoon check-in response too large")
 	}
-	if raccoonoauth.IsClientRestriction(resp.StatusCode, body) {
-		return raccoonoauth.ErrAccountRestricted
-	}
-	if raccoonForbiddenResponse(resp.StatusCode, body) {
-		return fmt.Errorf("%w: check-in chat", errRaccoonUpstreamForbidden)
+	if err := raccoonCheckinResponseError(resp, body); err != nil {
+		return err
 	}
 	if resp.StatusCode != http.StatusOK {
 		return fmt.Errorf("raccoon check-in chat HTTP %d", resp.StatusCode)
@@ -503,7 +528,11 @@ func (c *raccoonClient) runCheckin(ctx context.Context, token string) (*raccoonC
 	// [2s, 10s, 20s, 30s, 60s] backoff schedule until the check-in settles.
 	deadline := time.Now().Add(c.completionWindow)
 	lastStatus := "pending"
-	if completeCheckin, err := c.localTurn(ctx, token, "complete", sessionID, turnID); err == nil && completeCheckin != nil {
+	completeCheckin, err := c.localTurn(ctx, token, "complete", sessionID, turnID)
+	if _, ok := err.(*raccoonCheckinRejection); ok {
+		return nil, err
+	}
+	if err == nil && completeCheckin != nil {
 		lastStatus = completeCheckin.Status
 		if completeCheckin.Status != "pending" {
 			return c.finalizeCheckin(completeCheckin, date)

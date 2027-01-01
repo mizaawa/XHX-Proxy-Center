@@ -70,6 +70,9 @@ func (s *AccountTestService) fetchRaccoonModelCatalog(ctx context.Context, accou
 		attempt, token, err := s.openaiGatewayService.raccoonDispatchCredential(attemptCtx, account, rejectedToken)
 		if err != nil {
 			cancel()
+			if errors.Is(err, raccoonoauth.ErrRateLimited) || errors.Is(err, raccoonoauth.ErrAccountRestricted) {
+				return nil, &UpstreamModelSyncError{Kind: UpstreamModelSyncErrorUpstream, StatusCode: http.StatusTooManyRequests, Message: raccoonoauth.ErrRateLimited.Error()}
+			}
 			if lastStatus == http.StatusUnauthorized {
 				return nil, &UpstreamModelSyncError{Kind: UpstreamModelSyncErrorUpstream, StatusCode: http.StatusUnauthorized, Message: "Raccoon model catalog request failed with HTTP 401; no fallback or further retry was performed"}
 			}
@@ -121,10 +124,15 @@ func (s *AccountTestService) fetchRaccoonModelCatalog(ctx context.Context, accou
 			if _, err := s.openaiGatewayService.cooldownRaccoonRestriction(ctx, attempt, resp.Header); err != nil {
 				return nil, newUpstreamModelSyncInternalError("Raccoon restricted this account; failed to persist its cooldown", err)
 			}
-			return nil, &UpstreamModelSyncError{Kind: UpstreamModelSyncErrorUpstream, StatusCode: resp.StatusCode, Message: RaccoonRestrictionMessage}
+			return nil, &UpstreamModelSyncError{Kind: UpstreamModelSyncErrorUpstream, StatusCode: http.StatusTooManyRequests, Message: RaccoonRestrictionMessage}
+		}
+		if raccoonoauth.IsTransientRateLimit(resp.StatusCode, resp.Header, body) {
+			if _, err := s.openaiGatewayService.cooldownRaccoonRateLimit(ctx, attempt, resp.Header); err != nil {
+				return nil, &UpstreamModelSyncError{Kind: UpstreamModelSyncErrorUpstream, StatusCode: http.StatusTooManyRequests, Message: "Raccoon rate limited the catalog request, failed to persist cooldown"}
+			}
+			return nil, &UpstreamModelSyncError{Kind: UpstreamModelSyncErrorUpstream, StatusCode: http.StatusTooManyRequests, Message: raccoonoauth.ErrRateLimited.Error()}
 		}
 		if raccoonForbiddenResponse(resp.StatusCode, body) {
-			s.openaiGatewayService.disableRaccoonForbidden(ctx, attempt, "model_catalog")
 			return nil, &UpstreamModelSyncError{Kind: UpstreamModelSyncErrorUpstream, StatusCode: resp.StatusCode, Message: RaccoonForbiddenMessage}
 		}
 		if resp.StatusCode == http.StatusUnauthorized && !authRetried {

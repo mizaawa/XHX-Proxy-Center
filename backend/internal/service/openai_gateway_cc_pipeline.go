@@ -129,9 +129,10 @@ func (s *OpenAIGatewayService) failoverOpenAIUpstreamHTTPError(
 ) *UpstreamFailoverError {
 	shouldFailover := s.shouldFailoverOpenAIUpstreamResponse(account, resp.StatusCode, upstreamMsg, respBody)
 	raccoonRestricted := account.IsRaccoon() && raccoonoauth.IsClientRestriction(resp.StatusCode, respBody)
-	raccoonForbidden := account.IsRaccoon() && raccoonForbiddenResponse(resp.StatusCode, respBody)
+	raccoonForbidden := account.IsRaccoon() && resp.StatusCode == http.StatusForbidden
+	raccoonLimited := account.IsRaccoon() && raccoonoauth.IsTransientRateLimit(resp.StatusCode, resp.Header, respBody)
 	pointsExhausted := account.IsRaccoon() && account.Type == AccountTypeOAuth && raccoonoauth.IsInsufficientPoints(resp.StatusCode, respBody)
-	if raccoonRestricted || raccoonForbidden || pointsExhausted {
+	if raccoonRestricted || raccoonForbidden || raccoonLimited || pointsExhausted {
 		shouldFailover = true
 	}
 	tempUnscheduled := false
@@ -183,21 +184,34 @@ func (s *OpenAIGatewayService) failoverOpenAIUpstreamHTTPError(
 		}
 		shouldDisable = true
 	}
-	if raccoonForbidden {
-		s.disableRaccoonForbidden(ctx, account, "chat")
+	if raccoonLimited {
+		if _, err := s.cooldownRaccoonRateLimit(ctx, account, resp.Header); err != nil {
+			slog.Warn("raccoon_rate_limit_cooldown_failed", "account_id", account.ID)
+		}
 		shouldDisable = true
 	}
-	if account.Platform != PlatformGrok && !tempUnscheduled && !raccoonRestricted && !raccoonForbidden {
+	if account.Platform != PlatformGrok && !tempUnscheduled && !raccoonRestricted && !raccoonForbidden && !raccoonLimited {
 		shouldDisable = s.handleOpenAIAccountUpstreamError(ctx, account, resp.StatusCode, resp.Header, respBody, upstreamModel)
+	}
+	// Keep the wire status in Ops. Report throttling as 429 to the caller
+	// and avoid sending provider diagnostics back as an authorization error.
+	status := resp.StatusCode
+	if raccoonRestricted || raccoonLimited {
+		status, respBody, upstreamMsg = http.StatusTooManyRequests, nil, raccoonoauth.ErrRateLimited.Error()
+		if raccoonRestricted {
+			upstreamMsg = RaccoonRestrictionMessage
+		}
+	} else if raccoonForbidden {
+		respBody, upstreamMsg = nil, RaccoonForbiddenMessage
 	}
 	failure := s.newOpenAIAccountFailoverError(
 		account,
-		resp.StatusCode,
+		status,
 		resp.Header,
 		respBody,
 		upstreamMsg,
 		shouldDisable,
-		!shouldDisable && account.IsPoolMode() && (account.IsPoolModeRetryableStatus(resp.StatusCode) || isOpenAITransientProcessingError(resp.StatusCode, upstreamMsg, respBody)),
+		!raccoonForbidden && !shouldDisable && account.IsPoolMode() && (account.IsPoolModeRetryableStatus(resp.StatusCode) || isOpenAITransientProcessingError(resp.StatusCode, upstreamMsg, respBody)),
 	)
 	if raccoonRestricted {
 		failure.NextAccountAction = NextAccountStop
@@ -290,6 +304,9 @@ func (s *OpenAIGatewayService) sendCCUpstreamRequest(
 		account, bearerToken, err = s.raccoonDispatchCredential(ctx, account, "")
 		timing.credential = time.Since(started)
 		if err != nil {
+			if failure := raccoonCredentialFailure(err); failure != nil {
+				return nil, nil, failure
+			}
 			return nil, nil, err
 		}
 		// Selection may have waited for a slot on an obsolete scheduler snapshot.
@@ -446,12 +463,8 @@ func (s *OpenAIGatewayService) sendCCUpstreamRequest(
 						resp = synthesizeRaccoonAuthRejectedResponse(resp, secondBody)
 					}
 				}
-			} else if errors.Is(refreshErr, raccoonoauth.ErrAccountRestricted) {
-				// Credential refresh itself was restricted. It persisted the 429;
-				// don't reclassify the original 401 or switch to another account.
+			} else if failure := raccoonCredentialFailure(refreshErr); failure != nil {
 				_ = resp.Body.Close()
-				failure := s.newOpenAIAccountFailoverError(account, http.StatusTooManyRequests, nil, nil, RaccoonRestrictionMessage, true, false)
-				failure.NextAccountAction = NextAccountStop
 				return nil, nil, failure
 			} else if resp.StatusCode != http.StatusUnauthorized {
 				// HTTP 200 business rejection without a usable refresh is an auth

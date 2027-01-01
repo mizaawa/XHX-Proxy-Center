@@ -21,30 +21,18 @@ type raccoonRestrictionRepo struct {
 	before         func()
 	calls          int
 	err            error
-	forbiddenCalls int
-	forbiddenErr   error
+	transientCalls int
 }
 
-func (r *raccoonRestrictionRepo) SetRaccoonOAuthForbiddenIfUnchanged(_ context.Context, id int64, credentials map[string]any, proxy *int64, message string) (bool, error) {
-	r.forbiddenCalls++
-	if r.forbiddenErr != nil {
-		return false, r.forbiddenErr
+func (r *raccoonRestrictionRepo) SetRaccoonOAuthRateLimitIfUnchanged(_ context.Context, id int64, credentials map[string]any, proxy *int64, reset time.Time) (bool, error) {
+	r.transientCalls++
+	if r.err != nil {
+		return false, r.err
 	}
-	if id != r.account.ID || r.account.Type != AccountTypeOAuth || !r.account.IsRaccoon() {
+	if id != r.account.ID || !r.account.IsActive() || !r.account.Schedulable || !reflect.DeepEqual(r.account.Credentials, credentials) || !reflect.DeepEqual(r.account.ProxyID, proxy) {
 		return false, nil
 	}
-	if !reflect.DeepEqual(r.account.Credentials, credentials) || !reflect.DeepEqual(r.account.ProxyID, proxy) {
-		return false, nil
-	}
-	if r.account.Status != StatusActive && r.account.Status != StatusError {
-		return false, nil
-	}
-	if !r.account.Schedulable {
-		return false, nil
-	}
-	r.account.Status = StatusError
-	r.account.ErrorMessage = message
-	r.account.Schedulable = false
+	r.account.RateLimitResetAt = &reset
 	return true, nil
 }
 

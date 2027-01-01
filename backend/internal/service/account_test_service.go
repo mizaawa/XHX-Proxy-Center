@@ -2293,12 +2293,15 @@ func (s *AccountTestService) testOpenAIChatCompletionsConnection(
 				}
 				return s.sendErrorAndEnd(c, RaccoonRestrictionMessage)
 			}
-			if raccoonForbiddenResponse(resp.StatusCode, body) {
+			if raccoonoauth.IsTransientRateLimit(resp.StatusCode, resp.Header, body) {
 				if s.openaiGatewayService != nil {
-					s.openaiGatewayService.disableRaccoonForbidden(ctx, account, "account_test")
-				} else {
-					_, _ = disableRaccoonForbidden(ctx, s.accountRepo, account, "account_test")
+					if _, err := s.openaiGatewayService.cooldownRaccoonRateLimit(ctx, account, resp.Header); err != nil {
+						return s.sendErrorAndEnd(c, "Raccoon rate limited this request, failed to persist cooldown")
+					}
 				}
+				return s.sendErrorAndEnd(c, raccoonoauth.ErrRateLimited.Error())
+			}
+			if raccoonForbiddenResponse(resp.StatusCode, body) {
 				return s.sendErrorAndEnd(c, RaccoonForbiddenMessage)
 			}
 			return s.sendErrorAndEnd(c, fmt.Sprintf("Raccoon upstream HTTP %d", resp.StatusCode))

@@ -6,7 +6,6 @@ import (
 	"context"
 	"io"
 	"net/http"
-	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -15,27 +14,7 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-func (r *raccoonTaskAccountRepoStub) SetRaccoonOAuthForbiddenIfUnchanged(_ context.Context, id int64, credentials map[string]any, proxy *int64, message string) (bool, error) {
-	for i := range r.accounts {
-		account := &r.accounts[i]
-		if account.ID != id || !account.IsRaccoon() || account.Type != AccountTypeOAuth {
-			continue
-		}
-		if !reflect.DeepEqual(account.Credentials, credentials) || !reflect.DeepEqual(account.ProxyID, proxy) {
-			return false, nil
-		}
-		if !account.Schedulable || (account.Status != StatusActive && account.Status != StatusError) {
-			return false, nil
-		}
-		account.Status = StatusError
-		account.ErrorMessage = message
-		account.Schedulable = false
-		return true, nil
-	}
-	return false, nil
-}
-
-func TestRaccoonUsage403DisablesScheduling(t *testing.T) {
+func TestRaccoonUsage403KeepsAccountActive(t *testing.T) {
 	for _, mode := range []string{"balance", "bills"} {
 		t.Run(mode, func(t *testing.T) {
 			a := raccoonTestAccount()
@@ -56,11 +35,10 @@ func TestRaccoonUsage403DisablesScheduling(t *testing.T) {
 			require.NoError(t, err)
 			require.Equal(t, "forbidden", info.ErrorCode)
 			require.NotContains(t, info.Error, "private")
-			require.Equal(t, 1, repo.forbiddenCalls)
-			require.Equal(t, StatusError, repo.account.Status)
-			require.False(t, repo.account.Schedulable)
-			require.Equal(t, RaccoonForbiddenMessage, repo.account.ErrorMessage)
-			require.False(t, repo.account.IsSchedulable())
+			require.Equal(t, StatusActive, repo.account.Status)
+			require.True(t, repo.account.Schedulable)
+			require.Empty(t, repo.account.ErrorMessage)
+			require.True(t, repo.account.IsSchedulable())
 			if mode == "balance" {
 				require.Nil(t, info.RaccoonPoints)
 			} else {
@@ -69,17 +47,12 @@ func TestRaccoonUsage403DisablesScheduling(t *testing.T) {
 				require.Nil(t, info.RaccoonPoints.UsedPoints)
 				require.False(t, info.RaccoonPoints.UsageComplete)
 			}
-			requests := len(upstream.requests)
-			again, err := svc.GetUsageForAccount(context.Background(), a, true)
-			require.NoError(t, err)
-			require.Equal(t, "forbidden", again.ErrorCode)
-			require.Len(t, upstream.requests, requests, "a disabled account must not query upstream again")
-			require.Equal(t, 1, repo.forbiddenCalls)
+
 		})
 	}
 }
 
-func TestRaccoon403DisablesSchedulingAcrossIngresses(t *testing.T) {
+func TestRaccoon403KeepsAccountActiveAcrossIngresses(t *testing.T) {
 	for _, ingress := range routingMatrixIngresses() {
 		for _, stream := range []bool{false, true} {
 			name := ingress.name + "/json"
@@ -100,10 +73,9 @@ func TestRaccoon403DisablesSchedulingAcrossIngresses(t *testing.T) {
 				require.ErrorAs(t, err, &failure)
 				require.False(t, failure.RetryableOnSameAccount)
 				require.True(t, failure.ShouldRetryNextAccount())
-				require.Equal(t, 1, repo.forbiddenCalls)
-				require.Equal(t, StatusError, repo.account.Status)
-				require.False(t, repo.account.Schedulable)
-				require.Equal(t, RaccoonForbiddenMessage, repo.account.ErrorMessage)
+				require.Equal(t, StatusActive, repo.account.Status)
+				require.True(t, repo.account.Schedulable)
+				require.Empty(t, repo.account.ErrorMessage)
 				require.NotContains(t, repo.account.ErrorMessage, "private")
 				require.Len(t, upstream.requests, 1)
 			})
@@ -111,43 +83,7 @@ func TestRaccoon403DisablesSchedulingAcrossIngresses(t *testing.T) {
 	}
 }
 
-func TestRaccoonForbiddenCASOnlyDisablesExactGeneration(t *testing.T) {
-	t.Run("new login", func(t *testing.T) {
-		a := raccoonTestAccount()
-		attempted := snapshotOAuthRefreshAccount(a)
-		repo := &raccoonRestrictionRepo{refreshAPIAccountRepo: refreshAPIAccountRepo{account: a}}
-		repo.account.Credentials = map[string]any{"access_token": "new-login", "office_identity": "personal"}
-		applied, err := disableRaccoonForbidden(context.Background(), repo, attempted, "test")
-		require.NoError(t, err)
-		require.False(t, applied)
-		require.Equal(t, StatusActive, repo.account.Status)
-		require.True(t, repo.account.Schedulable)
-	})
-	t.Run("new proxy", func(t *testing.T) {
-		a := raccoonTestAccount()
-		attempted := snapshotOAuthRefreshAccount(a)
-		repo := &raccoonRestrictionRepo{refreshAPIAccountRepo: refreshAPIAccountRepo{account: a}}
-		id := int64(77)
-		repo.account.ProxyID = &id
-		applied, err := disableRaccoonForbidden(context.Background(), repo, attempted, "test")
-		require.NoError(t, err)
-		require.False(t, applied)
-		require.Equal(t, StatusActive, repo.account.Status)
-		require.True(t, repo.account.Schedulable)
-	})
-	t.Run("error account with scheduling re-enabled", func(t *testing.T) {
-		a := raccoonTestAccount()
-		a.Status = StatusError
-		a.ErrorMessage = "previous error"
-		a.Schedulable = true
-		repo := &raccoonRestrictionRepo{refreshAPIAccountRepo: refreshAPIAccountRepo{account: a}}
-		applied, err := disableRaccoonForbidden(context.Background(), repo, snapshotOAuthRefreshAccount(a), "test")
-		require.NoError(t, err)
-		require.True(t, applied)
-		require.Equal(t, StatusError, repo.account.Status)
-		require.False(t, repo.account.Schedulable)
-		require.Equal(t, RaccoonForbiddenMessage, repo.account.ErrorMessage)
-	})
+func TestRaccoonForbiddenClassification(t *testing.T) {
 	t.Run("cloudflare 1010 is not account permission denial", func(t *testing.T) {
 		body := []byte(`{"cloudflare_error":true,"code":1010}`)
 		require.False(t, raccoonForbiddenResponse(http.StatusForbidden, body))
@@ -157,7 +93,7 @@ func TestRaccoonForbiddenCASOnlyDisablesExactGeneration(t *testing.T) {
 	})
 }
 
-func TestRaccoonImage403DisablesSchedulingBeforeBusinessError(t *testing.T) {
+func TestRaccoonImage403KeepsAccountActive(t *testing.T) {
 	for _, body := range []string{
 		`{"error":{"code":"forbidden","message":"private-upstream-detail"}}`,
 		`{"code":403,"message":"private-upstream-detail"}`,
@@ -178,17 +114,16 @@ func TestRaccoonImage403DisablesSchedulingBeforeBusinessError(t *testing.T) {
 			require.ErrorAs(t, err, &failure)
 			require.Equal(t, http.StatusForbidden, failure.StatusCode)
 			require.False(t, failure.RetryableOnSameAccount)
-			require.Equal(t, 1, repo.forbiddenCalls)
-			require.Equal(t, StatusError, repo.account.Status)
-			require.False(t, repo.account.Schedulable)
-			require.Equal(t, RaccoonForbiddenMessage, repo.account.ErrorMessage)
+			require.Equal(t, StatusActive, repo.account.Status)
+			require.True(t, repo.account.Schedulable)
+			require.Empty(t, repo.account.ErrorMessage)
 			require.NotContains(t, repo.account.ErrorMessage, "private")
 			require.Len(t, upstream.requests, 1)
 		})
 	}
 }
 
-func TestRaccoonModelCatalog403DisablesScheduling(t *testing.T) {
+func TestRaccoonModelCatalog403KeepsAccountActive(t *testing.T) {
 	a := raccoonTestAccount()
 	repo := &raccoonRestrictionRepo{refreshAPIAccountRepo: refreshAPIAccountRepo{account: a}}
 	upstream := &httpUpstreamRecorder{resp: raccoonBalanceResponse(http.StatusForbidden, `{"message":"private-upstream-detail"}`)}
@@ -204,16 +139,13 @@ func TestRaccoonModelCatalog403DisablesScheduling(t *testing.T) {
 	require.ErrorAs(t, err, &syncErr)
 	require.Equal(t, http.StatusForbidden, syncErr.StatusCode)
 	require.NotContains(t, syncErr.SafeMessage(), "private")
-	require.Equal(t, 1, repo.forbiddenCalls)
-	require.Equal(t, StatusError, repo.account.Status)
-	require.False(t, repo.account.Schedulable)
-	require.Equal(t, RaccoonForbiddenMessage, repo.account.ErrorMessage)
-	_, err = svc.SyncUpstreamModelCatalog(context.Background(), a)
-	require.Error(t, err)
-	require.Len(t, upstream.requests, 1)
+	require.Equal(t, StatusActive, repo.account.Status)
+	require.True(t, repo.account.Schedulable)
+	require.Empty(t, repo.account.ErrorMessage)
+
 }
 
-func TestRaccoonAdminTest403DisablesScheduling(t *testing.T) {
+func TestRaccoonAdminTest403KeepsAccountActive(t *testing.T) {
 	a := raccoonTestAccount()
 	repo := &raccoonRestrictionRepo{refreshAPIAccountRepo: refreshAPIAccountRepo{account: a}}
 	upstream := &httpUpstreamRecorder{resp: raccoonBalanceResponse(http.StatusForbidden, `{"message":"private-upstream-detail"}`)}
@@ -226,10 +158,9 @@ func TestRaccoonAdminTest403DisablesScheduling(t *testing.T) {
 	require.Error(t, err)
 	require.NotContains(t, err.Error(), "private")
 	require.Len(t, upstream.requests, 1)
-	require.Equal(t, 1, repo.forbiddenCalls)
-	require.Equal(t, StatusError, repo.account.Status)
-	require.False(t, repo.account.Schedulable)
-	require.Equal(t, RaccoonForbiddenMessage, repo.account.ErrorMessage)
+	require.Equal(t, StatusActive, repo.account.Status)
+	require.True(t, repo.account.Schedulable)
+	require.Empty(t, repo.account.ErrorMessage)
 }
 
 func TestRaccoonCheckinClient403MapsToForbiddenSentinel(t *testing.T) {
@@ -249,7 +180,7 @@ func TestRaccoonCheckinClient403MapsToForbiddenSentinel(t *testing.T) {
 	require.NotContains(t, err.Error(), "private")
 }
 
-func TestRaccoonCheckin403DisablesScheduling(t *testing.T) {
+func TestRaccoonCheckin403KeepsAccountActive(t *testing.T) {
 	upstream := &raccoonCheckinMockUpstream{chatStatus: http.StatusForbidden, chatBody: `{"message":"private-upstream-detail"}`}
 	accountRepo := &raccoonTaskAccountRepoStub{accounts: []Account{newTestRaccoonAccount(1, "acc-one")}}
 	gateway := &OpenAIGatewayService{httpUpstream: upstream, accountRepo: accountRepo}
@@ -259,11 +190,11 @@ func TestRaccoonCheckin403DisablesScheduling(t *testing.T) {
 	status, message, _, _ := svc.processAccount(context.Background(), account, "2026-12-20")
 	require.Equal(t, RaccoonTaskItemStatusFailed, status)
 	require.Contains(t, message, "403")
-	require.Contains(t, message, "已关闭账号调度")
+	require.NotContains(t, message, "已关闭账号调度")
 	require.NotContains(t, message, "private")
-	require.Equal(t, StatusError, accountRepo.accounts[0].Status)
-	require.False(t, accountRepo.accounts[0].Schedulable)
-	require.Equal(t, RaccoonForbiddenMessage, accountRepo.accounts[0].ErrorMessage)
+	require.Equal(t, StatusActive, accountRepo.accounts[0].Status)
+	require.True(t, accountRepo.accounts[0].Schedulable)
+	require.Empty(t, accountRepo.accounts[0].ErrorMessage)
 }
 
 func TestRaccoonCheckinClientCloudflare1010IsNotForbidden(t *testing.T) {
@@ -297,9 +228,8 @@ func TestRaccoonCheckinCredentialRefresh403ReturnsForbidden(t *testing.T) {
 	require.Error(t, err)
 	require.True(t, raccoonStatusForbidden(err))
 	require.NotContains(t, err.Error(), "private")
-	require.GreaterOrEqual(t, repo.forbiddenCalls, 1)
-	require.Equal(t, StatusError, repo.account.Status)
-	require.False(t, repo.account.Schedulable)
+	require.Equal(t, StatusActive, repo.account.Status)
+	require.True(t, repo.account.Schedulable)
 }
 
 func TestRaccoonAdminTestDispatch403UsesSafeMessage(t *testing.T) {
@@ -316,12 +246,11 @@ func TestRaccoonAdminTestDispatch403UsesSafeMessage(t *testing.T) {
 	require.Error(t, err)
 	require.NotContains(t, err.Error(), "private")
 	require.NotContains(t, err.Error(), "persist Raccoon forbidden state")
-	require.GreaterOrEqual(t, repo.forbiddenCalls, 1)
-	require.Equal(t, StatusError, repo.account.Status)
-	require.False(t, repo.account.Schedulable)
+	require.Equal(t, StatusActive, repo.account.Status)
+	require.True(t, repo.account.Schedulable)
 }
 
-func TestRaccoonRefresh403DisablesScheduling(t *testing.T) {
+func TestRaccoonRefresh403KeepsAccountActive(t *testing.T) {
 	a := raccoonTestAccount()
 	a.Credentials["raccoon_validation_pending"] = true
 	repo := &raccoonRestrictionRepo{refreshAPIAccountRepo: refreshAPIAccountRepo{account: a}}
@@ -330,27 +259,25 @@ func TestRaccoonRefresh403DisablesScheduling(t *testing.T) {
 	_, err := gateway.getRaccoonAccessToken(context.Background(), a, "")
 	require.Error(t, err)
 	require.NotContains(t, err.Error(), "private")
-	require.GreaterOrEqual(t, repo.forbiddenCalls, 1)
-	require.Equal(t, StatusError, repo.account.Status)
-	require.False(t, repo.account.Schedulable)
-	require.Equal(t, RaccoonForbiddenMessage, repo.account.ErrorMessage)
+	require.Equal(t, StatusActive, repo.account.Status)
+	require.True(t, repo.account.Schedulable)
+	require.Empty(t, repo.account.ErrorMessage)
 	require.Len(t, upstream.requests, 1)
 	_, err = gateway.getRaccoonAccessToken(context.Background(), a, "")
 	require.Error(t, err)
 	require.Len(t, upstream.requests, 1)
 }
 
-func TestRateLimitHandleRaccoon403UsesSafeCAS(t *testing.T) {
+func TestRateLimitHandleRaccoon403KeepsAccountActive(t *testing.T) {
 	t.Run("forbidden", func(t *testing.T) {
 		a := raccoonTestAccount()
 		repo := &raccoonRestrictionRepo{refreshAPIAccountRepo: refreshAPIAccountRepo{account: a}}
 		svc := &RateLimitService{accountRepo: repo}
 		disabled := svc.HandleUpstreamError(context.Background(), a, http.StatusForbidden, make(http.Header), []byte(`{"message":"private-upstream-detail"}`))
-		require.True(t, disabled)
-		require.Equal(t, 1, repo.forbiddenCalls)
-		require.Equal(t, StatusError, repo.account.Status)
-		require.False(t, repo.account.Schedulable)
-		require.Equal(t, RaccoonForbiddenMessage, repo.account.ErrorMessage)
+		require.False(t, disabled)
+		require.Equal(t, StatusActive, repo.account.Status)
+		require.True(t, repo.account.Schedulable)
+		require.Empty(t, repo.account.ErrorMessage)
 		require.NotContains(t, repo.account.ErrorMessage, "private")
 	})
 	t.Run("cloudflare 1010", func(t *testing.T) {
@@ -359,8 +286,137 @@ func TestRateLimitHandleRaccoon403UsesSafeCAS(t *testing.T) {
 		svc := &RateLimitService{accountRepo: repo}
 		disabled := svc.HandleUpstreamError(context.Background(), a, http.StatusForbidden, make(http.Header), []byte(`{"cloudflare_error":true,"code":1010}`))
 		require.False(t, disabled)
-		require.Zero(t, repo.forbiddenCalls)
 		require.Equal(t, StatusActive, repo.account.Status)
 		require.True(t, repo.account.Schedulable)
 	})
+}
+
+func TestRaccoon403CooldownAcrossIngresses(t *testing.T) {
+	for _, ingress := range routingMatrixIngresses() {
+		for _, tc := range []struct {
+			name, body string
+			verify     bool
+		}{
+			{"restricted", `{"code":"200109"}`, true},
+			{"transient", `{"error":{"type":"rate_limit_error","code":200001}}`, false},
+			{"retry-after", `{"message":"private"}`, false},
+		} {
+			t.Run(ingress.name+"/"+tc.name, func(t *testing.T) {
+				a := raccoonTestAccount()
+				repo := &raccoonRestrictionRepo{refreshAPIAccountRepo: refreshAPIAccountRepo{account: a}}
+				resp := raccoonBalanceResponse(403, tc.body)
+				resp.Header.Set("Retry-After", "91")
+				up := &httpUpstreamRecorder{resp: resp}
+				svc := &OpenAIGatewayService{cfg: rawChatCompletionsTestConfig(), accountRepo: repo, httpUpstream: up}
+				body := routingMatrixCase{ingress: ingress, model: RaccoonDefaultModel}.body()
+				selected := snapshotOAuthRefreshAccount(a)
+				err := ingress.forward(svc, adaptiveProtocolTestContext(ingress.path, body), selected, body)
+				var failure *UpstreamFailoverError
+				require.ErrorAs(t, err, &failure)
+				require.Equal(t, 429, failure.StatusCode)
+				require.False(t, failure.RetryableOnSameAccount)
+				if tc.verify {
+					require.False(t, failure.ShouldRetryNextAccount())
+				}
+				require.Equal(t, 1, repo.calls+repo.transientCalls)
+				require.Equal(t, tc.verify, raccoonRestrictionPending(a))
+				require.True(t, a.Schedulable)
+				require.True(t, a.IsActive())
+				require.Empty(t, a.ErrorMessage)
+				require.False(t, a.IsSchedulable())
+				require.WithinDuration(t, time.Now().Add(91*time.Second), *a.RateLimitResetAt, 2*time.Second)
+				_, _, err = svc.raccoonDispatchCredential(context.Background(), selected, "")
+				require.Error(t, err)
+				require.Len(t, up.requests, 1)
+				past := time.Now().Add(-time.Second)
+				a.RateLimitResetAt = &past
+				require.Equal(t, !tc.verify, a.IsSchedulable())
+			})
+		}
+	}
+}
+
+func TestRaccoonTransient403RespectsGatewaySettings(t *testing.T) {
+	for _, tc := range []struct {
+		name, policy, header string
+		wait                 time.Duration
+	}{
+		{"configured", `{"enabled":true,"cooldown_seconds":73}`, "", 73 * time.Second},
+		{"no fallback", `{"enabled":false}`, "", 0},
+		{"server delay", `{"enabled":false}`, "52", 52 * time.Second},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			a := raccoonTestAccount()
+			repo := &raccoonRestrictionRepo{refreshAPIAccountRepo: refreshAPIAccountRepo{account: a}}
+			settings := newMockSettingRepo()
+			settings.data[SettingKeyRateLimit429CooldownSettings] = tc.policy
+			limits := &RateLimitService{accountRepo: repo, settingService: &SettingService{settingRepo: settings}}
+			changed := limits.HandleUpstreamError(context.Background(), a, 403, http.Header{"Retry-After": {tc.header}}, []byte(`{"error":{"type":"rate_limit_error"}}`))
+			require.Equal(t, tc.wait > 0, changed)
+			require.True(t, a.Schedulable)
+			require.False(t, raccoonRestrictionPending(a))
+			if tc.wait > 0 {
+				require.WithinDuration(t, time.Now().Add(tc.wait), *a.RateLimitResetAt, time.Second)
+			} else {
+				require.Nil(t, a.RateLimitResetAt)
+			}
+		})
+	}
+}
+
+func TestRaccoonOAuth403Cooldown(t *testing.T) {
+	for _, tc := range []struct {
+		body   string
+		target error
+	}{
+		{`{"error":{"code":"200109"}}`, raccoonoauth.ErrAccountRestricted},
+		{`{"error":{"code":"rate_limit_exceeded"}}`, raccoonoauth.ErrRateLimited},
+	} {
+		a := raccoonTestAccount()
+		a.Credentials["raccoon_validation_pending"] = true
+		repo := &raccoonRestrictionRepo{refreshAPIAccountRepo: refreshAPIAccountRepo{account: a}}
+		resp := raccoonBalanceResponse(403, tc.body)
+		resp.Header.Set("Retry-After", "87")
+		up := &httpUpstreamRecorder{resp: resp}
+		gateway := &OpenAIGatewayService{accountRepo: repo, httpUpstream: up}
+		_, err := gateway.getRaccoonAccessToken(context.Background(), a, "")
+		require.ErrorIs(t, err, tc.target)
+		require.False(t, raccoonStatusForbidden(err))
+		require.True(t, a.IsActive())
+		require.True(t, a.Schedulable)
+		require.WithinDuration(t, time.Now().Add(87*time.Second), *a.RateLimitResetAt, 2*time.Second)
+		require.Equal(t, 1, repo.calls+repo.transientCalls)
+	}
+}
+
+func TestRaccoonRefreshDenialSupersedesOriginal401(t *testing.T) {
+	for _, tc := range []struct {
+		name, body     string
+		status, writes int
+	}{
+		{"transient", `{"error":{"type":"rate_limit_error"}}`, 429, 1},
+		{"restricted", `{"code":200109}`, 429, 1},
+		{"endpoint denial", `{"message":"private"}`, 403, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			a := raccoonTestAccount()
+			a.Credentials = map[string]any{"access_token": raccoonTestToken(false, 3600), "refresh_token": "first-grant"}
+			repo := &raccoonRestrictionRepo{refreshAPIAccountRepo: refreshAPIAccountRepo{account: a}}
+			up := &httpUpstreamSequenceRecorder{responses: []*http.Response{raccoonBalanceResponse(401, `{}`), raccoonBalanceResponse(403, tc.body)}}
+			svc := &OpenAIGatewayService{cfg: rawChatCompletionsTestConfig(), accountRepo: repo, httpUpstream: up}
+			body := []byte(`{"model":"fixture","messages":[{"role":"user","content":"fixture"}]}`)
+			c := adaptiveProtocolTestContext("/v1/chat/completions", body)
+			resp, _, err := svc.sendCCUpstreamRequest(context.Background(), c, snapshotOAuthRefreshAccount(a), RaccoonChatURL, body, false, "", "", "")
+			require.Nil(t, resp)
+			var failure *UpstreamFailoverError
+			require.ErrorAs(t, err, &failure)
+			require.Equal(t, tc.status, failure.StatusCode)
+			require.False(t, failure.RetryableOnSameAccount)
+			require.Equal(t, tc.name != "restricted", failure.ShouldRetryNextAccount())
+			require.Equal(t, tc.writes, repo.calls+repo.transientCalls)
+			require.True(t, a.IsActive())
+			require.True(t, a.Schedulable)
+			require.Len(t, up.reqs, 2)
+		})
+	}
 }

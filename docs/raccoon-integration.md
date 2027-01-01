@@ -29,7 +29,7 @@
 - IAM：解析 issuer/sub/exp 只用于格式和过期判断，不代表已验证签名；实际会话由官方服务校验。没有 refresh token 不能调用 legacy 刷新。
 - 轮换结果比较原凭证和代理后条件更新，并写 scheduler outbox。若 legacy 已迁移 IAM 而后续校验失败，保留新凭证为待校验，不能再使用已消费的旧 grant。
 - 请求内、后台和管理员刷新复用 OAuthRefreshAPI；429 尊重 Retry-After，并按凭证版本冷却。账号、组织或代理改变时防止旧请求使用新的身份。
-- HTTP 429 且结构化业务码 `200109` 表示上游对异常/非官方客户端的账号限制，不是普通瞬时限流。请求停止同账号重试和换账号重试；按实际发送的凭证和代理进入 429 冷却并通知调度器，验证恢复后才重新调度。
+- HTTP 403 或 429 且结构化业务码 `200109` 表示上游对异常/非官方客户端的账号限制，不是普通瞬时限流。请求停止同账号重试和换账号重试；按实际发送的凭证和代理进入 429 冷却并通知调度器，验证恢复后才重新调度。
 - 原客户端文件只读，不写入仓库、构建产物或公开日志。不制造验证码、服务端 token、设备证明，也不换指纹规避额度。
 
 ## 协议和附件边界
@@ -66,7 +66,7 @@ go test -tags unit -count=1 ./internal/service -run 'TestRaccoon|TestFrontendBui
 
 多行文件只在浏览器内存中解析，必须明确选中一条后才能保存；不会自动轮询、批量创建或上传整份文件。导入只保留原生认证字段，不把密码和交付元数据发送给服务端。关闭表单、切换导入方式或读取新文件时清除旧输入，文件读取失败不会继续使用旧凭证。
 
-小浣熊返回 HTTP 429 且错误码为 `200109` 时，结束本次请求，不重试或切换账号。调度暂停但不写永久错误；优先遵守 `Retry-After`，缺失时使用后台「429 默认回避」设置。冷却到期只允许验证同一凭证，验证通过才重新调度；验证再次被限流则重新冷却。后台凭证刷新或到期后的管理员刷新都可完成验证，无需发送合成聊天请求。关闭默认回避仅取消本地兜底延迟，不会跳过上游等待时间或验证。升级会将带有旧版完整自动隔离原因的账号转为待验证，不会批量恢复其他错误账号。
+小浣熊返回 HTTP 403 或 429 且错误码为 `200109` 时，结束本次请求，不重试或切换账号。调度暂停但不写永久错误；优先遵守 `Retry-After`，缺失时使用后台「429 默认回避」设置。冷却到期只允许验证同一凭证，验证通过才重新调度；验证再次被限流则重新冷却。后台凭证刷新或到期后的管理员刷新都可完成验证，无需发送合成聊天请求。关闭默认回避仅取消本地兜底延迟，不会跳过上游等待时间或验证。升级会将带有旧版完整自动隔离原因的账号转为待验证，不会批量恢复其他错误账号。
 
 真实验收必须分别记录 Chat Completions、Responses、Anthropic Messages 的流式与非流式结果，以及工具调用和附件能力。一个模型或账号通过不代表所有模型都有图片、PDF 或工具权限；服务器返回 200 也不能代替内容和终止事件校验。
 
@@ -129,17 +129,13 @@ cursor start/end timestamps are displayed without exposing owner IDs. Cursor pag
 bounded to 50 pages and 20 seconds; incomplete/error histories keep the valid balance
 but do not invent a percentage. Buckets are not summed because chargeability may differ. Owner IDs and raw upstream errors are never forwarded.
 
-**HTTP 403 handling.** Any explicit upstream 403 (except Cloudflare bot-block 1010) on an
-authenticated Raccoon request immediately closes the account's scheduling toggle: status
-`error`, `schedulable=false`, and a fixed safe `Raccoon upstream denied access (HTTP 403);
-scheduling disabled.` message. The update is a conditional SQL transaction over the exact
-attempted credentials (transient `raccoon_200109_pending` excluded) and proxy, writes a
-`scheduler_outbox` account-changed event and syncs the scheduler snapshot immediately. A
-newer login, rotated credentials, or changed proxy is never disabled by a stale 403. This
-covers points balance/bills, chat/responses/messages, image generation/edits (including
-JSON business-error bodies on HTTP 403), model catalog sync, admin account test, all
-authenticated check-in calls, and OAuth refresh/validation. Cloudflare edge bot blocks and
-200109 restriction cooldowns keep their existing separate handling.
+**HTTP 403 handling (v0.2.59).** A denial on a single endpoint leaves the account's
+manual scheduling setting unchanged. HTTP 403 and 429 can both carry a structured
+`200109` restriction. An ordinary throttle expires automatically after `Retry-After`
+or the configured 429 fallback. A `200109` restriction also requires a successful
+validation of the same login. Points exhaustion on inference uses the points cooldown.
+Cloudflare 1010 remains a request failure. Cooldown updates compare the credential
+generation and proxy and invalidate the scheduler snapshot.
 
 Successful snapshots are retained in-process and refreshed every five minutes.
 Concurrent refreshes are coalesced per account/identity; manual refresh bypasses successful entries. Failures have a one-minute backoff,
@@ -454,3 +450,10 @@ Chat 的停止帧和 `[DONE]` 前的 `choices: []` 用量帧兼容两种客户�
 - 验证命令：后端 `go test -tags=unit ./... -count=1` 全通过、`go vet ./...`、限定包 `golangci-lint` 0 issues；前端 vitest 全量 3404 passed / 1 skipped、`vue-tsc -b`、`vite build`、eslint 与 i18n 检查通过；`gofmt` 与 `git diff --check` 通过。
 
 **回滚。** 本版本无数据库结构迁移，回滚可直接部署 v0.2.57 二进制（提交 `dc26b53`）。回滚后不会自动恢复已被 403 置为 `error` 且 `schedulable=false` 的账号，需在确认上游权限恢复后由管理员重新启用或重新登录；这是有意的安全状态保留。前端旧静态资源随二进制嵌入，回滚二进制即可同时回滚界面。
+
+## v0.2.59 小浣熊限流与账号调度恢复
+
+- HTTP 403 仅说明本次访问被拒绝。积分、账单、目录、签到、连接测试、OAuth 和推理都不再据此关闭账号开关。账单失败仍保留已读到的余额。
+- HTTP 403 或 429 返回顶层 `code` 或 `error.code` 为 `200109`（数字或字符串）时，本次请求立即停止。冷却结束后，原凭证验证通过才恢复。推理的 `1000007` 仍走积分不足处理。
+- 普通 429、403 携带结构化限流信息或有效 `Retry-After` 时，优先遵守上游等待时间，缺失时使用网关的“429 默认回避”。到期自动恢复。关闭默认回避仍会遵守上游指定的等待时间。
+- 升级时迁移 `256` 将匹配 v0.2.58 自动 403 错误全文且关闭调度的小浣熊 OAuth 账号转入待验证状态。旧版未记录拒绝原因，无法逐个还原历史分类。复检前不会分配推理请求。已删除、自动暂停且已到期、其他错误和单独手动停调的账号不处理。请保留后台凭证刷新，或在冷却到期后进行管理员刷新。

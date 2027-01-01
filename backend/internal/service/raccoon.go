@@ -102,7 +102,7 @@ func (r *RaccoonTokenRefresher) CacheKey(a *Account) string {
 	return fmt.Sprintf("raccoon:oauth:%d", a.ID)
 }
 func (r *RaccoonTokenRefresher) CanRefresh(a *Account) bool {
-	if !a.IsRaccoon() || a.Type != AccountTypeOAuth || (raccoonRestrictionPending(a) && (!a.Schedulable || a.IsRateLimited())) {
+	if !a.IsRaccoon() || a.Type != AccountTypeOAuth || a.IsRateLimited() || (raccoonRestrictionPending(a) && !a.Schedulable) {
 		return false
 	}
 	c, err := raccoonoauth.ParseCredentials(a.GetCredential("access_token"), a.GetCredential("refresh_token"), time.Unix(0, 0))
@@ -127,7 +127,6 @@ func (r *RaccoonTokenRefresher) Refresh(ctx context.Context, a *Account) (map[st
 	expiredLegacy := raccoonRestrictionPending(a) && !c.IAM && c.RefreshToken != "" && !c.ExpiresAt.IsZero() && !c.ExpiresAt.After(time.Now())
 	if raccoonValidationPending(a) && !expiredLegacy {
 		if err := raccoonoauth.ValidateCredentials(ctx, client, *c); err != nil {
-			r.disableForbidden(ctx, a, err)
 			return nil, err
 		}
 		out := shallowCopyMap(a.Credentials)
@@ -137,7 +136,6 @@ func (r *RaccoonTokenRefresher) Refresh(ctx context.Context, a *Account) (map[st
 	}
 	next, err := raccoonoauth.RefreshCredentials(ctx, client, *c)
 	if next == nil {
-		r.disableForbidden(ctx, a, err)
 		return nil, err
 	}
 	if expiredLegacy && err == nil && !next.IAM {
@@ -161,13 +159,6 @@ func (r *RaccoonTokenRefresher) Refresh(ctx context.Context, a *Account) (map[st
 		out["expires_at"] = next.ExpiresAt.Format(time.RFC3339)
 	}
 	return out, err
-}
-
-func (r *RaccoonTokenRefresher) disableForbidden(ctx context.Context, a *Account, err error) {
-	if r == nil || r.gateway == nil || !raccoonStatusForbidden(err) {
-		return
-	}
-	r.gateway.disableRaccoonForbidden(ctx, a, "credential_refresh")
 }
 
 type RaccoonOAuthRefreshSuccessRepository interface {
@@ -219,8 +210,11 @@ func (s *OpenAIGatewayService) raccoonDispatchCredential(ctx context.Context, ac
 			return nil, "", errors.New("raccoon proxy changed; retry account selection")
 		}
 	}
-	if raccoonRestrictionPending(current) && current.IsRateLimited() {
-		return nil, "", raccoonoauth.ErrAccountRestricted
+	if current.IsRateLimited() {
+		if raccoonRestrictionPending(current) {
+			return nil, "", raccoonoauth.ErrAccountRestricted
+		}
+		return nil, "", raccoonoauth.ErrRateLimited
 	}
 	c, err := raccoonoauth.ParseCredentials(current.GetCredential("access_token"), current.GetCredential("refresh_token"), time.Unix(0, 0))
 	if err != nil {
@@ -251,9 +245,6 @@ func (s *OpenAIGatewayService) raccoonDispatchCredential(ctx context.Context, ac
 	// double-check. Raccoon adds an exact-credential CAS + scheduler outbox save.
 	result, err := s.raccoonRefreshAPI.RefreshIfNeeded(withOAuthRefreshRequestPath(ctx), current, &RaccoonTokenRefresher{upstream: s.httpUpstream, rejected: rejected, gateway: s}, 5*time.Minute)
 	if err != nil {
-		if raccoonStatusForbidden(err) {
-			s.disableRaccoonForbidden(ctx, current, "credential_refresh")
-		}
 		return nil, "", err
 	}
 	if result.LockHeld {
@@ -264,6 +255,9 @@ func (s *OpenAIGatewayService) raccoonDispatchCredential(ctx context.Context, ac
 	}
 	if raccoonRestrictionPending(result.Account) {
 		return nil, "", raccoonoauth.ErrAccountRestricted
+	}
+	if result.Account.IsRateLimited() {
+		return nil, "", raccoonoauth.ErrRateLimited
 	}
 	if !raccoonSameSelection(selected, result.Account) {
 		return nil, "", errors.New("raccoon proxy changed during refresh")
@@ -407,25 +401,51 @@ type RaccoonOAuthRestrictionRepository interface {
 	SetRaccoonOAuthRestrictionIfUnchanged(context.Context, int64, map[string]any, *int64, time.Time) (bool, error)
 }
 
+type RaccoonOAuthRateLimitRepository interface {
+	SetRaccoonOAuthRateLimitIfUnchanged(context.Context, int64, map[string]any, *int64, time.Time) (bool, error)
+}
+
 func (s *OpenAIGatewayService) cooldownRaccoonRestriction(ctx context.Context, attempted *Account, headers http.Header) (bool, error) {
-	repo, ok := s.accountRepo.(RaccoonOAuthRestrictionRepository)
-	if !ok {
-		return false, errors.New("raccoon restriction CAS repository unavailable")
-	}
+	return s.cooldownRaccoon(ctx, attempted, headers, true)
+}
+
+func (s *OpenAIGatewayService) cooldownRaccoonRateLimit(ctx context.Context, attempted *Account, headers http.Header) (bool, error) {
+	return s.cooldownRaccoon(ctx, attempted, headers, false)
+}
+
+func (s *OpenAIGatewayService) cooldownRaccoon(ctx context.Context, attempted *Account, headers http.Header, verify bool) (bool, error) {
 	stateCtx, cancel := openAIAccountStateContext(ctx)
 	defer cancel()
 	now := time.Now()
 	reset := now
+	limits := s.rateLimitService
+	if limits == nil {
+		limits = &RateLimitService{settingService: s.settingService}
+	}
 	if at := parseRetryAfterResetTime(headers, now); at != nil && at.After(now) {
 		reset = *at
-	} else {
-		limits := s.rateLimitService
-		if limits == nil {
-			limits = &RateLimitService{settingService: s.settingService}
-		}
-		if wait, enabled := limits.get429FallbackCooldown(stateCtx, attempted); enabled {
-			reset = now.Add(wait)
-		}
+	} else if wait, enabled := limits.get429FallbackCooldown(stateCtx, attempted); enabled {
+		reset = now.Add(wait)
+	} else if !verify {
+		return false, nil
 	}
-	return repo.SetRaccoonOAuthRestrictionIfUnchanged(stateCtx, attempted.ID, attempted.Credentials, attempted.ProxyID, reset)
+	var applied bool
+	var err error
+	if verify {
+		repo, ok := s.accountRepo.(RaccoonOAuthRestrictionRepository)
+		if !ok {
+			return false, errors.New("raccoon restriction CAS repository unavailable")
+		}
+		applied, err = repo.SetRaccoonOAuthRestrictionIfUnchanged(stateCtx, attempted.ID, attempted.Credentials, attempted.ProxyID, reset)
+	} else {
+		repo, ok := s.accountRepo.(RaccoonOAuthRateLimitRepository)
+		if !ok {
+			return false, errors.New("raccoon rate limit CAS repository unavailable")
+		}
+		applied, err = repo.SetRaccoonOAuthRateLimitIfUnchanged(stateCtx, attempted.ID, attempted.Credentials, attempted.ProxyID, reset)
+	}
+	if applied {
+		limits.notifyAccountSchedulingBlocked(attempted, reset, "raccoon_rate_limit")
+	}
+	return applied, err
 }

@@ -17,6 +17,7 @@ import (
 var (
 	ErrLoginRequired     = errors.New("raccoon session requires sign-in")
 	ErrSessionChanged    = errors.New("raccoon account changed during refresh")
+	ErrRateLimited       = errors.New("raccoon upstream rate limited this request")
 	ErrAccountRestricted = errors.New("raccoon account restricted by upstream (200109); credential validation required")
 )
 
@@ -108,15 +109,19 @@ func accountRequest(ctx context.Context, client *http.Client, method, path, acce
 	if resp.StatusCode == http.StatusUnauthorized {
 		return nil, ErrLoginRequired
 	}
-	if IsClientRestriction(resp.StatusCode, raw) {
-		return nil, errors.Join(ErrAccountRestricted, &StatusError{Status: resp.StatusCode, RetryAfter: retryDelay(resp.Header.Get("Retry-After"), time.Now())})
-	}
 	if resp.StatusCode != http.StatusOK {
-		return nil, &StatusError{
+		status := &StatusError{
 			Status:        resp.StatusCode,
 			RetryAfter:    retryDelay(resp.Header.Get("Retry-After"), time.Now()),
 			ClientBlocked: resp.StatusCode == http.StatusForbidden && IsCloudflareBotBlockResponse(raw),
 		}
+		if IsClientRestriction(resp.StatusCode, raw) {
+			return nil, errors.Join(ErrAccountRestricted, status)
+		}
+		if IsTransientRateLimit(resp.StatusCode, resp.Header, raw) {
+			return nil, errors.Join(ErrRateLimited, status)
+		}
+		return nil, status
 	}
 	var envelope struct {
 		Code *int `json:"code"`

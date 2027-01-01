@@ -610,9 +610,7 @@ func (s *OpenAIGatewayService) forwardOpenAIImagesRaccoon(
 
 	attempt, token, err := s.raccoonDispatchCredential(upstreamCtx, account, "")
 	if err != nil {
-		if errors.Is(err, raccoonoauth.ErrAccountRestricted) {
-			failure := s.newOpenAIAccountFailoverError(account, http.StatusTooManyRequests, nil, nil, RaccoonRestrictionMessage, true, false)
-			failure.NextAccountAction = NextAccountStop
+		if failure := raccoonCredentialFailure(err); failure != nil {
 			return nil, failure
 		}
 		return nil, err
@@ -690,31 +688,21 @@ func (s *OpenAIGatewayService) forwardOpenAIImagesRaccoon(
 				}
 				continue
 			}
-			if errors.Is(refreshErr, raccoonoauth.ErrAccountRestricted) {
-				failure := s.newOpenAIAccountFailoverError(attempt, http.StatusTooManyRequests, nil, nil, RaccoonRestrictionMessage, true, false)
-				failure.NextAccountAction = NextAccountStop
+			if failure := raccoonCredentialFailure(refreshErr); failure != nil {
 				return nil, failure
 			}
 		}
 		break
 	}
 
-	if raccoonForbiddenResponse(resp.StatusCode, respBody) {
-		if resp.Header == nil {
-			resp.Header = make(http.Header)
+	if resp.StatusCode == http.StatusForbidden || raccoonoauth.IsTransientRateLimit(resp.StatusCode, resp.Header, respBody) {
+		message := RaccoonForbiddenMessage
+		if resp.StatusCode == http.StatusTooManyRequests {
+			message = raccoonoauth.ErrRateLimited.Error()
 		}
-		if failoverErr := s.failoverOpenAIUpstreamHTTPError(upstreamCtx, c, attempt, resp, respBody, RaccoonForbiddenMessage, upstreamModel); failoverErr != nil {
-			return nil, failoverErr
+		if failure := s.failoverOpenAIUpstreamHTTPError(upstreamCtx, c, attempt, resp, respBody, message, upstreamModel); failure != nil {
+			return nil, failure
 		}
-		upErr := &OpenAIImagesUpstreamError{
-			StatusCode:        http.StatusForbidden,
-			ErrorType:         "upstream_error",
-			Code:              "forbidden",
-			Message:           RaccoonForbiddenMessage,
-			UpstreamRequestID: strings.TrimSpace(resp.Header.Get("x-request-id")),
-		}
-		writeOpenAIImagesUpstreamErrorResponse(c, upErr)
-		return nil, upErr
 	}
 	if code, message, businessErr := raccoonImageBusinessError(resp.StatusCode, respBody); businessErr {
 		switch code {
