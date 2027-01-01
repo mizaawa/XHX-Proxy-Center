@@ -152,11 +152,12 @@ type raccoonActiveRun struct {
 // accounts. Manual runs and the Beijing-time daily schedule share the same
 // 8-worker batch pipeline and never execute the same account twice in a batch.
 type RaccoonTaskService struct {
-	accountRepo  AccountRepository
-	repo         RaccoonTaskRepository
-	settingRepo  SettingRepository
-	gateway      *OpenAIGatewayService
-	httpUpstream HTTPUpstream
+	accountRepo      AccountRepository
+	repo             RaccoonTaskRepository
+	settingRepo      SettingRepository
+	gateway          *OpenAIGatewayService
+	checkinCooldowns raccoonAuxiliaryCooldowns
+	httpUpstream     HTTPUpstream
 
 	now              func() time.Time
 	location         *time.Location
@@ -697,6 +698,9 @@ func (s *RaccoonTaskService) processAccount(runCtx context.Context, a *Account, 
 		}
 		return RaccoonTaskItemStatusFailed, "账号凭证不可用或需要重新登录", "", false
 	}
+	if s.checkinCooldowns.active(raccoonAuxiliaryScope(attempt, "checkin"), time.Now()) {
+		return RaccoonTaskItemStatusFailed, "签到请求暂时被限流，请稍后重试", "", false
+	}
 	client := s.newCheckinClient(attempt)
 	result, err := client.runCheckin(itemCtx, token)
 	if err != nil {
@@ -737,7 +741,7 @@ func (s *RaccoonTaskService) handleCheckinRejection(ctx context.Context, account
 		return "上游拒绝本次签到请求（HTTP 403）"
 	}
 	gateway := s.gateway
-	if gateway == nil || gateway.accountRepo == nil {
+	if gateway == nil {
 		gateway = &OpenAIGatewayService{accountRepo: s.accountRepo}
 	}
 	headers := http.Header{"Retry-After": {rejection.retryAfter}}
@@ -747,7 +751,7 @@ func (s *RaccoonTaskService) handleCheckinRejection(ctx context.Context, account
 		message = "账号已被上游限制（200109）"
 		_, err = gateway.cooldownRaccoonRestriction(ctx, account, headers)
 	} else {
-		_, err = gateway.cooldownRaccoonRateLimit(ctx, account, headers)
+		s.checkinCooldowns.record(ctx, gateway, account, raccoonAuxiliaryScope(account, "checkin"), headers)
 	}
 	if err != nil {
 		log.Printf("Raccoon daily task: failed to persist cooldown for account %d", account.ID)

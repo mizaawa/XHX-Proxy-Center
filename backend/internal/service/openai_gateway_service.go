@@ -477,6 +477,7 @@ type OpenAIGatewayService struct {
 	openAITokenProvider   *OpenAITokenProvider
 	grokTokenProvider     *GrokTokenProvider
 	raccoonRefreshOnce    sync.Once
+	raccoonAuxiliary      raccoonAuxiliaryCooldowns
 	raccoonRefreshAPI     *OAuthRefreshAPI
 	toolCorrector         *CodexToolCorrector
 	openaiWSResolver      OpenAIWSProtocolResolver

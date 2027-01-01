@@ -74,6 +74,7 @@ type DataAccount struct {
 
 type DataImportRequest struct {
 	Data                 DataPayload `json:"data"`
+	GroupIDs             []int64     `json:"group_ids,omitempty" binding:"omitempty,unique,dive,gt=0"`
 	SkipDefaultGroupBind *bool       `json:"skip_default_group_bind"`
 }
 
@@ -82,6 +83,8 @@ type DataImportResult struct {
 	ProxyReused    int               `json:"proxy_reused"`
 	ProxyFailed    int               `json:"proxy_failed"`
 	AccountCreated int               `json:"account_created"`
+	AccountBound   int               `json:"account_bound"`
+	AccountUnbound int               `json:"account_unbound"`
 	AccountFailed  int               `json:"account_failed"`
 	Errors         []DataImportError `json:"errors,omitempty"`
 }
@@ -250,6 +253,10 @@ func (h *AccountHandler) importData(ctx context.Context, req DataImportRequest) 
 
 	dataPayload := req.Data
 	result := DataImportResult{}
+	targets, err := h.importTargetGroups(ctx, req.GroupIDs)
+	if err != nil {
+		return result, err
+	}
 
 	existingProxies, err := h.listAllProxies(ctx)
 	if err != nil {
@@ -431,6 +438,15 @@ func (h *AccountHandler) importData(ctx context.Context, req DataImportRequest) 
 			}
 		}
 
+		groupIDs := item.matchingGroupIDs(targets)
+		if len(targets) > 0 && len(groupIDs) == 0 {
+			result.AccountFailed++
+			result.Errors = append(result.Errors, DataImportError{
+				Kind: "account", Name: item.Name,
+				Message: fmt.Sprintf("no selected group supports platform %q", item.Platform),
+			})
+			continue
+		}
 		enrichCredentialsFromIDToken(&item)
 
 		accountInput := &service.CreateAccountInput{
@@ -444,7 +460,8 @@ func (h *AccountHandler) importData(ctx context.Context, req DataImportRequest) 
 			Concurrency:          item.Concurrency,
 			Priority:             item.Priority,
 			RateMultiplier:       item.RateMultiplier,
-			GroupIDs:             nil,
+			GroupIDs:             groupIDs,
+			AtomicGroupBinding:   true,
 			ExpiresAt:            item.ExpiresAt,
 			AutoPauseOnExpired:   item.AutoPauseOnExpired,
 			SkipDefaultGroupBind: skipDefaultGroupBind,
@@ -466,6 +483,11 @@ func (h *AccountHandler) importData(ctx context.Context, req DataImportRequest) 
 		}
 		h.scheduleGrokImportProbe(created)
 		result.AccountCreated++
+		if len(created.GroupIDs) > 0 {
+			result.AccountBound++
+		} else {
+			result.AccountUnbound++
+		}
 	}
 
 	// 异步设置 Antigravity 隐私，避免大量导入时阻塞请求
@@ -486,6 +508,47 @@ func (h *AccountHandler) importData(ctx context.Context, req DataImportRequest) 
 	}
 
 	return result, nil
+}
+
+// Validate the administrator's local group selection before writing any proxies or accounts.
+func (h *AccountHandler) importTargetGroups(ctx context.Context, ids []int64) ([]service.Group, error) {
+	if len(ids) == 0 {
+		return nil, nil
+	}
+	if err := h.adminService.ValidateAccountGroupBindings(ctx, ids); err != nil {
+		return nil, err
+	}
+	active, err := h.adminService.GetAllGroups(ctx)
+	if err != nil {
+		return nil, err
+	}
+	byID := make(map[int64]service.Group, len(active))
+	for _, group := range active {
+		if group.IsActive() {
+			byID[group.ID] = group
+		}
+	}
+	targets := make([]service.Group, 0, len(ids))
+	for _, id := range ids {
+		group, ok := byID[id]
+		if !ok {
+			return nil, infraerrors.BadRequest("INVALID_IMPORT_GROUP", fmt.Sprintf("group %d is missing or inactive", id))
+		}
+		targets = append(targets, group)
+	}
+	return targets, nil
+}
+
+func (item DataAccount) matchingGroupIDs(targets []service.Group) []int64 {
+	var ids []int64
+	account := service.Account{Platform: item.Platform, Extra: item.Extra}
+	for _, group := range targets {
+		if group.Platform == item.Platform || group.Platform == service.PlatformComposite ||
+			(account.IsMixedSchedulingEnabled() && (group.Platform == service.PlatformAnthropic || group.Platform == service.PlatformGemini)) {
+			ids = append(ids, group.ID)
+		}
+	}
+	return ids
 }
 
 func (h *AccountHandler) listAllProxies(ctx context.Context) ([]service.Proxy, error) {

@@ -11,6 +11,7 @@ import (
 
 	"github.com/Wei-Shaw/sub2api/internal/config"
 	infraerrors "github.com/Wei-Shaw/sub2api/internal/pkg/errors"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/raccoonoauth"
 	"github.com/Wei-Shaw/sub2api/internal/util/logredact"
 )
 
@@ -458,6 +459,14 @@ func (p *tokenRefreshProviderState) recordResult(err error) {
 	var containmentErr *providerCycleContainmentRefreshError
 	if errors.As(err, &containmentErr) {
 		p.tripped = true
+		return
+	}
+	// A refusal or cooldown for one login must not starve the remaining
+	// Raccoon accounts waiting for verification in this cycle.
+	if p.registration.platform == PlatformRaccoon && (errors.Is(err, raccoonoauth.ErrAccountRestricted) ||
+		errors.Is(err, raccoonoauth.ErrRateLimited) || errors.Is(err, raccoonoauth.ErrLoginRequired) ||
+		errors.Is(err, raccoonoauth.ErrTokenResponse) || raccoonStatusForbidden(err)) {
+		p.consecutiveFailures = 0
 		return
 	}
 	var permanentErr *accountPermanentRefreshError
@@ -971,7 +980,7 @@ func (s *TokenRefreshService) refreshWithRetryWithRateGate(
 		if account.IsRaccoon() {
 			// The shared API owns cooldown and exact-state persistence. Never let
 			// generic retry/error handling overwrite a concurrent native login.
-			return &providerCycleContainmentRefreshError{err: err}
+			return err
 		}
 		if errors.Is(err, errRefreshSkipped) {
 			return errRefreshSkipped

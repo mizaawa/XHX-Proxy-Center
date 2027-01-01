@@ -102,7 +102,7 @@ func (r *RaccoonTokenRefresher) CacheKey(a *Account) string {
 	return fmt.Sprintf("raccoon:oauth:%d", a.ID)
 }
 func (r *RaccoonTokenRefresher) CanRefresh(a *Account) bool {
-	if !a.IsRaccoon() || a.Type != AccountTypeOAuth || a.IsRateLimited() || (raccoonRestrictionPending(a) && !a.Schedulable) {
+	if !a.IsRaccoon() || a.Type != AccountTypeOAuth || a.IsRateLimited() || (raccoonValidationPending(a) && !a.Schedulable) {
 		return false
 	}
 	c, err := raccoonoauth.ParseCredentials(a.GetCredential("access_token"), a.GetCredential("refresh_token"), time.Unix(0, 0))
@@ -124,7 +124,7 @@ func (r *RaccoonTokenRefresher) Refresh(ctx context.Context, a *Account) (map[st
 	client := &http.Client{Transport: raccoonAccountTransport{r.upstream, a}}
 	// A restricted legacy bearer may have expired during cooldown. In that
 	// case use its normal refresh grant before validating the replacement.
-	expiredLegacy := raccoonRestrictionPending(a) && !c.IAM && c.RefreshToken != "" && !c.ExpiresAt.IsZero() && !c.ExpiresAt.After(time.Now())
+	expiredLegacy := raccoonValidationPending(a) && !c.IAM && c.RefreshToken != "" && !c.ExpiresAt.IsZero() && !c.ExpiresAt.After(time.Now())
 	if raccoonValidationPending(a) && !expiredLegacy {
 		if err := raccoonoauth.ValidateCredentials(ctx, client, *c); err != nil {
 			return nil, err
@@ -259,6 +259,10 @@ func (s *OpenAIGatewayService) raccoonDispatchCredential(ctx context.Context, ac
 	if result.Account.IsRateLimited() {
 		return nil, "", raccoonoauth.ErrRateLimited
 	}
+	// A lost CAS can return a different, still unverified session.
+	if raccoonValidationPending(result.Account) {
+		return nil, "", raccoonoauth.ErrSessionChanged
+	}
 	if !raccoonSameSelection(selected, result.Account) {
 		return nil, "", errors.New("raccoon proxy changed during refresh")
 	}
@@ -388,12 +392,6 @@ func (s *TokenRefreshService) registerRaccoon(gateway *OpenAIGatewayService) {
 	s.registrations = append(s.registrations, tokenRefreshRegistration{platform: PlatformRaccoon, refresher: r, executor: r})
 }
 
-type raccoonRefreshFailure struct {
-	credentials map[string]any
-	until       time.Time
-	err         error
-}
-
 // RaccoonRestrictionMessage deliberately excludes the upstream body and tokens.
 const RaccoonRestrictionMessage = "Raccoon upstream rate limited this account (200109); scheduling resumes only after cooldown and successful credential validation."
 
@@ -413,20 +411,30 @@ func (s *OpenAIGatewayService) cooldownRaccoonRateLimit(ctx context.Context, att
 	return s.cooldownRaccoon(ctx, attempted, headers, false)
 }
 
+func (s *OpenAIGatewayService) raccoonLimits() *RateLimitService {
+	if s.rateLimitService != nil {
+		return s.rateLimitService
+	}
+	return &RateLimitService{settingService: s.settingService}
+}
+
+func (s *RateLimitService) raccoonCooldownUntil(ctx context.Context, a *Account, headers http.Header, now time.Time) time.Time {
+	if at := parseRetryAfterResetTime(headers, now); at != nil && at.After(now) {
+		return *at
+	}
+	if wait, enabled := s.get429FallbackCooldown(ctx, a); enabled {
+		return now.Add(wait)
+	}
+	return now
+}
+
 func (s *OpenAIGatewayService) cooldownRaccoon(ctx context.Context, attempted *Account, headers http.Header, verify bool) (bool, error) {
 	stateCtx, cancel := openAIAccountStateContext(ctx)
 	defer cancel()
 	now := time.Now()
-	reset := now
-	limits := s.rateLimitService
-	if limits == nil {
-		limits = &RateLimitService{settingService: s.settingService}
-	}
-	if at := parseRetryAfterResetTime(headers, now); at != nil && at.After(now) {
-		reset = *at
-	} else if wait, enabled := limits.get429FallbackCooldown(stateCtx, attempted); enabled {
-		reset = now.Add(wait)
-	} else if !verify {
+	limits := s.raccoonLimits()
+	reset := limits.raccoonCooldownUntil(stateCtx, attempted, headers, now)
+	if !verify && !reset.After(now) {
 		return false, nil
 	}
 	var applied bool

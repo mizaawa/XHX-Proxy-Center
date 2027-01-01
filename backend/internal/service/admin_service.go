@@ -423,6 +423,8 @@ type CreateAccountInput struct {
 	GroupSyncEnabled   *bool
 	// SkipDefaultGroupBind prevents auto-binding to platform default group when GroupIDs is empty.
 	SkipDefaultGroupBind bool
+	// AtomicGroupBinding keeps an imported account and its group assignments in one transaction.
+	AtomicGroupBinding bool
 	// SkipMixedChannelCheck skips the mixed channel risk check when binding groups.
 	// This should only be set when the caller has explicitly confirmed the risk.
 	SkipMixedChannelCheck bool

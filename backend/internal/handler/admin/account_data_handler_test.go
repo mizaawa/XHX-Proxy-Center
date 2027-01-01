@@ -316,4 +316,65 @@ func TestImportDataReusesProxyAndSkipsDefaultGroup(t *testing.T) {
 	require.Len(t, adminSvc.createdProxies, 0)
 	require.Len(t, adminSvc.createdAccounts, 1)
 	require.True(t, adminSvc.createdAccounts[0].SkipDefaultGroupBind)
+	var resp struct{ Data DataImportResult }
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &resp))
+	require.Equal(t, 1, resp.Data.AccountUnbound)
+	require.Zero(t, resp.Data.AccountBound)
+}
+
+func TestImportDataBindsMatchingGroupsAndReportsPartialFailure(t *testing.T) {
+	router, adminSvc := setupAccountDataRouter()
+	adminSvc.groups = []service.Group{
+		{ID: 2, Platform: service.PlatformRaccoon, Status: service.StatusActive},
+		{ID: 3, Platform: service.PlatformOpenAI, Status: service.StatusActive},
+		{ID: 4, Platform: service.PlatformRaccoon, Status: service.StatusActive},
+	}
+	payload := DataImportRequest{
+		GroupIDs: []int64{4, 3, 2},
+		Data: DataPayload{Proxies: []DataProxy{}, Accounts: []DataAccount{
+			{Name: "raccoon", Platform: service.PlatformRaccoon, Type: service.AccountTypeOAuth, Credentials: map[string]any{"token": "fixture"}},
+			{Name: "openai", Platform: service.PlatformOpenAI, Type: service.AccountTypeAPIKey, Credentials: map[string]any{"api_key": "fixture"}},
+			{Name: "gemini", Platform: service.PlatformGemini, Type: service.AccountTypeAPIKey, Credentials: map[string]any{"api_key": "fixture"}},
+		}},
+	}
+	body, err := json.Marshal(payload)
+	require.NoError(t, err)
+	rec := httptest.NewRecorder()
+	router.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/v1/admin/accounts/data", bytes.NewReader(body)))
+	require.Equal(t, http.StatusOK, rec.Code)
+	require.Len(t, adminSvc.createdAccounts, 2)
+	require.True(t, adminSvc.createdAccounts[0].AtomicGroupBinding)
+	require.Equal(t, []int64{4, 2}, adminSvc.createdAccounts[0].GroupIDs)
+	require.Equal(t, []int64{3}, adminSvc.createdAccounts[1].GroupIDs)
+	var resp struct{ Data DataImportResult }
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &resp))
+	require.Equal(t, 2, resp.Data.AccountCreated)
+	require.Equal(t, 2, resp.Data.AccountBound)
+	require.Zero(t, resp.Data.AccountUnbound)
+	require.Equal(t, 1, resp.Data.AccountFailed)
+	require.Len(t, resp.Data.Errors, 1)
+	require.Equal(t, "gemini", resp.Data.Errors[0].Name)
+}
+
+func TestImportDataRejectsInvalidGroupBeforeWrites(t *testing.T) {
+	for _, ids := range [][]int64{{2, 2}, {0}, {-1}, {3}, {4}} {
+		router, adminSvc := setupAccountDataRouter()
+		adminSvc.groups = []service.Group{
+			{ID: 2, Platform: service.PlatformRaccoon, Status: service.StatusActive},
+			{ID: 3, Platform: service.PlatformRaccoon, Status: service.StatusDisabled},
+		}
+		body, err := json.Marshal(DataImportRequest{
+			GroupIDs: ids,
+			Data: DataPayload{
+				Proxies:  []DataProxy{{Name: "sample", Protocol: "http", Host: "127.0.0.1", Port: 8080}},
+				Accounts: []DataAccount{{Name: "raccoon", Platform: service.PlatformRaccoon, Type: service.AccountTypeOAuth, Credentials: map[string]any{"token": "fixture"}}},
+			},
+		})
+		require.NoError(t, err)
+		rec := httptest.NewRecorder()
+		router.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/v1/admin/accounts/data", bytes.NewReader(body)))
+		require.Equal(t, http.StatusBadRequest, rec.Code, "group_ids=%v", ids)
+		require.Empty(t, adminSvc.createdProxies)
+		require.Empty(t, adminSvc.createdAccounts)
+	}
 }

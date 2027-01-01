@@ -216,6 +216,13 @@ func TestRaccoonUsageLastSuccessAndIndependentTokenFallback(t *testing.T) {
 		entry := *item.(*raccoonUsageCacheEntry)
 		entry.at = time.Now().Add(-6 * time.Minute)
 		s.cache.raccoonCache.Store(a.ID, &entry)
+		// Advance the independent endpoint backoff along with the usage cache.
+		limits := &s.raccoonGateway.raccoonAuxiliary
+		limits.mu.Lock()
+		for key, until := range limits.until {
+			limits.until[key] = until.Add(-6 * time.Minute)
+		}
+		limits.mu.Unlock()
 	}
 	first := get(false)
 	require.EqualValues(t, 1234567, first.RaccoonTokenUsage.OutputTokens)

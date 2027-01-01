@@ -51,6 +51,14 @@
         />
       </div>
 
+      <fieldset :disabled="importing" class="space-y-2">
+        <GroupSelector v-model="groupIDs" :groups="groups" />
+        <label v-if="groupIDs.length === 0" class="flex items-start gap-2 text-sm text-amber-700 dark:text-amber-300">
+          <input v-model="allowUnbound" type="checkbox" class="mt-1 rounded" data-testid="allow-unbound" />
+          {{ t('admin.accounts.dataImportAllowUnbound') }}
+        </label>
+      </fieldset>
+
       <div
         v-if="result"
         class="space-y-2 rounded-xl border border-gray-200 p-4 dark:border-dark-700"
@@ -60,6 +68,12 @@
         </div>
         <div class="text-sm text-gray-700 dark:text-dark-300">
           {{ t('admin.accounts.dataImportResultSummary', result) }}
+        </div>
+        <div v-if="result.account_created" class="text-sm font-medium" role="status">
+          {{ bindingSummary }}
+          <p v-if="result.account_unbound" class="text-amber-700 dark:text-amber-300">
+            {{ t('admin.accounts.dataImportUnboundWarning') }}
+          </p>
         </div>
 
         <div v-if="errorItems.length" class="mt-2">
@@ -80,13 +94,13 @@
     <template #footer>
       <div class="flex justify-end gap-3">
         <button class="btn btn-secondary" type="button" :disabled="importing" @click="handleClose">
-          {{ t('common.cancel') }}
+          {{ t(result ? 'common.close' : 'common.cancel') }}
         </button>
         <button
           class="btn btn-primary"
           type="submit"
           form="import-data-form"
-          :disabled="importing"
+          :disabled="importing || !!result?.account_created"
         >
           {{ importing ? t('admin.accounts.dataImporting') : t('admin.accounts.dataImportButton') }}
         </button>
@@ -99,12 +113,14 @@
 import { computed, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import BaseDialog from '@/components/common/BaseDialog.vue'
+import GroupSelector from '@/components/common/GroupSelector.vue'
 import { adminAPI } from '@/api/admin'
 import { useAppStore } from '@/stores/app'
-import type { AdminDataImportResult, AdminDataPayload } from '@/types'
+import type { AdminDataImportResult, AdminDataPayload, AdminGroup } from '@/types'
 
 interface Props {
   show: boolean
+  groups: AdminGroup[]
 }
 
 interface Emits {
@@ -119,6 +135,9 @@ const { t } = useI18n()
 const appStore = useAppStore()
 
 const importing = ref(false)
+const groupIDs = ref<number[]>([])
+const allowUnbound = ref(false)
+watch(groupIDs, () => { allowUnbound.value = false })
 const files = ref<File[]>([])
 const dragDepth = ref(0)
 const dragActive = computed(() => dragDepth.value > 0)
@@ -134,12 +153,22 @@ const selectedFilesLabel = computed(() => {
 const fileListTitle = computed(() => files.value.map((item) => item.name).join(', '))
 
 const errorItems = computed(() => result.value?.errors || [])
+const bindingSummary = computed(() => {
+  const data = result.value
+  if (!data?.account_created) return ''
+  if (data.account_bound == null || data.account_unbound == null) {
+    return t('admin.accounts.dataImportBindingUnknown')
+  }
+  return t('admin.accounts.dataImportBindingSummary', data)
+})
 
 watch(
   () => props.show,
   (open) => {
     if (open) {
       files.value = []
+      groupIDs.value = []
+      allowUnbound.value = false
       dragDepth.value = 0
       hasCreatedData.value = false
       result.value = null
@@ -267,6 +296,7 @@ const mergeDataPayloads = (payloads: AdminDataPayload[]): AdminDataPayload => {
 }
 
 const handleImport = async () => {
+  if (importing.value || result.value?.account_created) return
   if (files.value.length === 0) {
     appStore.showError(t('admin.accounts.dataImportSelectFile'))
     return
@@ -292,9 +322,14 @@ const handleImport = async () => {
       dataPayloads.push(parsed)
     }
     const dataPayload = mergeDataPayloads(dataPayloads)
+    if (dataPayload.accounts.length && !groupIDs.value.length && !allowUnbound.value) {
+      appStore.showError(t('admin.accounts.dataImportSelectGroup'))
+      return
+    }
 
     const res = await adminAPI.accounts.importData({
       data: dataPayload,
+      ...(dataPayload.accounts.length && groupIDs.value.length ? { group_ids: groupIDs.value } : {}),
       skip_default_group_bind: true
     })
 
@@ -307,14 +342,18 @@ const handleImport = async () => {
       proxy_reused: res.proxy_reused,
       proxy_failed: res.proxy_failed,
     }
+    const message = (key: string) => [t(key, msgParams), bindingSummary.value].filter(Boolean).join(' · ')
     if (res.account_failed > 0 || res.proxy_failed > 0) {
       // 部分成功也创建了数据;弹窗关闭时通过 imported 通知父组件刷新列表
       if (res.account_created > 0 || res.proxy_created > 0) {
         hasCreatedData.value = true
       }
-      appStore.showError(t('admin.accounts.dataImportCompletedWithErrors', msgParams))
+      appStore.showError(message('admin.accounts.dataImportCompletedWithErrors'))
+    } else if (res.account_created && (res.account_unbound || res.account_bound == null || res.account_unbound == null)) {
+      hasCreatedData.value = true
+      appStore.showWarning(message('admin.accounts.dataImportSuccess'))
     } else {
-      appStore.showSuccess(t('admin.accounts.dataImportSuccess', msgParams))
+      appStore.showSuccess(message('admin.accounts.dataImportSuccess'))
       emit('imported')
     }
   } catch (error: any) {

@@ -1,8 +1,19 @@
 <template>
   <div class="flex items-center gap-2">
-    <!-- Rate Limit Display (429) - Two-line layout -->
-    <div v-if="isRateLimited" class="flex flex-col items-center gap-1">
-      <span class="badge text-xs badge-warning">{{ t('admin.accounts.status.rateLimited') }}</span>
+    <span v-if="isUngrouped" class="badge text-xs badge-warning" :title="t('admin.accounts.status.ungroupedHint')">
+      {{ t('admin.accounts.status.ungrouped') }}
+    </span>
+
+    <!-- A Raccoon cooldown can also come from an upstream business code. -->
+    <span v-if="invalidRaccoonCredentials" class="badge text-xs badge-danger">
+      {{ t('admin.accounts.status.credentialsInvalid') }}
+    </span>
+    <span v-else-if="isRaccoon && (account.status !== 'active' || !account.schedulable)"
+      :class="['badge text-xs', hasError ? 'badge-danger' : 'badge-gray']">
+      {{ t(account.status === 'active' ? 'admin.accounts.status.paused' : `admin.accounts.status.${account.status}`) }}
+    </span>
+    <div v-else-if="isRateLimited" class="flex flex-col items-center gap-1">
+      <span class="badge text-xs badge-warning">{{ isRaccoon ? t('admin.accounts.status.cooldown') : t('admin.accounts.status.rateLimited') }}</span>
       <span class="text-[11px] text-gray-400 dark:text-gray-500">{{ rateLimitResumeText }}</span>
     </div>
 
@@ -31,7 +42,7 @@
           {{ tempUnschedRecoveryText }}
         </span>
       </div>
-      <span v-else :class="['badge text-xs', statusClass]">
+      <span v-else-if="!isUngrouped || isQuotaExceeded" :class="['badge text-xs', statusClass]">
         {{ statusText }}
       </span>
     </template>
@@ -66,7 +77,7 @@
     </div>
 
     <!-- Rate Limit Indicator (429) -->
-    <div v-if="isRateLimited" class="group relative">
+    <div v-if="isRateLimited && !isRaccoon" class="group relative">
       <span
         class="inline-flex items-center gap-1 rounded bg-amber-100 px-1.5 py-0.5 text-xs font-medium text-amber-700 dark:bg-amber-900/30 dark:text-amber-400"
       >
@@ -120,6 +131,7 @@
           class="inline-flex items-center gap-1 rounded bg-purple-100 px-1.5 py-0.5 text-xs font-medium text-purple-700 dark:bg-purple-900/30 dark:text-purple-400"
         >
           <Icon name="exclamationTriangle" size="xs" :stroke-width="2" />
+          <span v-if="item.kind === 'model_mismatch'">{{ t('admin.accounts.status.modelMismatch') }}</span>
           {{ formatScopeName(item.model) }}
           <span class="text-[10px] opacity-70">{{ formatCountdown(item.reset_at) }}</span>
         </span>
@@ -132,7 +144,9 @@
               ? t('admin.accounts.status.creditsExhaustedUntil', { time: formatDateTimeToMinute(item.reset_at) })
               : item.kind === 'credits_active'
                 ? t('admin.accounts.status.modelCreditOveragesUntil', { model: formatScopeName(item.model), time: formatDateTimeToMinute(item.reset_at) })
-                : t('admin.accounts.status.modelRateLimitedUntil', { model: formatScopeName(item.model), time: formatDateTimeToMinute(item.reset_at) })
+                : item.kind === 'model_mismatch'
+                  ? t('admin.accounts.status.modelMismatchUntil', { model: item.model, time: formatDateTimeToMinute(item.reset_at) })
+                  : t('admin.accounts.status.modelRateLimitedUntil', { model: formatScopeName(item.model), time: formatDateTimeToMinute(item.reset_at) })
           }}
           <div
             class="absolute left-1/2 top-full -translate-x-1/2 border-4 border-transparent border-t-gray-900 dark:border-t-gray-700"
@@ -173,35 +187,49 @@ const { t } = useI18n()
 
 const props = defineProps<{
   account: Account
+  requireGroup?: boolean
+  now?: number
 }>()
 
 const emit = defineEmits<{
   (e: 'show-temp-unsched', account: Account): void
 }>()
 
+const isRaccoon = computed(() => props.account.platform === 'raccoon')
+const isUngrouped = computed(() =>
+  isRaccoon.value && props.requireGroup && !props.account.group_ids?.length && !props.account.groups?.length
+)
+const invalidRaccoonCredentials = computed(() => {
+  const { credentials_status, status, error_message } = props.account
+  if (!isRaccoon.value) return false
+  if (credentials_status?.has_access_token === false ||
+      (credentials_status?.has_refresh_token && !credentials_status.has_access_token)) return true
+  if (status !== 'error' || !error_message) return false
+  // A 403 or a duration such as “401 ms” carries no evidence of a failed login.
+  return /\b(?:raccoon session requires sign-in|raccoon login expired|unauthenticated|invalid_grant|token_expired)\b/i.test(error_message) ||
+    /\b(?:http |oauth |authentication failed \(|unauthorized \()401\b/i.test(error_message)
+})
 const isRaccoonVerificationPending = computed(() =>
-  props.account.platform === 'raccoon' && props.account.status === 'active' &&
-  props.account.schedulable && Boolean(props.account.credentials?.raccoon_200109_pending)
+  isRaccoon.value && (Boolean(props.account.credentials?.raccoon_200109_pending) ||
+    props.account.credentials?.raccoon_validation_pending === true)
 )
 
 const isRateLimited = computed(() => {
   if (!props.account.rate_limit_reset_at) return false
-  return new Date(props.account.rate_limit_reset_at) > new Date()
+  return Date.parse(props.account.rate_limit_reset_at) > (props.now ?? Date.now())
 })
 
 type AccountModelStatusItem = {
-  kind: 'rate_limit' | 'credits_exhausted' | 'credits_active'
+  kind: 'rate_limit' | 'model_mismatch' | 'credits_exhausted' | 'credits_active'
   model: string
   reset_at: string
 }
 
 // Computed: active model statuses (普通模型限流 + 积分耗尽 + 走积分中)
 const activeModelStatuses = computed<AccountModelStatusItem[]>(() => {
-  const extra = props.account.extra as Record<string, unknown> | undefined
-  const modelLimits = extra?.model_rate_limits as
-    | Record<string, { rate_limited_at: string; rate_limit_reset_at: string }>
-    | undefined
-  const now = new Date()
+  const extra = props.account.extra
+  const modelLimits = extra?.model_rate_limits
+  const now = new Date(props.now ?? Date.now())
   const items: AccountModelStatusItem[] = []
 
   if (!modelLimits) return items
@@ -212,11 +240,13 @@ const activeModelStatuses = computed<AccountModelStatusItem[]>(() => {
   const allowOverages = !!(extra?.allow_overages)
 
   for (const [model, info] of Object.entries(modelLimits)) {
-    if (new Date(info.rate_limit_reset_at) <= now) continue
+    if (!(new Date(info.rate_limit_reset_at) > now)) continue
 
     if (model === 'AICredits') {
       // AICredits key → 积分已用尽
       items.push({ kind: 'credits_exhausted', model, reset_at: info.rate_limit_reset_at })
+    } else if (info.reason === 'upstream_404_model_not_found' || info.reason === 'upstream_401_model_not_found') {
+      items.push({ kind: 'model_mismatch', model, reset_at: info.rate_limit_reset_at })
     } else if (allowOverages && !hasActiveAICredits) {
       // 普通模型限流 + overages 启用 + 积分可用 → 正在走积分
       items.push({ kind: 'credits_active', model, reset_at: info.rate_limit_reset_at })
@@ -280,13 +310,13 @@ const formatScopeName = (scope: string): string => {
 // Computed: is overloaded (529)
 const isOverloaded = computed(() => {
   if (!props.account.overload_until) return false
-  return new Date(props.account.overload_until) > new Date()
+  return Date.parse(props.account.overload_until) > (props.now ?? Date.now())
 })
 
 // Computed: is temp unschedulable
 const isTempUnschedulable = computed(() => {
   if (!props.account.temp_unschedulable_until) return false
-  return new Date(props.account.temp_unschedulable_until) > new Date()
+  return Date.parse(props.account.temp_unschedulable_until) > (props.now ?? Date.now())
 })
 
 // Computed: has error status
@@ -310,9 +340,14 @@ const rateLimitCountdown = computed(() => {
 })
 
 const rateLimitResumeText = computed(() => {
+  if (isRaccoon.value) {
+    const time = formatDateTime(props.account.rate_limit_reset_at)
+    return isRaccoonVerificationPending.value
+      ? t('admin.accounts.status.raccoonVerificationIn', { time })
+      : t('admin.accounts.status.cooldownUntil', { time })
+  }
   if (!rateLimitCountdown.value) return ''
-  const label = isRaccoonVerificationPending.value ? 'admin.accounts.status.raccoonVerificationIn' : 'admin.accounts.status.rateLimitedAutoResume'
-  return t(label, { time: rateLimitCountdown.value })
+  return t('admin.accounts.status.rateLimitedAutoResume', { time: rateLimitCountdown.value })
 })
 
 // Computed: countdown text for overload (529)

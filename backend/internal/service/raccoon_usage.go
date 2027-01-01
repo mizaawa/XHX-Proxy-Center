@@ -162,6 +162,11 @@ func raccoonUsageFailure(code, message string) *UsageInfo {
 
 func (s *AccountUsageService) readRaccoonPoints(ctx context.Context, a *Account, token, endpoint string) ([]byte, *UsageInfo) {
 	fail := raccoonUsageFailure
+	operation, _, _ := strings.Cut(endpoint, "?")
+	key := raccoonAuxiliaryScope(a, operation)
+	if s.raccoonGateway.raccoonAuxiliary.active(key, time.Now()) {
+		return nil, fail("rate_limited", "Raccoon points query rate limited, try later")
+	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
 	if err != nil {
 		return nil, fail("configuration_error", "Cannot create Raccoon points request")
@@ -191,9 +196,7 @@ func (s *AccountUsageService) readRaccoonPoints(ctx context.Context, a *Account,
 		return nil, fail("account_restricted", RaccoonRestrictionMessage)
 	}
 	if raccoonoauth.IsTransientRateLimit(resp.StatusCode, resp.Header, body) {
-		if _, err := s.raccoonGateway.cooldownRaccoonRateLimit(ctx, a, resp.Header); err != nil {
-			return nil, fail("rate_limited", "Raccoon points query rate limited, failed to persist cooldown")
-		}
+		s.raccoonGateway.raccoonAuxiliary.record(ctx, s.raccoonGateway, a, key, resp.Header)
 		return nil, fail("rate_limited", "Raccoon points query rate limited, try later")
 	}
 	switch resp.StatusCode {

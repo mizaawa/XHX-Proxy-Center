@@ -373,7 +373,7 @@ func TestAccountRepository_ListOAuthRefreshCandidatePage_SQLFilter(t *testing.T)
 		"candidate platforms must come from the refresher registry instead of a second hard-coded list")
 	require.Contains(t, normalized, "credentials ? 'refresh_token'")
 	require.Contains(t, normalized, "btrim(credentials->>'refresh_token') <> ''")
-	require.Contains(t, normalized, "platform = 'raccoon' AND schedulable AND credentials ? 'raccoon_200109_pending'")
+	require.Contains(t, normalized, "platform = 'raccoon' AND schedulable AND (credentials ? 'raccoon_200109_pending' OR credentials->'raccoon_validation_pending' = 'true'::jsonb) AND (rate_limit_reset_at IS NULL OR rate_limit_reset_at <= NOW())")
 	require.Contains(t, normalized, "temp_unschedulable_until > NOW()")
 	require.Contains(t, normalized, "temp_unschedulable_reason LIKE 'token refresh retry exhausted:%'")
 	require.Contains(t, normalized, "IS NOT TRUE",

@@ -315,15 +315,19 @@ func TestRaccoonCheckinCooldownStopsAtRejectedStep(t *testing.T) {
 			require.Equal(t, tc.step, calls)
 			require.Equal(t, StatusActive, a.Status)
 			require.True(t, a.Schedulable)
-			if tc.step == 2 {
+			require.Equal(t, tc.restricted, raccoonRestrictionPending(a))
+			if tc.restricted {
+				require.Equal(t, 1, repo.calls)
+				require.NotNil(t, a.RateLimitResetAt)
+				require.WithinDuration(t, time.Now().Add(78*time.Second), *a.RateLimitResetAt, 2*time.Second)
+			} else {
 				require.Zero(t, repo.calls+repo.transientCalls)
 				require.True(t, a.IsSchedulable())
-				return
+				require.Nil(t, a.RateLimitResetAt)
+				if tc.step == 2 {
+					return // Anonymous activity lookup does not use this login.
+				}
 			}
-			require.Equal(t, 1, repo.calls+repo.transientCalls)
-			require.Equal(t, tc.restricted, raccoonRestrictionPending(a))
-			require.NotNil(t, a.RateLimitResetAt)
-			require.WithinDuration(t, time.Now().Add(78*time.Second), *a.RateLimitResetAt, 2*time.Second)
 			_, _, _, _ = svc.processAccount(context.Background(), a, "2026-12-20")
 			require.Equal(t, tc.step, calls, "do not repeat a check-in during cooldown")
 		})

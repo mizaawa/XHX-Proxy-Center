@@ -78,6 +78,11 @@ func (s *AccountTestService) fetchRaccoonModelCatalog(ctx context.Context, accou
 			}
 			return nil, newUpstreamModelSyncUpstreamError("Raccoon account is unavailable or requires login; check its credentials and status", err)
 		}
+		key := raccoonAuxiliaryScope(attempt, raccoonModelCatalogURL)
+		if s.openaiGatewayService.raccoonAuxiliary.active(key, time.Now()) {
+			cancel()
+			return nil, &UpstreamModelSyncError{Kind: UpstreamModelSyncErrorUpstream, StatusCode: http.StatusTooManyRequests, Message: raccoonoauth.ErrRateLimited.Error()}
+		}
 		req, err := http.NewRequestWithContext(attemptCtx, http.MethodGet, raccoonModelCatalogURL, nil)
 		if err != nil {
 			cancel()
@@ -127,9 +132,7 @@ func (s *AccountTestService) fetchRaccoonModelCatalog(ctx context.Context, accou
 			return nil, &UpstreamModelSyncError{Kind: UpstreamModelSyncErrorUpstream, StatusCode: http.StatusTooManyRequests, Message: RaccoonRestrictionMessage}
 		}
 		if raccoonoauth.IsTransientRateLimit(resp.StatusCode, resp.Header, body) {
-			if _, err := s.openaiGatewayService.cooldownRaccoonRateLimit(ctx, attempt, resp.Header); err != nil {
-				return nil, &UpstreamModelSyncError{Kind: UpstreamModelSyncErrorUpstream, StatusCode: http.StatusTooManyRequests, Message: "Raccoon rate limited the catalog request, failed to persist cooldown"}
-			}
+			s.openaiGatewayService.raccoonAuxiliary.record(ctx, s.openaiGatewayService, attempt, key, resp.Header)
 			return nil, &UpstreamModelSyncError{Kind: UpstreamModelSyncErrorUpstream, StatusCode: http.StatusTooManyRequests, Message: raccoonoauth.ErrRateLimited.Error()}
 		}
 		if raccoonForbiddenResponse(resp.StatusCode, body) {

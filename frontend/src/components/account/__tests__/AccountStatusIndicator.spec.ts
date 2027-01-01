@@ -51,6 +51,73 @@ function makeAccount(overrides: Partial<Account>): Account {
 }
 
 describe('AccountStatusIndicator', () => {
+  it('warns about missing group membership only when groups are required', async () => {
+    const account = makeAccount({ platform: 'raccoon' })
+    const wrapper = mount(AccountStatusIndicator, { props: { account, requireGroup: true } })
+    expect(wrapper.text()).toBe('admin.accounts.status.ungrouped')
+    await wrapper.setProps({ account: { ...account, group_ids: [2] } })
+    expect(wrapper.text()).toBe('admin.accounts.status.active')
+    await wrapper.setProps({ account: { ...account, group_ids: [], schedulable: false } })
+    expect(wrapper.text()).toContain('admin.accounts.status.ungrouped')
+    expect(wrapper.text()).toContain('admin.accounts.status.paused')
+    await wrapper.setProps({ account, requireGroup: false })
+    expect(wrapper.text()).toBe('admin.accounts.status.active')
+  })
+
+  it('does not diagnose an invalid login from a denial or a timeout', async () => {
+    const account = makeAccount({
+      platform: 'raccoon', status: 'error', credentials_status: { has_access_token: true },
+      error_message: 'Raccoon upstream denied access (HTTP 403); scheduling disabled.'
+    })
+    const wrapper = mount(AccountStatusIndicator, { props: { account } })
+    expect(wrapper.get('.badge').text()).toBe('admin.accounts.status.error')
+    await wrapper.setProps({ account: { ...account, error_message: 'Raccoon credential refresh timed out after 401 ms' } })
+    expect(wrapper.get('.badge').text()).toBe('admin.accounts.status.error')
+    for (const error_message of ['raccoon session requires sign-in', 'Raccoon login expired', 'Authentication failed (401)', 'HTTP 401']) {
+      await wrapper.setProps({ account: { ...account, error_message } })
+      expect(wrapper.get('.badge').text()).toBe('admin.accounts.status.credentialsInvalid')
+    }
+    await wrapper.setProps({ account: makeAccount({ platform: 'raccoon', credentials_status: { has_refresh_token: true } }) })
+    expect(wrapper.get('.badge').text()).toBe('admin.accounts.status.credentialsInvalid')
+  })
+
+  it('distinguishes a model mismatch from a model rate limit and expires the badge', async () => {
+    const limit = { rate_limited_at: '2026-12-01T00:00:00Z', rate_limit_reset_at: '2026-12-01T00:30:00Z' }
+    const account = makeAccount({
+      platform: 'raccoon',
+      extra: { model_rate_limits: {
+        'sn-missing': { ...limit, reason: 'upstream_404_model_not_found' },
+        'sn-throttled': limit
+      } }
+    })
+    const wrapper = mount(AccountStatusIndicator, {
+      props: { account, now: Date.parse(limit.rate_limited_at) }, global: { stubs: { Icon: true } }
+    })
+    expect(wrapper.text()).toContain('admin.accounts.status.active')
+    expect(wrapper.text()).toContain('admin.accounts.status.modelMismatch')
+    expect(wrapper.text()).toContain('sn-missing')
+    expect(wrapper.text()).toContain('admin.accounts.status.modelRateLimitedUntil')
+    await wrapper.setProps({ now: Date.parse(limit.rate_limit_reset_at) })
+    expect(wrapper.text()).toBe('admin.accounts.status.active')
+  })
+
+  it('shows ordinary cooldown, pending validation and manual pause as distinct states', async () => {
+    const account = makeAccount({ platform: 'raccoon', rate_limit_reset_at: '2099-01-01T00:00:00Z' })
+    const wrapper = mount(AccountStatusIndicator, { props: { account } })
+    expect(wrapper.text()).toContain('admin.accounts.status.cooldownUntil')
+    expect(wrapper.text()).not.toContain('429')
+    const pending = { ...account, credentials: { raccoon_validation_pending: true } }
+    await wrapper.setProps({ account: pending })
+    expect(wrapper.text()).toContain('admin.accounts.status.raccoonVerificationIn')
+    expect(wrapper.text()).not.toContain('admin.accounts.status.rateLimitedUntil')
+    await wrapper.setProps({ account: { ...pending, schedulable: false } })
+    expect(wrapper.text()).toBe('admin.accounts.status.paused')
+    await wrapper.setProps({ account: pending, now: Date.parse('2099-01-01T00:00:00Z') })
+    expect(wrapper.text()).toBe('admin.accounts.status.raccoonVerifying')
+    await wrapper.setProps({ account })
+    expect(wrapper.text()).toBe('admin.accounts.status.active')
+  })
+
   it('distinguishes a live Raccoon points hold from other temporary holds', async () => {
     const account = makeAccount({
       platform: 'raccoon', temp_unschedulable_until: '2099-01-01T00:00:00Z',

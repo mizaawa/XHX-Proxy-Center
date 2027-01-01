@@ -1356,7 +1356,8 @@ func (r *accountRepository) ListOAuthRefreshCandidatePage(ctx context.Context, o
 	if options.RequireRefreshToken {
 		query += `
 			AND ((credentials ? 'refresh_token' AND btrim(credentials->>'refresh_token') <> '')
-				OR (platform = 'raccoon' AND schedulable AND credentials ? 'raccoon_200109_pending'
+				OR (platform = 'raccoon' AND schedulable
+					AND (credentials ? 'raccoon_200109_pending' OR credentials->'raccoon_validation_pending' = 'true'::jsonb)
 					AND (rate_limit_reset_at IS NULL OR rate_limit_reset_at <= NOW())))`
 	}
 	if options.ExcludeRetryCooldown {

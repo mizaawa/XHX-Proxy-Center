@@ -76,6 +76,7 @@ const DataTableStub = defineComponent({
     <div>
       <template v-if="!loading"><div v-for="row in data" :key="row.id" :data-account-name="row.name">
         <slot name="cell-name" :row="row" :value="row.name" />
+        <slot name="cell-status" :row="row" />
         <slot name="cell-groups" :row="row" />
         <slot name="cell-usage" :row="row" />
         <slot name="cell-actions" :row="row" />
@@ -132,7 +133,6 @@ function mountView(stubActionMenu = true, realUsageCell = false) {
         BulkEditAccountModal: true,
         PlatformTypeBadge: true,
         AccountCapacityCell: true,
-        AccountStatusIndicator: true,
         AccountTodayStatsCell: true,
         AccountGroupsCell: AccountGroupsCellStub,
         AccountUsageCell: !realUsageCell,
@@ -392,6 +392,27 @@ describe('admin AccountsView lite account list', () => {
     await flushPromises()
 
     expect(wrapper.get('[data-test="account-groups"]').text()).toBe('codex')
+    wrapper.unmount()
+  })
+
+  it('removes the ungrouped warning on a group-only ETag update', async () => {
+    vi.useFakeTimers()
+    vi.spyOn(document, 'hidden', 'get').mockReturnValue(false)
+    localStorage.setItem('account-auto-refresh', JSON.stringify({ enabled: true, interval_seconds: 5 }))
+    const account = { ...listRow, platform: 'raccoon', group_ids: undefined }
+    const page = { items: [account], total: 1, page: 1, page_size: 20, pages: 1 }
+    listAccounts.mockResolvedValueOnce(page)
+    listWithEtag.mockResolvedValueOnce({
+      notModified: false, etag: 'group-bound',
+      data: { ...page, items: [{ ...account, group_ids: [2] }] }
+    })
+    const wrapper = mountView()
+    await flushPromises()
+    expect(wrapper.text()).toContain('admin.accounts.status.ungrouped')
+    await vi.advanceTimersByTimeAsync(6000)
+    await flushPromises()
+    expect(wrapper.text()).not.toContain('admin.accounts.status.ungrouped')
+    expect(wrapper.text()).toContain('admin.accounts.status.active')
     wrapper.unmount()
   })
 

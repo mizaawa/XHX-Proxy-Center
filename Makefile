@@ -1,6 +1,9 @@
 .PHONY: build build-backend build-frontend test test-backend test-frontend test-frontend-critical
 
 FRONTEND_CRITICAL_VITEST := \
+	src/__tests__/integration/data-import.spec.ts \
+	src/components/account/__tests__/AccountStatusIndicator.spec.ts \
+	src/views/admin/__tests__/AccountsView.lite.spec.ts \
 	src/components/account/__tests__/RaccoonUsagePanel.spec.ts \
 	src/components/account/__tests__/AccountUsageCell.spec.ts \
 	src/utils/__tests__/accountUsageRefresh.spec.ts \
